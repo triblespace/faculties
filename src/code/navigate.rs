@@ -26,10 +26,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
 use triblespace::core::metadata;
+use triblespace::core::repo::BlobStoreGet;
+#[cfg(feature = "widgets")]
+use triblespace::prelude::blobencodings::RawBytes;
 use triblespace::core::query::TriblePattern;
 use triblespace::prelude::*;
 
-use super::operations::{read_facts, read_notes, select_scans, Code, Filter, ScanSummary, Texts};
+#[cfg(feature = "widgets")]
+use super::operations::all_scans;
+use super::operations::{
+    read_facts, read_notes, select_scans, Code, CodeReader, Filter, ScanSummary, Texts,
+};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
     attrs, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_OCCURRENCE,
@@ -575,13 +582,13 @@ fn site_of(path: String, range: SpanValue) -> Site {
 
 /// Read-side helper over one frozen observation and one scan. Holds nothing
 /// but the blob-text memo; every relation is asked of `facts` on the spot.
-struct Reading<'a, 'r> {
+struct Reading<'a, 'r, R: BlobStoreGet = CodeReader> {
     facts: &'a FactArchive,
-    texts: Texts<'r>,
+    texts: Texts<'r, R>,
     scan: Id,
 }
 
-impl Reading<'_, '_> {
+impl<R: BlobStoreGet> Reading<'_, '_, R> {
     fn path_of(&mut self, unit: Id) -> Result<Option<String>> {
         match code::unit_location(self.facts, unit).into_iter().next() {
             Some((_, path)) => Ok(Some(self.texts.get(path)?)),
@@ -1142,8 +1149,8 @@ impl Code {
     }
 }
 
-fn references_to(
-    reading: &mut Reading<'_, '_>,
+fn references_to<R: BlobStoreGet>(
+    reading: &mut Reading<'_, '_, R>,
     definition: Definition,
     declaration: Declaration,
     units_in_scan: usize,
@@ -1300,8 +1307,8 @@ fn one_scan(facts: &FactArchive, texts: &mut Texts<'_>, filter: &Filter) -> Resu
     }
 }
 
-fn definition_in(
-    reading: &mut Reading<'_, '_>,
+fn definition_in<R: BlobStoreGet>(
+    reading: &mut Reading<'_, '_, R>,
     scan: ScanSummary,
     selection: &Selection,
     notes: Vec<String>,
@@ -1377,4 +1384,261 @@ fn definition_in(
         definition.catalogued = reading.catalogued(&declaration)?;
     }
     Ok(definition)
+}
+
+// ── direct read-only view helpers for widgets ───────────────────────────
+
+/// One catalogued scan with its unit count and resolver coverage flags.
+#[cfg(feature = "widgets")]
+#[derive(Clone, Debug)]
+pub(crate) struct ScanOverview {
+    pub(crate) summary: ScanSummary,
+    pub(crate) units: usize,
+    pub(crate) v1_covered: bool,
+    pub(crate) v2_covered: bool,
+    pub(crate) rustc_covered: bool,
+}
+
+/// One file unit held by a scan.
+#[cfg(feature = "widgets")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UnitEntry {
+    pub(crate) id: Id,
+    pub(crate) path: String,
+    pub(crate) language: Option<String>,
+}
+
+/// Visual provenance category for one catalogued source occurrence.
+#[cfg(feature = "widgets")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TokenKind {
+    CompilerBound,
+    SyntacticBound,
+    Declaration,
+    Unresolved,
+}
+
+/// One clickable occurrence inside a rendered source unit.
+#[cfg(feature = "widgets")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UnitToken {
+    pub(crate) id: Id,
+    /// 1-based line number.
+    pub(crate) line: u64,
+    /// 0-based character column (inclusive).
+    pub(crate) start_col: u64,
+    /// 0-based character column (exclusive).
+    pub(crate) end_col: u64,
+    pub(crate) spelling: String,
+    pub(crate) role: String,
+    pub(crate) kind: TokenKind,
+}
+
+/// List every scan present in `facts`, ordered newest observed first.
+#[cfg(feature = "widgets")]
+pub(crate) fn scans_in_view<R: BlobStoreGet>(
+    facts: &FactArchive,
+    reader: &R,
+) -> Result<Vec<ScanOverview>> {
+    let mut texts = Texts::new(reader);
+    let (scans, _) = all_scans(facts, &mut texts)?;
+    let mut out: Vec<ScanOverview> = scans
+        .into_iter()
+        .map(|summary| {
+            let scan = summary.id;
+            ScanOverview {
+                units: code::units_in_scan(facts, scan).len(),
+                v1_covered: covered(facts, scan),
+                v2_covered: covered_v2(facts, scan),
+                rustc_covered: covered_rustc(facts, scan),
+                summary,
+            }
+        })
+        .collect();
+    out.sort_by(|left, right| {
+        right
+            .summary
+            .observed_at
+            .cmp(&left.summary.observed_at)
+            .then_with(|| left.summary.repo.cmp(&right.summary.repo))
+            .then_with(|| left.summary.commit.cmp(&right.summary.commit))
+            .then_with(|| left.summary.id.cmp(&right.summary.id))
+    });
+    Ok(out)
+}
+
+/// List all units held by `scan`, sorted by repo-relative path.
+#[cfg(feature = "widgets")]
+pub(crate) fn units_in_scan_view<R: BlobStoreGet>(
+    facts: &FactArchive,
+    reader: &R,
+    scan: Id,
+) -> Result<Vec<UnitEntry>> {
+    let mut texts = Texts::new(reader);
+    let mut entries = Vec::new();
+    for unit in code::units_in_scan(facts, scan) {
+        let Some((_, path_h)) = code::unit_location(facts, unit).into_iter().next() else {
+            continue;
+        };
+        let path = texts.get(path_h)?;
+        let language = code::unit_languages(facts, unit)
+            .into_iter()
+            .next()
+            .map(|lang| lang.name().to_owned());
+        entries.push(UnitEntry {
+            id: unit,
+            path,
+            language,
+        });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path).then_with(|| left.id.cmp(&right.id)));
+    entries.dedup_by(|left, right| left.path == right.path && left.id == right.id);
+    Ok(entries)
+}
+
+/// Read the source text and single-line clickable occurrences of `path` in `scan`.
+#[cfg(feature = "widgets")]
+pub(crate) fn unit_source_and_tokens<R: BlobStoreGet>(
+    facts: &FactArchive,
+    reader: &R,
+    scan: Id,
+    path: &str,
+) -> Result<Option<(String, Vec<UnitToken>)>> {
+    let units = units_at_path(facts, scan, code::text_handle(path));
+    let Some(&unit) = units.first() else {
+        return Ok(None);
+    };
+    let Some(content_h) = code::unit_content(facts, unit).into_iter().next() else {
+        return Ok(None);
+    };
+    let bytes: anybytes::Bytes = reader
+        .get::<anybytes::Bytes, RawBytes>(content_h)
+        .map_err(|e| anyhow::anyhow!("read source bytes for {path}: {e}"))?;
+    let source = String::from_utf8_lossy(bytes.as_ref()).into_owned();
+
+    let v2_covered = covered_v2(facts, scan);
+    let rustc_covered = covered_rustc(facts, scan);
+    let mut texts = Texts::new(reader);
+    let mut tokens = Vec::new();
+
+    for &u in &units {
+        for (occurrence, range, spelling_h) in occurrences_in_unit(facts, u) {
+            if !v2_covered && !rustc_covered && hidden_on_v1_scan(facts, occurrence) {
+                continue;
+            }
+            let (line, start_col, end_line, end_col) = code::span_parts(range);
+            if line == 0 || end_line != line || end_col <= start_col {
+                continue;
+            }
+            let spelling = texts.get(spelling_h)?;
+            let role = occurrence_annotations(facts, occurrence)
+                .into_iter()
+                .next()
+                .map(|(role_h, _)| texts.get(role_h))
+                .transpose()?
+                .unwrap_or_default();
+
+            let has_compiler = rustc_covered
+                && compiler_bindings_of(facts, scan, occurrence)
+                    .into_iter()
+                    .any(|b| !direct_targets(facts, b).is_empty());
+            let is_decl = matches!(
+                role.as_str(),
+                "definition" | "method_definition" | "variant" | "local_definition"
+            );
+            let has_syntactic = !is_decl
+                && (!direct_targets(facts, occurrence).is_empty()
+                    || bindings_of(facts, occurrence)
+                        .into_iter()
+                        .any(|b| !direct_targets(facts, b).is_empty()));
+
+            let kind = if has_compiler {
+                TokenKind::CompilerBound
+            } else if is_decl {
+                TokenKind::Declaration
+            } else if has_syntactic {
+                TokenKind::SyntacticBound
+            } else {
+                TokenKind::Unresolved
+            };
+
+            tokens.push(UnitToken {
+                id: occurrence,
+                line,
+                start_col,
+                end_col,
+                spelling,
+                role,
+                kind,
+            });
+        }
+    }
+
+    // Prefer CompilerBound > Declaration > SyntacticBound > Unresolved when multiple
+    // occurrences share the exact same span (e.g. merged open-world observations).
+    fn kind_rank(kind: TokenKind) -> u8 {
+        match kind {
+            TokenKind::CompilerBound => 0,
+            TokenKind::Declaration => 1,
+            TokenKind::SyntacticBound => 2,
+            TokenKind::Unresolved => 3,
+        }
+    }
+    tokens.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.start_col.cmp(&b.start_col))
+            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+            .then_with(|| b.end_col.cmp(&a.end_col))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tokens.dedup_by(|b, a| a.line == b.line && a.start_col == b.start_col && a.end_col == b.end_col);
+
+    Ok(Some((source, tokens)))
+}
+
+/// Evaluate `code_definition` directly against a borrowed widget `FactArchive` + `BlobStoreGet`.
+#[cfg(feature = "widgets")]
+pub(crate) fn definition_in_view<R: BlobStoreGet>(
+    facts: &FactArchive,
+    reader: &R,
+    scan: ScanSummary,
+    selection: &Selection,
+    notes: Vec<String>,
+) -> Result<Definition> {
+    let mut reading = Reading {
+        facts,
+        texts: Texts::new(reader),
+        scan: scan.id,
+    };
+    definition_in(&mut reading, scan, selection, notes)
+}
+
+/// Evaluate `code_references` directly against a borrowed widget `FactArchive` + `BlobStoreGet`.
+#[cfg(feature = "widgets")]
+pub(crate) fn references_in_view<R: BlobStoreGet>(
+    facts: &FactArchive,
+    reader: &R,
+    scan: ScanSummary,
+    selection: &Selection,
+    notes: Vec<String>,
+) -> Result<References> {
+    let units_in_scan = code::units_in_scan(facts, scan.id).len();
+    let mut reading = Reading {
+        facts,
+        texts: Texts::new(reader),
+        scan: scan.id,
+    };
+    let definition = definition_in(&mut reading, scan, selection, notes)?;
+    let Some(declaration) = definition.declaration().cloned() else {
+        return Ok(References {
+            definition,
+            references: Vec::new(),
+            elsewhere: Vec::new(),
+            unbound: Vec::new(),
+            spellings: BTreeSet::new(),
+            units_in_scan,
+        });
+    };
+    references_to(&mut reading, definition, declaration, units_in_scan)
 }

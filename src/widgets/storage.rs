@@ -39,6 +39,7 @@ use GORBIE::prelude::CardCtx;
 
 use crate::collection_names::open_configured;
 use crate::schemas::atlas::DEFAULT_SCOPE_ID as SCHEMAS_SCOPE_ID;
+use crate::schemas::code::DEFAULT_SCOPE_ID as CODE_SCOPE_ID;
 use crate::schemas::blockdag::DEFAULT_SCOPE_ID as ARCHIVE_SCOPE_ID;
 use crate::schemas::cognition::DEFAULT_SCOPE_ID as COGNITION_SCOPE_ID;
 use crate::schemas::compass::DEFAULT_SCOPE_ID as GOALS_SCOPE_ID;
@@ -79,6 +80,7 @@ pub enum SourceKey {
     Decisions,
     Discord,
     Files,
+    Code,
     Profiles,
     Mail,
     Memory,
@@ -97,13 +99,14 @@ pub enum SourceKey {
 
 impl SourceKey {
     /// Every logical input understood by the viewer core.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Archive,
         Self::Schemas,
         Self::Goals,
         Self::Decisions,
         Self::Discord,
         Self::Files,
+        Self::Code,
         Self::Profiles,
         Self::Mail,
         Self::Memory,
@@ -632,6 +635,11 @@ const COLLECTION_SOURCE_CATALOG: &[CollectionSource] = &[
         key: SourceKey::Files,
         scope: FILES_SCOPE_ID,
         label: "Files",
+    },
+    CollectionSource {
+        key: SourceKey::Code,
+        scope: CODE_SCOPE_ID,
+        label: "Code",
     },
     CollectionSource {
         key: SourceKey::Profiles,

@@ -25,7 +25,7 @@ impl Viewer {
 const TOOLS: &[Tool] = &[Tool {
     name: "viewer_capture",
     description: "Render the selected shared notebook against the launcher-configured pile, returning ordered card/page metadata and resident PNG images. Requires the native widgets feature and a local GPU; discovery does not open either. This is one finite capture, not a window, watcher, host file path or web export. The images include normal viewer loading/error banners; capture does not certify source completeness. Dashboard preserves all existing widgets and may initialize their own local GPU computations. Settle timeout is per layout pass; output bounds limit PNG bytes/images, not raw renderer allocations or transport base64. Previously emitted pages are not retried on failure.",
-    input_schema: r#"{"type":"object","properties":{"target":{"type":"string","enum":["dashboard","colony","rules","quota","diagnostics","discord","events","files","knowledge-health","memory","messages","profiles","schemas","teams"]},"scale":{"type":"number","minimum":0.25,"maximum":4,"default":2},"settle_ms":{"type":"integer","minimum":0,"maximum":5000,"default":2000},"max_images":{"type":"integer","minimum":1,"maximum":256,"default":64},"max_bytes":{"type":"integer","minimum":1,"maximum":33554432,"default":4194304}},"required":["target"],"additionalProperties":false}"#,
+    input_schema: r#"{"type":"object","properties":{"target":{"type":"string","enum":["dashboard","colony","rules","quota","diagnostics","discord","events","files","code","knowledge-health","memory","messages","profiles","schemas","teams"]},"scale":{"type":"number","minimum":0.25,"maximum":4,"default":2},"settle_ms":{"type":"integer","minimum":0,"maximum":5000,"default":2000},"max_images":{"type":"integer","minimum":1,"maximum":256,"default":64},"max_bytes":{"type":"integer","minimum":1,"maximum":33554432,"default":4194304}},"required":["target"],"additionalProperties":false}"#,
 }];
 
 #[derive(Deserialize)]
@@ -38,6 +38,7 @@ enum CaptureTarget {
     Quota,
     Discord,
     Files,
+    Code,
     KnowledgeHealth,
     Profiles,
     Memory,
@@ -56,6 +57,7 @@ impl From<CaptureTarget> for Target {
             CaptureTarget::Quota => Self::Quota,
             CaptureTarget::Discord => Self::Discord,
             CaptureTarget::Files => Self::Files,
+            CaptureTarget::Code => Self::Code,
             CaptureTarget::KnowledgeHealth => Self::KnowledgeHealth,
             CaptureTarget::Profiles => Self::Profiles,
             CaptureTarget::Memory => Self::Memory,

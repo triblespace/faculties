@@ -3,6 +3,7 @@
 //! Only available behind the `widgets` feature flag.
 
 pub mod args;
+pub mod code;
 pub mod colony;
 pub mod decisions;
 pub mod diagnostics;
@@ -26,6 +27,7 @@ pub mod teams;
 pub mod timeline;
 
 pub use args::resolve_pile_path;
+pub use code::CodeViewer;
 pub use colony::ColonyViewer;
 pub use decisions::DecisionsPanel;
 pub use diagnostics::DiagnosticsViewer;

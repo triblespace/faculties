@@ -4,7 +4,7 @@ use super::{Target, Viewer};
 use crate::goals::Goals;
 use crate::storage::Storage;
 use crate::widgets::{
-    BranchTimeline, ColonyViewer, DecisionsPanel, DiagnosticsViewer, DiscordViewer, EventsViewer,
+    BranchTimeline, CodeViewer, ColonyViewer, DecisionsPanel, DiagnosticsViewer, DiscordViewer, EventsViewer,
     FilesViewer, GameWrite, GoalsBoard, KnowledgeHealthViewer, KnowledgeViewer, MailViewer,
     MemoryViewer, MessagesPanel, PriorityGame, ProfilesViewer, RelationsViewer, RulesViewer,
     SchemasViewer, SourceKey, StorageState, TeamsViewer, TimelineSource, WidgetContext,
@@ -22,6 +22,7 @@ impl Target {
             Self::Colony => &crate::widgets::colony::SOURCES,
             Self::Discord => &[SourceKey::Discord],
             Self::Files => &[SourceKey::Files],
+            Self::Code => &[SourceKey::Code],
             Self::KnowledgeHealth => &[SourceKey::Knowledge],
             Self::Profiles => &[SourceKey::Profiles],
             Self::Memory => &[SourceKey::Memory],
@@ -566,6 +567,22 @@ pub fn compose_hosted(nb: &mut NotebookCtx, target: Target, host: impl Host) {
         );
     }
 
+    if target == Target::Dashboard || target == Target::Code {
+        card(
+            nb,
+            host.clone(),
+            "code",
+            &[SourceKey::Code],
+            CodeViewer::default,
+            move |ctx, panel, sources, _open| {
+                let Some(view) = sources.dataset(SourceKey::Code) else {
+                    return;
+                };
+                panel.render(ctx, view);
+            },
+        );
+    }
+
     if target == Target::Dashboard || target == Target::Diagnostics {
         card(
             nb,
@@ -770,6 +787,7 @@ mod tests {
             (Target::Schemas, SourceKey::Schemas),
             (Target::Discord, SourceKey::Discord),
             (Target::Files, SourceKey::Files),
+            (Target::Code, SourceKey::Code),
             (Target::KnowledgeHealth, SourceKey::Knowledge),
             (Target::Profiles, SourceKey::Profiles),
             (Target::Memory, SourceKey::Memory),

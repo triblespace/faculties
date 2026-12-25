@@ -16,6 +16,7 @@ pub enum Target {
     Quota,
     Discord,
     Files,
+    Code,
     KnowledgeHealth,
     Profiles,
     Memory,
@@ -26,7 +27,7 @@ pub enum Target {
 }
 
 impl Target {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Dashboard,
         Self::Schemas,
         Self::Colony,
@@ -34,6 +35,7 @@ impl Target {
         Self::Quota,
         Self::Discord,
         Self::Files,
+        Self::Code,
         Self::KnowledgeHealth,
         Self::Profiles,
         Self::Memory,
@@ -52,6 +54,7 @@ impl Target {
             Self::Quota => "quota",
             Self::Discord => "discord",
             Self::Files => "files",
+            Self::Code => "code",
             Self::KnowledgeHealth => "knowledge-health",
             Self::Profiles => "profiles",
             Self::Memory => "memory",
@@ -85,6 +88,7 @@ impl Target {
                 "relations",
                 "memory",
                 "files",
+                "code",
                 "diagnostics",
                 "schemas",
             ],
@@ -94,6 +98,7 @@ impl Target {
             Self::Quota => &["storage", "quota"],
             Self::Discord => &["storage", "discord"],
             Self::Files => &["storage", "files"],
+            Self::Code => &["storage", "code"],
             Self::KnowledgeHealth => &["storage", "knowledge-health"],
             Self::Profiles => &["storage", "profiles"],
             Self::Memory => &["storage", "memory"],

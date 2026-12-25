@@ -27,14 +27,14 @@ fn tiny_page() -> CapturePage {
 
 #[test]
 fn target_inventory_and_original_dashboard_order_are_explicit() {
-    assert_eq!(Target::ALL.len(), 14);
+    assert_eq!(Target::ALL.len(), 15);
     assert_eq!(
         Target::ALL
             .into_iter()
             .map(Target::name)
             .collect::<BTreeSet<_>>()
             .len(),
-        14
+        15
     );
     assert_eq!(
         Target::Dashboard.card_names(),
@@ -58,6 +58,7 @@ fn target_inventory_and_original_dashboard_order_are_explicit() {
             "relations",
             "memory",
             "files",
+            "code",
             "diagnostics",
             "schemas",
         ]

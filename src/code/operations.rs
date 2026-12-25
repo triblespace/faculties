@@ -269,13 +269,13 @@ type Observed = AttachedSnapshot<CodeReader, Rank9AcceleratedSuccinctArchiveBlob
 /// holds strings keyed by content handle for the length of one command and is
 /// dropped with it. Nothing queries it, nothing joins against it, and it never
 /// answers a question the pile was not asked.
-pub(crate) struct Texts<'a> {
-    reader: &'a CodeReader,
+pub(crate) struct Texts<'a, R: BlobStoreGet = CodeReader> {
+    reader: &'a R,
     seen: HashMap<[u8; 32], String>,
 }
 
-impl<'a> Texts<'a> {
-    pub(crate) fn new(reader: &'a CodeReader) -> Self {
+impl<'a, R: BlobStoreGet> Texts<'a, R> {
+    pub(crate) fn new(reader: &'a R) -> Self {
         Self {
             reader,
             seen: HashMap::new(),
@@ -1212,11 +1212,11 @@ where
 /// answers from its newest scan, and the scan's `chosen_as` says so. Either way
 /// it is one scan per repository, the only default that does not silently mix
 /// two revisions of the same file.
-pub(crate) fn select_scans(
+/// Every scan present in `facts` with its ref marks, plus the latest ref stamp map.
+pub(crate) fn all_scans<R: BlobStoreGet>(
     facts: &FactArchive,
-    texts: &mut Texts<'_>,
-    filter: &Filter,
-) -> Result<Vec<ScanSummary>> {
+    texts: &mut Texts<'_, R>,
+) -> Result<(Vec<ScanSummary>, BTreeMap<(String, Id), i128>)> {
     // One summary per scan: a scan observed on two machines carries two
     // `created_at` values, and the later one is when it was last seen.
     let mut by_id: BTreeMap<Id, ScanSummary> = BTreeMap::new();
@@ -1261,6 +1261,15 @@ pub(crate) fn select_scans(
     for scan in &mut all {
         scan.refs.sort();
     }
+    Ok((all, stamped))
+}
+
+pub(crate) fn select_scans<R: BlobStoreGet>(
+    facts: &FactArchive,
+    texts: &mut Texts<'_, R>,
+    filter: &Filter,
+) -> Result<Vec<ScanSummary>> {
+    let (mut all, stamped) = all_scans(facts, texts)?;
     if let Some(repo) = &filter.repo {
         all.retain(|scan| &scan.repo == repo);
     }
