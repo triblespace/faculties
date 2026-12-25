@@ -3038,57 +3038,6 @@ pub struct ReadOptions {
     pub descending: bool,
 }
 
-/// One logical message and its current versions, several where they are
-/// unordered. A bare source tombstone has no observation to read.
-#[derive(Debug, Clone)]
-struct ReadMessage {
-    message_id: Id,
-    chat_id: Id,
-    versions: Vec<Option<ReadVersion>>,
-}
-
-impl ReadMessage {
-    /// The versions which still carry the message.
-    fn live(&self) -> impl Iterator<Item = &ReadVersion> {
-        self.versions
-            .iter()
-            .flatten()
-            .filter(|version| !version.deleted)
-    }
-
-    /// When the message was sent, the earliest its versions say; absent where
-    /// every version is a deletion.
-    fn live_since(&self) -> Option<i128> {
-        self.live().map(|version| version.created_at_key).min()
-    }
-}
-
-#[derive(Debug, Clone, Eq)]
-struct ReadVersion {
-    author_names: BTreeSet<Inline<Handle<UTF8String>>>,
-    deleted: bool,
-    created_at: Inline<NsTAIInterval>,
-    modified_at: Inline<NsTAIInterval>,
-    created_at_key: i128,
-    content: Option<Inline<Handle<UTF8String>>>,
-    attachments: BTreeSet<Id>,
-    /// Preserved for read-side forwarded-message extraction; excluded from
-    /// version equality because raw Graph JSON includes the transport `etag`.
-    raw: Option<Inline<Handle<UTF8String>>>,
-}
-
-impl PartialEq for ReadVersion {
-    fn eq(&self, other: &Self) -> bool {
-        self.author_names == other.author_names
-            && self.deleted == other.deleted
-            && self.created_at == other.created_at
-            && self.modified_at == other.modified_at
-            && self.created_at_key == other.created_at_key
-            && self.content == other.content
-            && self.attachments == other.attachments
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct AttachmentListOptions {
     pub chat_id: Option<String>,
@@ -3154,118 +3103,6 @@ fn parse_attachment_reference(reference: &str) -> (Option<&str>, &str) {
     (None, reference)
 }
 
-fn current_messages<P>(catalog: &P, source_id: Id) -> Result<Vec<ReadMessage>>
-where
-    P: TriblePattern,
-{
-    let message_chats = find!(
-        (message: Id, chat: Id),
-        pattern!(catalog, [
-            {
-                ?message @
-                metadata::tag: archive::kind_message,
-                teams::chat: ?chat,
-                teams::message_id: _?external,
-            },
-            {
-                ?chat @
-                metadata::tag: teams::kind_chat,
-                teams::source: source_id,
-            }
-        ])
-    )
-    .collect::<BTreeMap<_, _>>();
-    let mut result = Vec::new();
-    for (message, versions) in teams_core::current_message_states(catalog, source_id) {
-        let chat = message_chats.get(&message).copied().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Teams causal state names message {message:x} outside source {source_id:x}"
-            )
-        })?;
-        let mut distinct = Vec::new();
-        for version in versions {
-            let version = match version {
-                teams_core::MessageVersion::Present(observation) => {
-                    read_message_observation(catalog, observation, false).map(Some)
-                }
-                teams_core::MessageVersion::Deleted(observation) => {
-                    read_message_observation(catalog, observation, true).map(Some)
-                }
-                teams_core::MessageVersion::Removed => Ok(None),
-            }?;
-            // Versions which differ only in the source's etag read the same,
-            // which is not a conflict.
-            if !distinct.contains(&version) {
-                distinct.push(version);
-            }
-        }
-        result.push(ReadMessage {
-            message_id: message,
-            chat_id: chat,
-            versions: distinct,
-        });
-    }
-    Ok(result)
-}
-
-fn read_message_observation<P>(
-    catalog: &P,
-    observation_id: Id,
-    deleted: bool,
-) -> Result<ReadVersion>
-where
-    P: TriblePattern,
-{
-    // Creation time and content annotate the observation: should two writers
-    // disagree, the earliest time and the smallest handle are shown.
-    let created_at = find!(
-        created: Inline<NsTAIInterval>,
-        pattern!(catalog, [{ observation_id @ metadata::created_at: ?created }])
-    )
-    .min_by_key(|created| (interval_key(*created), *created));
-    let content = find!(
-        content: Inline<Handle<UTF8String>>,
-        pattern!(catalog, [{ observation_id @ archive::content: ?content }])
-    )
-    .min();
-    let author_names = find!(
-        name: Inline<Handle<UTF8String>>,
-        pattern!(catalog, [{ observation_id @ teams::author_name: ?name }])
-    )
-    .collect::<BTreeSet<_>>();
-    if !deleted && (created_at.is_none() || content.is_none()) {
-        bail!("present Teams observation {observation_id:x} lacks created time or content");
-    }
-    // The modification time is the observation's identity.
-    let modified_at = find!(
-        modified: Inline<NsTAIInterval>,
-        pattern!(catalog, [{ observation_id @ teams::modified_at: ?modified }])
-    )
-    .min_by_key(|modified| (interval_key(*modified), *modified))
-    .ok_or_else(|| anyhow::anyhow!("Teams message modified time is missing"))?;
-    let created_at = created_at.unwrap_or(modified_at);
-    let attachments = find!(
-        attachment: Id,
-        pattern!(catalog, [{ observation_id @ archive::attachment: ?attachment }])
-    )
-    .collect::<BTreeSet<_>>();
-    let raw = find!(
-        raw: Inline<Handle<UTF8String>>,
-        pattern!(catalog, [{ observation_id @ teams::message_raw: ?raw }])
-    )
-    .min();
-    Ok(ReadVersion {
-        author_names,
-        deleted,
-        created_at,
-        modified_at,
-        created_at_key: interval_key(created_at),
-        content,
-        attachments,
-        raw,
-    })
-}
-
 fn read_messages(
     source_id: Id,
     session: &mut TeamsSession,
@@ -3275,17 +3112,30 @@ fn read_messages(
     let chat_map = load_chat_map(&view.reader, &view.facts, source_id)?;
     let chat_filter_ids = filter_external_ids(options.chat_id.as_deref(), &chat_map, "chat")?;
     let since_key = parse_since_key(options.since.as_deref())?;
-    let mut messages = current_messages(&view.facts, source_id)?
+    let mut grouped = BTreeMap::<Id, Vec<teams_core::CurrentMessage>>::new();
+    for record in teams_core::current_messages(&view.facts, source_id)? {
+        grouped.entry(record.message).or_default().push(record);
+    }
+    let mut messages = grouped
         .into_iter()
-        .filter_map(|message| message.live_since().map(|since| (since, message)))
-        .filter(|(_, message)| {
+        .filter_map(|(message_id, mut versions)| {
+            versions.sort_by_key(|record| record.version_index);
+            let live_since = versions
+                .iter()
+                .filter(|record| !record.deleted && record.content.is_some())
+                .filter_map(|record| record.created_at.map(interval_key))
+                .min()?;
+            let chat_id = versions[0].chat;
+            Some((live_since, message_id, chat_id, versions))
+        })
+        .filter(|(_, _, chat_id, _)| {
             chat_filter_ids
                 .as_ref()
-                .is_none_or(|filter| filter.contains(&message.chat_id))
+                .is_none_or(|filter| filter.contains(chat_id))
         })
-        .filter(|(sent, _)| since_key.is_none_or(|since| *sent >= since))
+        .filter(|(sent, _, _, _)| since_key.is_none_or(|since| *sent >= since))
         .collect::<Vec<_>>();
-    messages.sort_by_key(|(sent, message)| (*sent, message.message_id));
+    messages.sort_by_key(|(sent, message_id, _, _)| (*sent, *message_id));
     if options.limit > 0 && messages.len() > options.limit {
         messages = messages.split_off(messages.len() - options.limit);
     }
@@ -3293,31 +3143,26 @@ fn read_messages(
         messages.reverse();
     }
     let mut result = Vec::new();
-    for (_, message) in messages {
+    for (_, message_id, chat_id, versions) in messages {
         let chat = chat_map
-            .get(&message.chat_id)
+            .get(&chat_id)
             .cloned()
-            .unwrap_or_else(|| format!("{}", message.chat_id));
-        let version_count = message.versions.len();
-        for (version_index, version) in message.versions.into_iter().enumerate() {
-            let content = version
-                .as_ref()
-                .filter(|version| !version.deleted)
-                .map(|version| -> Result<String> {
-                    let body = read_utf8string(
-                        &view.reader,
-                        version.content.expect("present observation has content"),
-                        "Teams message content",
-                    )?;
-                    let raw_json = version.raw.and_then(|handle| {
-                        read_utf8string(&view.reader, handle, "Teams raw message").ok()
+            .unwrap_or_else(|| format!("{}", chat_id));
+        for record in versions {
+            let content = (!record.deleted)
+                .then_some(record.content)
+                .flatten()
+                .map(|handle| -> Result<String> {
+                    let body = read_utf8string(&view.reader, handle, "Teams message content")?;
+                    let raw_json = record.raw.and_then(|raw_handle| {
+                        read_utf8string(&view.reader, raw_handle, "Teams raw message").ok()
                     });
                     Ok(message_content_with_forwards(&body, raw_json.as_deref()))
                 })
                 .transpose()?;
-            let mut author_names = version
+            let mut author_names = record
+                .author_names
                 .iter()
-                .flat_map(|version| &version.author_names)
                 .map(|handle| read_utf8string(&view.reader, *handle, "Teams author display name"))
                 .collect::<Result<Vec<_>>>()?;
             author_names.sort();
@@ -3328,14 +3173,14 @@ fn read_messages(
                 author_names.join(" / ")
             };
             result.push(ArchivedMessage {
-                id: message.message_id,
-                created_at: version.as_ref().map(|version| version.created_at),
-                modified_at: version.as_ref().map(|version| version.modified_at),
+                id: message_id,
+                created_at: record.created_at,
+                modified_at: record.modified_at,
                 chat: chat.clone(),
                 author,
                 content,
-                version_index,
-                version_count,
+                version_index: record.version_index,
+                version_count: record.version_count,
             });
         }
     }
@@ -3512,18 +3357,31 @@ where
     P: TriblePattern,
 {
     let mut rows = Vec::new();
-    for message in current_messages(catalog, source_id)? {
-        if chat_filter.is_some_and(|filter| !filter.contains(&message.chat_id))
-            || message_filter.is_some_and(|filter| !filter.contains(&message.message_id))
+    let mut grouped = BTreeMap::<(Id, Id), Vec<teams_core::CurrentMessage>>::new();
+    for record in teams_core::current_messages(catalog, source_id)? {
+        if record.deleted {
+            continue;
+        }
+        if chat_filter.is_some_and(|filter| !filter.contains(&record.chat))
+            || message_filter.is_some_and(|filter| !filter.contains(&record.message))
         {
             continue;
         }
+        grouped
+            .entry((record.message, record.chat))
+            .or_default()
+            .push(record);
+    }
+    for ((message_id, chat_id), versions) in grouped {
         // An occurrence several unordered versions carry is one occurrence,
         // listed with the version sent earliest.
         let mut occurrences = BTreeMap::<Id, (i128, Inline<NsTAIInterval>)>::new();
-        for version in message.live() {
+        for version in &versions {
+            let Some(created_at) = version.created_at else {
+                continue;
+            };
+            let sent = (interval_key(created_at), created_at);
             for attachment_id in &version.attachments {
-                let sent = (version.created_at_key, version.created_at);
                 occurrences
                     .entry(*attachment_id)
                     .and_modify(|kept| *kept = (*kept).min(sent))
@@ -3601,8 +3459,8 @@ where
             .min();
             rows.push(AttachmentRow {
                 attachment_id,
-                message_id: message.message_id,
-                chat_id: message.chat_id,
+                message_id: message_id,
+                chat_id: chat_id,
                 created_at,
                 created_at_key,
                 source_id: Some(source_id),
@@ -5042,14 +4900,9 @@ mod tests {
         );
         fixture.publish(tombstone);
         let view = load_view(&fixture);
-        let current = current_messages(&view.facts, source).unwrap();
+        let current = teams_core::current_messages(&view.facts, source).unwrap();
         assert_eq!(current.len(), 1);
-        assert_eq!(current[0].live_since(), None);
-        assert!(current[0]
-            .versions
-            .iter()
-            .flatten()
-            .all(|version| version.deleted));
+        assert!(current.iter().all(|version| version.deleted));
         assert!(read_all(&fixture.storage()).is_empty());
     }
 
@@ -7484,4 +7337,150 @@ mod tests {
         })?;
         switched.close()
     }
+
+    #[test]
+    fn read_and_viewer_share_one_current_messages_projection() {
+        let fixture = Fixture::new();
+        let source = source_fragment("tenant-a").root().unwrap();
+
+        // 1. Two unordered versions identical except for archive::author ID:
+        //    both teams_core::current_messages and teams read report a 2-way conflict.
+        let mut msg_author_a = graph_message(
+            "chat-author",
+            "msg-author",
+            "2026-08-02T10:00:00Z",
+            "2026-08-02T10:00:00Z",
+            "same body",
+        );
+        msg_author_a["from"]["user"]["id"] = json!("user-a");
+        msg_author_a["from"]["user"]["displayName"] = json!("Same Name");
+        msg_author_a["etag"] = json!("etag-a");
+        let mut msg_author_b = msg_author_a.clone();
+        msg_author_b["from"]["user"]["id"] = json!("user-b");
+        msg_author_b["etag"] = json!("etag-b");
+
+        let (p1, _) = page_fragment(
+            "tenant-a",
+            vec![msg_author_a],
+            1,
+            [],
+            "https://graph.example/a1",
+        );
+        let (p2, _) = page_fragment(
+            "tenant-a",
+            vec![msg_author_b],
+            1,
+            [],
+            "https://graph.example/a2",
+        );
+        fixture.publish(p1);
+        fixture.publish(p2);
+
+        let view = load_view(&fixture);
+        let shared = teams_core::current_messages(&view.facts, source).unwrap();
+        let read = archived(&fixture.storage());
+        assert_eq!(
+            shared.len(),
+            2,
+            "viewer/shared must show author-id conflict: {shared:?}"
+        );
+        assert_eq!(
+            read.len(),
+            2,
+            "teams read must agree on author-id conflict: {read:?}"
+        );
+        assert!(shared.iter().all(|m| m.version_count == 2));
+        assert!(read.iter().all(|m| m.version_count == 2));
+
+        // 2. Two unordered versions differing only in etag / raw JSON:
+        //    collapse to 1 version in both while preserving raw JSON for forwarded content.
+        let mut msg_etag_a = graph_message(
+            "chat-etag",
+            "msg-etag",
+            "2026-08-02T11:00:00Z",
+            "2026-08-02T11:00:00Z",
+            "hello",
+        );
+        msg_etag_a["etag"] = json!("etag-1");
+        let mut msg_etag_b = msg_etag_a.clone();
+        msg_etag_b["etag"] = json!("etag-2");
+
+        let (e1, _) = page_fragment(
+            "tenant-a",
+            vec![msg_etag_a],
+            1,
+            [],
+            "https://graph.example/e1",
+        );
+        let (e2, _) = page_fragment(
+            "tenant-a",
+            vec![msg_etag_b],
+            1,
+            [],
+            "https://graph.example/e2",
+        );
+        fixture.publish(e1);
+        fixture.publish(e2);
+
+        let view = load_view(&fixture);
+        let etag_read: Vec<_> = archived(&fixture.storage())
+            .into_iter()
+            .filter(|m| m.chat == "chat-etag")
+            .collect();
+        assert_eq!(etag_read.len(), 1);
+        assert_eq!(etag_read[0].version_count, 1);
+        let dual_msg = etag_read[0].id;
+        let etag_shared: Vec<_> = teams_core::current_messages(&view.facts, source)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.message == dual_msg)
+            .collect();
+        assert_eq!(etag_shared.len(), 1);
+        assert_eq!(etag_shared[0].version_count, 1);
+        assert!(etag_shared[0].raw.is_some());
+
+        // 3. Message entity reused under two chat ids in the same source:
+        //    both shared projection and read pick the exact same smallest chat id.
+        let orig_chat = etag_shared[0].chat;
+        let mut dual = Fragment::empty();
+        let chat_a_frag = entity! {
+            metadata::tag: teams::kind_chat,
+            teams::source: source,
+            teams::chat_id: "chat-dual-a",
+        };
+        let chat_b_frag = entity! {
+            metadata::tag: teams::kind_chat,
+            teams::source: source,
+            teams::chat_id: "chat-dual-b",
+        };
+        let chat_a = chat_a_frag.root().unwrap();
+        let chat_b = chat_b_frag.root().unwrap();
+        dual += chat_a_frag;
+        dual += chat_b_frag;
+        let msg_ref = ExclusiveId::force_ref(&dual_msg);
+        dual += entity! { &msg_ref @ teams::chat: chat_a, teams::chat: chat_b };
+        fixture.publish(dual);
+
+        let view = load_view(&fixture);
+        let dual_shared = teams_core::current_messages(&view.facts, source)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.message == dual_msg)
+            .unwrap();
+        let dual_read = archived(&fixture.storage())
+            .into_iter()
+            .find(|m| m.id == dual_msg)
+            .unwrap();
+        let expected_chat_id = orig_chat.min(chat_a).min(chat_b);
+        assert_eq!(dual_shared.chat, expected_chat_id);
+        let expected_chat_name = if expected_chat_id == orig_chat {
+            "chat-etag"
+        } else if expected_chat_id == chat_a {
+            "chat-dual-a"
+        } else {
+            "chat-dual-b"
+        };
+        assert_eq!(dual_read.chat, expected_chat_name);
+    }
+
 }

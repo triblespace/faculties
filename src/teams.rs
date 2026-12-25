@@ -126,6 +126,10 @@ pub struct CurrentMessage {
     pub author_names: Vec<TextHandle>,
     pub content: Option<TextHandle>,
     pub attachments: Vec<Id>,
+    /// Preserved for read-side forwarded-message extraction; excluded from
+    /// version-collapse equality because raw Graph JSON includes the transport
+    /// `etag`.
+    pub raw: Option<TextHandle>,
     pub version_index: usize,
     pub version_count: usize,
 }
@@ -1042,6 +1046,7 @@ where
                 *kept
                     == CurrentMessage {
                         observation: kept.observation,
+                        raw: kept.raw,
                         ..record.clone()
                     }
             }) {
@@ -1092,6 +1097,7 @@ where
             author_names: Vec::new(),
             content: None,
             attachments: Vec::new(),
+            raw: None,
             version_index: 0,
             version_count: 1,
         });
@@ -1135,6 +1141,11 @@ where
     .collect::<BTreeSet<_>>()
     .into_iter()
     .collect();
+    let raw = find!(
+        value: TextHandle,
+        pattern!(catalog, [{ observation_id @ teams::message_raw: ?value }])
+    )
+    .min();
     if !deleted && (created_at.is_none() || content.is_none()) {
         bail!("present Teams observation {observation_id:x} lacks creation time or content");
     }
@@ -1149,6 +1160,7 @@ where
         author_names,
         content,
         attachments,
+        raw,
         version_index: 0,
         version_count: 1,
     })
