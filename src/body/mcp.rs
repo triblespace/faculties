@@ -47,8 +47,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "body_intent_get",
-        description: "Read the current sparse VLA intent from a complete frozen fact/payload snapshot. This does not execute it or contact a robot.",
-        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        description: "Read the current sparse VLA intent from a complete frozen fact/payload snapshot. With include_meta=true, returns id, tai_ns, created_at, a blank line, and the verbatim intent text (or 'none' if unset). This does not execute it or contact a robot.",
+        input_schema: r#"{"type":"object","properties":{"include_meta":{"type":"boolean","default":false}},"additionalProperties":false}"#,
     },
     Tool {
         name: "body_intent_set",
@@ -73,6 +73,12 @@ struct Empty {}
 #[serde(deny_unknown_fields)]
 struct Id {
     id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentGet {
+    #[serde(default)]
+    include_meta: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,8 +236,13 @@ impl Faculty for Body {
                 out.emit(view.value)
             }
             "body_intent_get" => {
-                let _: Empty = decode_arguments(arguments)?;
-                presentation::intent(self.operations.intent()?.as_ref(), out)
+                let args: IntentGet = decode_arguments(arguments)?;
+                let current = self.operations.intent()?;
+                if args.include_meta {
+                    presentation::intent_with_meta(current.as_ref(), out)
+                } else {
+                    presentation::intent(current.as_ref(), out)
+                }
             }
             "body_intent_set" => {
                 let args: Intent = decode_arguments(arguments)?;

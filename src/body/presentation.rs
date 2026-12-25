@@ -192,6 +192,18 @@ pub fn intent(value: Option<&IntentObservation>, out: &mut Out<'_>) -> Result<()
         None => out.line("(no intent yet — gemma hasn't reasoned anything)"),
     }
 }
+pub fn intent_with_meta(value: Option<&IntentObservation>, out: &mut Out<'_>) -> Result<()> {
+    match value {
+        Some(value) => {
+            out.line(format!("id: {:x}", value.id))?;
+            out.line(format!("tai_ns: {}", value.tai_ns))?;
+            out.line(format!("created_at: {}", format_time(value.tai_ns)))?;
+            out.line("")?;
+            out.line(&value.text)
+        }
+        None => out.line("none"),
+    }
+}
 pub fn list(rows: &[CaptureSummary], out: &mut Out<'_>) -> Result<()> {
     if rows.is_empty() {
         return out
