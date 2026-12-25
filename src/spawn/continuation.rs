@@ -112,10 +112,17 @@ pub fn zooid_tail_past<P: TriblePattern>(
     // from it. Contexts that share a tail are one history.
     let distinct: BTreeSet<Id> = tails.values().copied().collect();
     for &ctx in &contexts {
-        continued.extend(find!(
-            tail: Id,
-            pattern!(facts, [{ ctx @ context::continues: ?tail }])
-        ));
+        // A resumed context whose content-addressed opening re-presents the
+        // exact chain ending at `tail` before its first new turn has not moved
+        // past `tail` yet; its own `context::continues` must not hide `tail`.
+        let own_tail = tails.get(&ctx).copied();
+        continued.extend(
+            find!(
+                tail: Id,
+                pattern!(facts, [{ ctx @ context::continues: ?tail }])
+            )
+            .filter(|tail| Some(*tail) != own_tail),
+        );
     }
     let newest: Vec<Id> = distinct
         .iter()
@@ -530,5 +537,43 @@ pub(crate) mod tests {
         let error = format!("{:#}", archive.tail("zooid-b").unwrap_err());
         assert!(error.contains(&format!("{hollow:x}")), "{error}");
         assert!(error.contains("hold no archived node"), "{error}");
+    }
+
+    #[test]
+    fn a_resumed_context_ending_at_its_own_continued_tail_keeps_that_tail() {
+        let mut archive = Archive::default();
+        let (one, two) = (ctx(), ctx());
+        archive.named(one, "zooid-a");
+        let root = archive.node(None, one);
+        let tail = archive.node(Some(root), one);
+
+        // Before `two` writes its first new turn, re-presenting the exact same
+        // content-addressed chain gives `two` the same tail it continues.
+        archive.named(two, "zooid-a");
+        archive.continues(two, tail);
+        archive.observe(root, two);
+        archive.observe(tail, two);
+        assert_eq!(archive.tail("zooid-a").unwrap(), Some(tail));
+
+        // As soon as `two` advances to a newer node, `tail` becomes behind.
+        let newer = archive.node(Some(tail), two);
+        assert_eq!(archive.tail("zooid-a").unwrap(), Some(newer));
+    }
+
+    #[test]
+    fn mutual_continuation_cycle_between_distinct_tails_still_refuses() {
+        let mut archive = Archive::default();
+        let (one, two) = (ctx(), ctx());
+        archive.named(one, "zooid-a");
+        archive.named(two, "zooid-a");
+        let tail_one = archive.chain(None, one, 2);
+        let tail_two = archive.chain(None, two, 2);
+        archive.continues(one, tail_two);
+        archive.continues(two, tail_one);
+        let error = format!("{:#}", archive.tail("zooid-a").unwrap_err());
+        assert!(
+            error.contains("is continued by another of its contexts"),
+            "{error}"
+        );
     }
 }
