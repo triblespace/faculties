@@ -293,6 +293,9 @@ fn explicit_utc_and_typed_argument_constraints_hold_before_storage() {
             r#"{"id":"ab","text":"literal","file":"/host"}"#,
         ),
         ("events_show", r#"{"id":"@-"}"#),
+        ("events_add", r#"{"summary":"x","from":"2026-09-10","tags":["   "]}"#),
+        ("events_list", r##"{"from":"2026-09-01","to":"2026-09-30","tags":["#"]}"##),
+        ("events_next", r#"{"tags":["   "]}"#),
         ("events_cancel", r#"{"id":""}"#),
         (
             "events_ingest",
@@ -338,4 +341,65 @@ fn output_failure_does_not_repeat_calendar_publication() {
     assert_eq!(emissions, 1);
     assert_eq!(fixture.commits(), 1);
     assert_eq!(fixture.operations().list(window(), false).unwrap().len(), 1);
+}
+
+#[test]
+fn events_mcp_tags_add_show_list_and_next_filter() {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter();
+    let invoke = |tool: &str, args: serde_json::Value| -> String {
+        collect(|out| {
+            adapter.call(
+                tool,
+                Bytes::from_source(args.to_string().into_bytes()),
+                out,
+            )
+        })
+        .unwrap()
+    };
+
+    let added = invoke(
+        "events_add",
+        serde_json::json!({
+            "summary": "Bremen Startup Pitch",
+            "from": "2026-10-12T16:00:00Z",
+            "to": "2026-10-12T18:00:00Z",
+            "tags": ["#Bremen", "Funding", "bremen"],
+        }),
+    );
+    let id = added.trim().strip_prefix("Added event ").unwrap().to_owned();
+    let _other = invoke(
+        "events_add",
+        serde_json::json!({
+            "summary": "Hamburg Design Fair",
+            "from": "2026-10-11T10:00:00Z",
+            "to": "2026-10-11T12:00:00Z",
+            "tags": ["hamburg"],
+        }),
+    );
+
+    let shown = invoke("events_show", serde_json::json!({ "id": id }));
+    assert!(shown.contains("tags:     #bremen #funding"), "{shown}");
+
+    let filtered = invoke(
+        "events_list",
+        serde_json::json!({
+            "from": "2026-10-01T00:00:00Z",
+            "to": "2026-10-31T00:00:00Z",
+            "tags": ["bremen", "#funding"],
+        }),
+    );
+    assert!(filtered.contains("Bremen Startup Pitch"), "{filtered}");
+    assert!(filtered.contains("#bremen #funding"), "{filtered}");
+    assert!(!filtered.contains("Hamburg Design Fair"), "{filtered}");
+
+    let next = invoke(
+        "events_next",
+        serde_json::json!({
+            "after": "2026-10-01T00:00:00Z",
+            "tags": ["funding"],
+        }),
+    );
+    assert!(next.contains("Bremen Startup Pitch"), "{next}");
+    assert!(!next.contains("Hamburg Design Fair"), "{next}");
 }

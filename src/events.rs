@@ -71,6 +71,9 @@ pub struct EventDraft {
     pub recurrence_id: Option<IntervalValue>,
     /// RFC 5545 LAST-MODIFIED, a point interval.
     pub last_modified: Option<IntervalValue>,
+    /// User-supplied or iCalendar `CATEGORIES` tags (normalized on write into
+    /// canonical `metadata::tag` entities carrying `metadata::name`).
+    pub tags: BTreeSet<String>,
 }
 
 /// One exact event projected from an Events collection. Text fields are the
@@ -94,6 +97,8 @@ pub struct EventRow {
     pub tzid: Option<TextHandle>,
     pub recurrence_id: Option<IntervalValue>,
     pub last_modified: Option<IntervalValue>,
+    /// Handles of normalized tag names attached via `metadata::tag` -> `metadata::name`.
+    pub tags: BTreeSet<TextHandle>,
 }
 
 /// One intrinsic note attached to an event.
@@ -110,6 +115,92 @@ fn validate_label(field: &str, value: &str) -> Result<()> {
         bail!("{field} contains a NUL byte");
     }
     Ok(())
+}
+
+/// Normalize one event tag (from `events_add` or iCalendar `CATEGORIES`):
+/// trims outer whitespace and any leading `#`, rejects empty or control bytes,
+/// and folds to lowercase so tags match across callers and faculties.
+pub fn normalize_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        bail!("event tag must not be empty");
+    }
+    if trimmed.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n')) {
+        bail!("event tag contains a forbidden control character");
+    }
+    Ok(trimmed.to_lowercase())
+}
+
+/// Escape RFC 5545 TEXT characters (`\`, `,`, `;`, newline) for iCalendar export.
+pub fn escape_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Split an RFC 5545 comma-separated TEXT list (such as `CATEGORIES`) on
+/// unescaped commas and unescape each item.
+pub fn split_ical_text_list(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            current.push('\\');
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == ',' {
+            items.push(unescape_text(&current));
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    items.push(unescape_text(&current));
+    items
+}
+
+fn is_events_kind_anchor(id: Id) -> bool {
+    matches!(
+        id,
+        KIND_EVENT_ID
+            | KIND_NOTE_ID
+            | KIND_CANCELLATION_ID
+            | KIND_REREADING_ID
+            | KIND_EXPORT_ID
+    )
+}
+
+/// Normalized tag name handles attached to `event_id` via `metadata::tag`
+/// pointing at tag entities carrying `metadata::name`.
+pub fn event_tag_handles<P>(space: &P, event_id: Id) -> BTreeSet<TextHandle>
+where
+    P: TriblePattern + ?Sized,
+{
+    find!(
+        (tag_id: Id, name: TextHandle),
+        pattern!(space, [
+            { event_id @ metadata::tag: ?tag_id },
+            { ?tag_id @ metadata::name: ?name },
+        ])
+    )
+    .filter(|(tag_id, _)| !is_events_kind_anchor(*tag_id))
+    .map(|(_, name)| name)
+    .collect()
 }
 
 fn validate_uid(uid: &str) -> Result<()> {
@@ -184,6 +275,9 @@ fn validate_draft_values(draft: &EventDraft) -> Result<()> {
     if let Some(recurrence_id) = draft.recurrence_id {
         validate_point("event RECURRENCE-ID", recurrence_id)?;
     }
+    for tag in &draft.tags {
+        normalize_tag(tag)?;
+    }
     Ok(())
 }
 
@@ -230,9 +324,11 @@ fn event_record(
     tzid: Option<TextHandle>,
     recurrence_id: Option<IntervalValue>,
     last_modified: Option<IntervalValue>,
+    tags: &BTreeSet<Id>,
 ) -> Fragment {
     entity! {
         metadata::tag: &KIND_EVENT_ID,
+        metadata::tag*: tags.iter(),
         event::ical_uid: uid,
         event::summary: summary,
         event::description?: description.as_ref(),
@@ -291,6 +387,21 @@ pub fn event_fragment(draft: &EventDraft) -> Result<Fragment> {
     let status = fragment.put(draft.status.clone());
     let transp = fragment.put(draft.transp.clone());
     let tzid = draft.tzid.as_ref().map(|zone| fragment.put(zone.clone()));
+    let mut tag_ids = BTreeSet::new();
+    let mut tag_handles = BTreeSet::new();
+    let mut tag_facts = TribleSet::new();
+    for raw_tag in &draft.tags {
+        let normalized = normalize_tag(raw_tag)?;
+        let handle = fragment.put::<blobencodings::UTF8String, _>(normalized);
+        let tag_entity = entity! { metadata::name: handle };
+        let tag_id = tag_entity.root().expect("intrinsic tag entity has one root");
+        if is_events_kind_anchor(tag_id) {
+            bail!("event tag conflicts with reserved Events kind anchor {tag_id:x}");
+        }
+        tag_ids.insert(tag_id);
+        tag_handles.insert(handle);
+        tag_facts += tag_entity.facts().clone();
+    }
     let record = event_record(
         uid,
         summary,
@@ -308,6 +419,7 @@ pub fn event_fragment(draft: &EventDraft) -> Result<Fragment> {
         tzid,
         draft.recurrence_id,
         draft.last_modified,
+        &tag_ids,
     );
     let row = EventRow {
         id: record.root().expect("event record has one root"),
@@ -327,9 +439,11 @@ pub fn event_fragment(draft: &EventDraft) -> Result<Fragment> {
         tzid,
         recurrence_id: draft.recurrence_id,
         last_modified: draft.last_modified,
+        tags: tag_handles,
     };
     validate_event_values(&row)?;
     fragment += record;
+    fragment += tag_facts;
     Ok(fragment)
 }
 
@@ -624,6 +738,7 @@ where
                 pattern!(space, [{ id @ event::last_modified: ?value }])
             )
             .next(),
+            tags: event_tag_handles(space, id),
         };
         validate_event_values(&row).is_ok().then_some(row)
     })
@@ -849,6 +964,7 @@ mod tests {
             tzid: None,
             recurrence_id: None,
             last_modified: None,
+            tags: BTreeSet::new(),
         }
     }
 

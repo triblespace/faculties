@@ -50,6 +50,17 @@ pub fn occurrences(occurrences: &[Occurrence], out: &mut Out<'_>) -> Result<()> 
         if occurrence.status != STATUS_CONFIRMED {
             line.push_str(&format!("  [{}]", occurrence.status));
         }
+        if !occurrence.tags.is_empty() {
+            line.push_str("  ");
+            line.push_str(
+                &occurrence
+                    .tags
+                    .iter()
+                    .map(|tag| format!("#{tag}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
         out.line(line)?;
     }
     Ok(())
@@ -124,6 +135,15 @@ pub fn show(detail: &Noted<EventDetail>, out: &mut Out<'_>) -> Result<()> {
         out.line(format!("  rrule:    {rrule}"))?;
     }
     out.line(format!("  uid:      {}", detail.uid))?;
+    if !detail.tags.is_empty() {
+        let tags = detail
+            .tags
+            .iter()
+            .map(|tag| format!("#{tag}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.line(format!("  tags:     {tags}"))?;
+    }
     if let Some(description) = &detail.description {
         out.line("  ----")?;
         for line in description.lines() {
