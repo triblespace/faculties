@@ -961,6 +961,125 @@ where
     Ok((bytes, stats))
 }
 
+/// Result of fitting, calibrating on held-out clips, and enrolling a `VP03` voiceprint.
+#[cfg(feature = "discord-hearing")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibratedVoiceprintEnrollment {
+    pub summary: VoiceprintEnrollmentSummary,
+    pub calibration: mary::models::voxtral::voiceprint::VoiceprintCalibration,
+}
+
+/// Fit a `VP03` speaker voiceprint from training clips and calibrate its
+/// open-set `min_score` threshold on disjoint held-out positive and negative
+/// calibration clips (`Frozen_Mid`: `0.5 * (max(calib_neg) + quantile(calib_pos, pos_quantile))`).
+#[cfg(feature = "discord-hearing")]
+#[allow(clippy::too_many_arguments)]
+pub fn fit_and_calibrate_voiceprint_from_clips<F>(
+    train_positive: &[Vec<f32>],
+    train_background_speech: &[Vec<f32>],
+    train_background_nonspeech: &[Vec<f32>],
+    calib_positive: &[Vec<f32>],
+    calib_negative: &[Vec<f32>],
+    living_room_augment: bool,
+    pos_quantile: f32,
+    mut extract_frames: F,
+) -> Result<(
+    Vec<u8>,
+    VoiceprintFitStats,
+    mary::models::voxtral::voiceprint::VoiceprintCalibration,
+)>
+where
+    F: FnMut(&[f32]) -> Result<(Vec<f32>, usize, usize)>,
+{
+    use mary::models::voxtral::voiceprint::{
+        SpeakerVoiceprint, active_frame_mask, calibrate_voiceprint_threshold,
+    };
+
+    ensure!(
+        !calib_positive.is_empty(),
+        "voiceprint calibration requires at least one held-out positive clip"
+    );
+    ensure!(
+        !calib_negative.is_empty(),
+        "voiceprint calibration requires at least one held-out negative clip"
+    );
+
+    let (bytes, stats) = fit_voiceprint_from_clips(
+        train_positive,
+        train_background_speech,
+        train_background_nonspeech,
+        living_room_augment,
+        &mut extract_frames,
+    )?;
+    let vp = SpeakerVoiceprint::from_le_bytes(&bytes)?;
+
+    let mut extract_calib = |clips: &[Vec<f32>], label: &str| -> Result<Vec<(Vec<f32>, usize, Vec<bool>)>> {
+        let mut out = Vec::with_capacity(clips.len());
+        for (idx, pcm) in clips.iter().enumerate() {
+            ensure!(!pcm.is_empty(), "{label} clip {idx} is empty");
+            let (frames, count, dim) = extract_frames(pcm)
+                .with_context(|| format!("extract encoder frames for {label} clip {idx}"))?;
+            ensure!(dim == stats.dim, "{label} clip {idx} dim {dim} != {}", stats.dim);
+            ensure!(count > 0 && frames.len() == count * dim, "{label} clip {idx} invalid frame shape");
+            let mask = active_frame_mask(
+                pcm,
+                count,
+                VOICEPRINT_SAMPLES_PER_FRAME,
+                VOICEPRINT_ACTIVE_RMS_THRESHOLD,
+            );
+            out.push((frames, count, mask));
+        }
+        Ok(out)
+    };
+
+    let pos_cal = extract_calib(calib_positive, "calib_positive")?;
+    let neg_cal = extract_calib(calib_negative, "calib_negative")?;
+    let pos_refs: Vec<(&[f32], usize, Option<&[bool]>)> = pos_cal
+        .iter()
+        .map(|(f, c, m)| (f.as_slice(), *c, Some(m.as_slice())))
+        .collect();
+    let neg_refs: Vec<(&[f32], usize, Option<&[bool]>)> = neg_cal
+        .iter()
+        .map(|(f, c, m)| (f.as_slice(), *c, Some(m.as_slice())))
+        .collect();
+    let calibration = calibrate_voiceprint_threshold(&vp, &pos_refs, &neg_refs, pos_quantile)?;
+    Ok((bytes, stats, calibration))
+}
+
+/// Fit and calibrate a `VP03` speaker voiceprint using a resident
+/// [`mary::hear::Ears`] encoder (`Ears::encode_prosody_frames` — exact 31-step
+/// live silence prefix, zero LM decoder steps, zero sampled tokens).
+#[cfg(feature = "discord-hearing")]
+#[allow(clippy::too_many_arguments)]
+pub fn fit_and_calibrate_voiceprint_with_ears(
+    ears: &mary::hear::Ears,
+    train_positive: &[Vec<f32>],
+    train_background_speech: &[Vec<f32>],
+    train_background_nonspeech: &[Vec<f32>],
+    calib_positive: &[Vec<f32>],
+    calib_negative: &[Vec<f32>],
+    living_room_augment: bool,
+    pos_quantile: f32,
+) -> Result<(
+    Vec<u8>,
+    VoiceprintFitStats,
+    mary::models::voxtral::voiceprint::VoiceprintCalibration,
+)> {
+    fit_and_calibrate_voiceprint_from_clips(
+        train_positive,
+        train_background_speech,
+        train_background_nonspeech,
+        calib_positive,
+        calib_negative,
+        living_room_augment,
+        pos_quantile,
+        |pcm| {
+            let pf = ears.encode_prosody_frames(pcm);
+            Ok((pf.frames, pf.count, pf.dim))
+        },
+    )
+}
+
 #[cfg(feature = "discord-hearing")]
 impl Voice {
     /// Fit a `VP03` speaker voiceprint from `16 kHz` mono PCM clips (optionally
@@ -999,6 +1118,85 @@ impl Voice {
             min_score,
             stats,
         })
+    }
+
+    /// Fit a `VP03` voiceprint, calibrate `min_score` on disjoint held-out
+    /// clips, verify clean positive/negative separation (`validate_separated()`),
+    /// and enroll it into the `Voice` collection for `person`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enroll_calibrated_voiceprint_from_clips<F>(
+        &self,
+        person: Id,
+        train_positive: &[Vec<f32>],
+        train_background_speech: &[Vec<f32>],
+        train_background_nonspeech: &[Vec<f32>],
+        calib_positive: &[Vec<f32>],
+        calib_negative: &[Vec<f32>],
+        living_room_augment: bool,
+        pos_quantile: f32,
+        extract_frames: F,
+    ) -> Result<CalibratedVoiceprintEnrollment>
+    where
+        F: FnMut(&[f32]) -> Result<(Vec<f32>, usize, usize)>,
+    {
+        let (bytes, stats, calibration) = fit_and_calibrate_voiceprint_from_clips(
+            train_positive,
+            train_background_speech,
+            train_background_nonspeech,
+            calib_positive,
+            calib_negative,
+            living_room_augment,
+            pos_quantile,
+            extract_frames,
+        )?;
+        calibration.validate_separated()?;
+        let min_score = f64::from(calibration.min_score);
+        let voiceprint_id = self.enroll_voiceprint(
+            person,
+            bytes,
+            min_score,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+        Ok(CalibratedVoiceprintEnrollment {
+            summary: VoiceprintEnrollmentSummary {
+                voiceprint_id,
+                person,
+                min_score,
+                stats,
+            },
+            calibration,
+        })
+    }
+
+    /// Fit, calibrate, and enroll a `VP03` voiceprint directly through the live
+    /// resident [`mary::hear::Ears`] encoder (zero sampled tokens).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enroll_voiceprint_from_clips_with_ears(
+        &self,
+        person: Id,
+        ears: &mary::hear::Ears,
+        train_positive: &[Vec<f32>],
+        train_background_speech: &[Vec<f32>],
+        train_background_nonspeech: &[Vec<f32>],
+        calib_positive: &[Vec<f32>],
+        calib_negative: &[Vec<f32>],
+        living_room_augment: bool,
+        pos_quantile: f32,
+    ) -> Result<CalibratedVoiceprintEnrollment> {
+        self.enroll_calibrated_voiceprint_from_clips(
+            person,
+            train_positive,
+            train_background_speech,
+            train_background_nonspeech,
+            calib_positive,
+            calib_negative,
+            living_room_augment,
+            pos_quantile,
+            |pcm| {
+                let pf = ears.encode_prosody_frames(pcm);
+                Ok((pf.frames, pf.count, pf.dim))
+            },
+        )
     }
 }
 
@@ -2018,5 +2216,126 @@ mod voiceprint_enrollment_tests {
             "expected Unknown on orthogonal background speaker, got {miss:?}"
         );
         storage.close().unwrap();
+    }
+
+    #[cfg(feature = "discord-hearing")]
+    #[test]
+    fn enroll_calibrated_voiceprint_enrolls_separated_and_refuses_overlap() {
+        use mary::models::voxtral::voiceprint::{
+            AttributionConfig, DEFAULT_CALIB_POS_QUANTILE,
+        };
+        use triblespace::core::id::genid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("cal-voiceprint.pile");
+        let key = dir.path().join("cal-voiceprint.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = crate::storage::Storage::new(pile, Some(key));
+        let voice = Voice::with_storage(storage);
+
+        let sine = |freq: f32, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| 0.25 * (2.0 * std::f32::consts::PI * freq * (i as f32) / 16_000.0).sin())
+                .collect()
+        };
+        let train_pos = vec![sine(220.0, 2_560), sine(230.0, 2_560)];
+        let train_bg = vec![sine(660.0, 2_560), sine(710.0, 2_560)];
+        let calib_pos = vec![sine(225.0, 2_560), sine(235.0, 2_560)];
+        let calib_neg = vec![sine(680.0, 2_560), sine(740.0, 2_560)];
+
+        // Deterministic spectral-band feature extractor (dim = 4, 2 frames per clip).
+        let extract = |pcm: &[f32]| -> Result<(Vec<f32>, usize, usize)> {
+            let energy_at = |freq: f32| -> f32 {
+                let (mut re, mut im) = (0.0f32, 0.0f32);
+                for (i, &x) in pcm.iter().enumerate() {
+                    let ph = 2.0 * std::f32::consts::PI * freq * (i as f32) / 16_000.0;
+                    re += x * ph.cos();
+                    im += x * ph.sin();
+                }
+                (re * re + im * im).sqrt() / (pcm.len().max(1) as f32)
+            };
+            let f = [
+                energy_at(225.0),
+                energy_at(690.0),
+                0.05,
+                0.02,
+            ];
+            Ok((vec![f[0], f[1], f[2], f[3], f[0], f[1], f[2], f[3]], 2, 4))
+        };
+
+        let person = *genid();
+        // 1. Overlapping calibration clips (swapped) must fail loudly with zero commits.
+        let err = voice
+            .enroll_calibrated_voiceprint_from_clips(
+                person,
+                &train_pos,
+                &train_bg,
+                &[],
+                &calib_neg,
+                &calib_pos,
+                false,
+                DEFAULT_CALIB_POS_QUANTILE,
+                extract,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not separated"), "unexpected err: {err:#}");
+        assert!(voice.voiceprints().unwrap().value.is_empty());
+
+        // 2. Cleanly separated calibration clips enroll with auto-calibrated min_score.
+        let enrolled = voice
+            .enroll_calibrated_voiceprint_from_clips(
+                person,
+                &train_pos,
+                &train_bg,
+                &[],
+                &calib_pos,
+                &calib_neg,
+                false,
+                DEFAULT_CALIB_POS_QUANTILE,
+                extract,
+            )
+            .unwrap();
+        assert!(enrolled.calibration.separated);
+        assert_eq!(enrolled.summary.person, person);
+        assert!(
+            enrolled.summary.min_score > f64::from(enrolled.calibration.neg_max)
+                && enrolled.summary.min_score < f64::from(enrolled.calibration.pos_quantile_score)
+        );
+
+        let bank = voice.load_speaker_bank().unwrap().value;
+        assert_eq!(bank.len(), 1);
+        let (pf_pos, c_pos, d_pos) = extract(&sine(228.0, 2_560)).unwrap();
+        let dec_pos = bank
+            .attribute_frames(
+                &mary::hear::ProsodyFrames {
+                    frames: pf_pos,
+                    count: c_pos,
+                    dim: d_pos,
+                },
+                None,
+                AttributionConfig::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            dec_pos,
+            crate::discord::SpeakerAttribution::Identified { person: p, .. } if p == person
+        ));
+        let (pf_neg, c_neg, d_neg) = extract(&sine(700.0, 2_560)).unwrap();
+        let dec_neg = bank
+            .attribute_frames(
+                &mary::hear::ProsodyFrames {
+                    frames: pf_neg,
+                    count: c_neg,
+                    dim: d_neg,
+                },
+                None,
+                AttributionConfig::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            dec_neg,
+            crate::discord::SpeakerAttribution::Unknown { .. }
+        ));
     }
 }

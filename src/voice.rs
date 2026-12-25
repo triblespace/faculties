@@ -15,8 +15,14 @@ pub mod routing;
 pub mod stream;
 pub mod synthesis;
 #[cfg(feature = "discord-hearing")]
+pub use mary::models::voxtral::voiceprint::{
+    VoiceprintCalibration, DEFAULT_CALIB_POS_QUANTILE,
+};
+#[cfg(feature = "discord-hearing")]
 pub use operations::{
-    decode_wav_16k_mono, fit_voiceprint_from_clips, LoadedSpeakerBank, VoiceprintEnrollmentSummary,
+    decode_wav_16k_mono, fit_and_calibrate_voiceprint_from_clips,
+    fit_and_calibrate_voiceprint_with_ears, fit_voiceprint_from_clips,
+    CalibratedVoiceprintEnrollment, LoadedSpeakerBank, VoiceprintEnrollmentSummary,
     VoiceprintFitStats, VOICEPRINT_ACTIVE_RMS_THRESHOLD, VOICEPRINT_DEFAULT_CG_ITERS,
     VOICEPRINT_DEFAULT_SHRINK_FRAC, VOICEPRINT_SAMPLE_RATE, VOICEPRINT_SAMPLES_PER_FRAME,
 };

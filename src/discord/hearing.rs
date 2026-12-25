@@ -1372,29 +1372,38 @@ mod voxtral {
     /// Samples per 80 ms Voxtral encoder frame at 16 kHz.
     const SAMPLES_PER_FRAME: usize = 1_280;
 
-    fn load_optional_speaker_bank(
+    pub(super) fn load_optional_speaker_bank(
         storage: &crate::storage::Storage,
+        last_logged_count: &std::sync::Mutex<Option<usize>>,
     ) -> Option<Arc<LoadedSpeakerBank>> {
+        let mut last = last_logged_count.lock().unwrap_or_else(|e| e.into_inner());
         match crate::voice::Voice::with_storage(storage.clone()).load_speaker_bank() {
             Ok(noted) => {
-                for note in &noted.notes {
-                    eprintln!("[discord] speaker bank note: {note}");
+                let count = noted.value.len();
+                let changed = *last != Some(count);
+                if changed {
+                    for note in &noted.notes {
+                        eprintln!("[discord] speaker bank note: {note}");
+                    }
+                    if count == 0 {
+                        if last.is_some() {
+                            eprintln!("[discord] speaker bank cleared (0 enrolled speakers)");
+                        }
+                    } else {
+                        eprintln!("[discord] speaker bank ready ({count} enrolled speaker(s))");
+                    }
+                    *last = Some(count);
                 }
-                if noted.value.is_empty() {
-                    None
-                } else {
-                    eprintln!(
-                        "[discord] speaker bank ready ({} enrolled speaker(s))",
-                        noted.value.len()
-                    );
-                    Some(Arc::new(noted.value))
-                }
+                (count > 0).then(|| Arc::new(noted.value))
             }
             Err(error) => {
-                eprintln!(
-                    "[discord] speaker attribution off (could not load Voice speaker bank): \
-                     {error:#}"
-                );
+                if *last != Some(0) {
+                    eprintln!(
+                        "[discord] speaker attribution off (could not load Voice speaker bank): \
+                         {error:#}"
+                    );
+                    *last = Some(0);
+                }
                 None
             }
         }
@@ -1428,7 +1437,8 @@ mod voxtral {
 
     pub struct Voxtral {
         ears: mary::hear::Ears,
-        speaker_bank: Option<Arc<LoadedSpeakerBank>>,
+        storage: crate::storage::Storage,
+        last_bank_count: std::sync::Mutex<Option<usize>>,
     }
 
     impl Voxtral {
@@ -1441,8 +1451,13 @@ mod voxtral {
             let ears = mary::hear::Ears::load(&models, Default::default())
                 .with_context(|| format!("load Voxtral from the models of {}", pile.display()))?;
             let storage = crate::storage::Storage::new(pile.to_path_buf(), None);
-            let speaker_bank = load_optional_speaker_bank(&storage);
-            Ok(Self { ears, speaker_bank })
+            let last_bank_count = std::sync::Mutex::new(None);
+            let _ = load_optional_speaker_bank(&storage, &last_bank_count);
+            Ok(Self {
+                ears,
+                storage,
+                last_bank_count,
+            })
         }
 
         pub fn load_from_storage(storage: &crate::storage::Storage) -> Result<Self> {
@@ -1454,15 +1469,33 @@ mod voxtral {
                     storage.path().display()
                 )
             })?;
-            let speaker_bank = load_optional_speaker_bank(storage);
-            Ok(Self { ears, speaker_bank })
+            let last_bank_count = std::sync::Mutex::new(None);
+            let _ = load_optional_speaker_bank(storage, &last_bank_count);
+            Ok(Self {
+                ears,
+                storage: storage.clone(),
+                last_bank_count,
+            })
+        }
+
+        /// Query the current enrolled `SpeakerBank` directly from `Storage`
+        /// (stored-only Rank9 + residual), so live voiceprint enrollments and
+        /// retirements take effect immediately without restarting the daemon.
+        pub fn current_speaker_bank(&self) -> Option<Arc<LoadedSpeakerBank>> {
+            load_optional_speaker_bank(&self.storage, &self.last_bank_count)
+        }
+
+        /// Borrow the loaded resident [`mary::hear::Ears`] for encoder-only
+        /// `Vox_L16` voiceprint enrollment without a second GPU weight copy.
+        pub fn ears(&self) -> &mary::hear::Ears {
+            &self.ears
         }
     }
 
     struct Session<'a> {
         ears: &'a mary::hear::Ears,
         listening: Option<mary::hear::Listening<'a>>,
-        speaker_bank: Option<&'a LoadedSpeakerBank>,
+        speaker_bank: Option<Arc<LoadedSpeakerBank>>,
         prosody_frames: Vec<f32>,
         prosody_count: usize,
         prosody_dim: usize,
@@ -1532,7 +1565,7 @@ mod voxtral {
         }
 
         fn attribute_accumulated(&self) -> Option<SpeakerAttribution> {
-            let bank = self.speaker_bank?;
+            let bank = self.speaker_bank.as_deref()?;
             if self.prosody_count == 0 || self.prosody_dim == 0 {
                 return None;
             }
@@ -1558,7 +1591,7 @@ mod voxtral {
 
     impl Transcribe for Voxtral {
         fn listen(&self) -> Result<Box<dyn Transcription + '_>> {
-            let speaker_bank = self.speaker_bank.as_deref();
+            let speaker_bank = self.current_speaker_bank();
             let listening = if speaker_bank.is_some() {
                 self.ears.listen_with_prosody(DELAY_MS)
             } else {
@@ -3200,6 +3233,50 @@ mod tests {
             "{:?}",
             health.snapshot()
         );
+    }
+
+    #[cfg(feature = "discord-hearing")]
+    #[test]
+    fn speaker_bank_loader_observes_live_enroll_and_retire_without_restart() {
+        use mary::models::voxtral::voiceprint::VoiceprintAccumulator;
+        use triblespace::core::id::genid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("live-reload.pile");
+        let key = dir.path().join("live-reload.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = crate::storage::Storage::new(pile, Some(key));
+        let voice = crate::voice::Voice::with_storage(storage.clone());
+        let last_count = std::sync::Mutex::new(None);
+
+        // 1. Before any enrollment: None (no speaker bank yet).
+        assert!(voxtral::load_optional_speaker_bank(&storage, &last_count).is_none());
+
+        // 2. Enroll one speaker live: immediately visible on the same Storage.
+        let mut acc = VoiceprintAccumulator::new(4).unwrap();
+        acc.observe(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 2, None)
+            .unwrap();
+        let vp_bytes = acc.finish().unwrap().to_le_bytes();
+        let person = *genid();
+        voice
+            .enroll_voiceprint(
+                person,
+                vp_bytes,
+                0.35,
+                crate::voice::VOICEPRINT_FORMAT_VP03,
+            )
+            .unwrap();
+        let bank1 = voxtral::load_optional_speaker_bank(&storage, &last_count)
+            .expect("live enrollment must appear without restart");
+        assert_eq!(bank1.len(), 1);
+        assert_eq!(*last_count.lock().unwrap(), Some(1));
+
+        // 3. Retire speaker live: immediately returns None without restart.
+        let retired = voice.retire_voiceprint(person).unwrap();
+        assert!(retired.is_some());
+        assert!(voxtral::load_optional_speaker_bank(&storage, &last_count).is_none());
+        assert_eq!(*last_count.lock().unwrap(), Some(0));
     }
 
     #[test]
