@@ -1213,7 +1213,7 @@ impl Spawn {
         place: Place,
     ) -> Result<Option<Rights>> {
         if request.is_some()
-            && self.storage().selected_workspace().is_some()
+            && self.storage().collection_routes().is_some()
             && self.storage().run_scope().is_none()
             && matches!(heads, [head] if head.single_place().ok() == Some(place))
         {
@@ -3492,6 +3492,85 @@ mod tests {
         f.spawn.publish(lost_frag).unwrap();
         let lost_settled = f.spawn.placed(f.host).unwrap().is_settled(zooid_lost);
         assert!(!lost_settled, "lost run must not be settled");
+    }
+
+    #[test]
+    fn trusted_node_replaces_same_place_ceiling_on_routed_storage_but_run_and_move_cannot()
+        -> Result<()>
+    {
+        let f = fixture();
+        let (zooid, name) = f.zooid("routed ceiling test");
+        let primary = observe_scope(&f.storage, DEFAULT_SCOPE_ID, "Spawn", |_, _, handle| {
+            Ok(handle)
+        })?;
+        // WorkspaceDispatch binds Storage via with_collections (selected_workspace() is None,
+        // run_scope() is None).
+        let routed = f
+            .storage
+            .clone()
+            .with_collections([(DEFAULT_SCOPE_ID, primary)].into());
+        assert!(routed.selected_workspace().is_none());
+        assert!(routed.run_scope().is_none());
+        let routed_spawn = Spawn::new(routed.clone(), LaunchConfig::under_home(f._directory.path()));
+        let author = byte_id(4);
+
+        // Start with an explicit empty ceiling at this host (the Step A cross-host move shape).
+        let mut empty_wish = DeclareWish::default();
+        empty_wish.launch.rights = Some(Rights::default());
+        routed_spawn.declare_zooid(zooid, Place::Host(f.host), None, &empty_wish, author)?;
+        assert_eq!(
+            routed_spawn.show(&name)?.declared.heads[0].rights.as_ref(),
+            Some(&Rights::default())
+        );
+
+        // A cross-host move still cannot widen rights.
+        let mut full_wish = DeclareWish::default();
+        full_wish.launch.rights = Some(Rights::primary(&routed)?);
+        let move_err = routed_spawn
+            .declare_zooid(zooid, Place::Host(other_host()), None, &full_wish, author)
+            .unwrap_err();
+        assert!(
+            move_err
+                .to_string()
+                .contains("redeclaration would expand workspace rights"),
+            "{move_err:#}"
+        );
+
+        // A hosted run acting under run_scope still cannot widen rights even at the same place.
+        let hosted_run = routed.clone().with_run_scope(byte_id(7), zooid, true);
+        let hosted_spawn = Spawn::new(hosted_run, LaunchConfig::under_home(f._directory.path()));
+        let run_err = hosted_spawn
+            .declare_zooid(zooid, Place::Host(f.host), None, &full_wish, author)
+            .unwrap_err();
+        assert!(
+            run_err
+                .to_string()
+                .contains("redeclaration would expand workspace rights"),
+            "{run_err:#}"
+        );
+
+        // Omitting rights at the same place still inherits the existing empty ceiling.
+        routed_spawn.declare_zooid(
+            zooid,
+            Place::Host(f.host),
+            None,
+            &DeclareWish::default(),
+            author,
+        )?;
+        assert_eq!(
+            routed_spawn.show(&name)?.declared.heads[0].rights.as_ref(),
+            Some(&Rights::default())
+        );
+
+        // The trusted node caller (collection_routes present, run_scope absent) CAN replace the
+        // single standing ceiling at the same place with an explicit request.
+        routed_spawn.declare_zooid(zooid, Place::Host(f.host), None, &full_wish, author)?;
+        let placement = f.spawn.placed(f.host)?.here().next().unwrap().clone();
+        assert_eq!(
+            Rights::for_placement(&routed, &placement)?,
+            Rights::primary(&routed)?
+        );
+        Ok(())
     }
 }
 
