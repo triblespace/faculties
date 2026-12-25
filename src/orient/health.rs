@@ -517,7 +517,10 @@ impl HealthSources {
         if changed {
             self.quiet_poll = None;
             let spawn_has_unread = self.poll_view.as_ref().is_some_and(|(_, observation)| {
-                observation.spawn.as_ref().is_ok_and(|s| s.unread > 0)
+                observation
+                    .spawn
+                    .as_ref()
+                    .is_ok_and(|s| !s.unread.is_empty())
             });
             if !non_receipt_current || spawn_has_unread {
                 self.cached_attention = None;
@@ -639,7 +642,7 @@ impl HealthSources {
             prev.spawn
                 .as_ref()
                 .ok()
-                .filter(|spawn| spawn.unread == 0 && spawn.fact.is_reusable(&snapshot))
+                .filter(|spawn| spawn.unread.is_empty() && spawn.fact.is_reusable(&snapshot))
         }) {
             Some(prev) => Ok(prev.clone()),
             None => {
@@ -693,7 +696,7 @@ struct SpawnRead {
     fact: OrientFact,
     /// Foundations the read could not include; see [`rest`] for what it can
     /// still say without them.
-    unread: usize,
+    unread: triblespace::core::collection::Support<SimpleArchive>,
 }
 
 /// Read Spawn resident-only from the observation's own snapshot. Never an
@@ -706,14 +709,14 @@ fn spawn_read(
     let read = || -> Result<SpawnRead> {
         let collection = snapshot.attached(source.rank9)?;
         let (view, unread) = crate::storage::attached_facts_read(&collection)?.into_parts();
-        let unread_count = unread.len();
+        let has_unread = !unread.is_empty();
         Ok(SpawnRead {
             fact: OrientFact {
                 collection,
                 view,
-                has_unread: unread_count > 0,
+                has_unread,
             },
-            unread: unread_count,
+            unread,
         })
     };
     read().map_err(|error| format!("{error:#}"))
@@ -1237,7 +1240,10 @@ fn render_news_paths(
     facts: &FactArchive,
     latest: &LwwQuery,
     people: &FactArchive,
-    spawn: std::result::Result<(&FactArchive, usize), &String>,
+    spawn: std::result::Result<
+        (&FactArchive, &triblespace::core::collection::Support<SimpleArchive>),
+        &String,
+    >,
     snapshot: &impl BlobStoreGet,
     now: Epoch,
     detail: Detail,
@@ -1465,7 +1471,10 @@ enum Rest {
 /// the next whole read decides again. Without this, one foundation in flight
 /// alerts about every zooid that ever finished.
 fn rest(
-    spawn: std::result::Result<(&FactArchive, usize), &String>,
+    spawn: std::result::Result<
+        (&FactArchive, &triblespace::core::collection::Support<SimpleArchive>),
+        &String,
+    >,
     persona: Id,
     record_at: Epoch,
 ) -> Rest {
@@ -1473,9 +1482,27 @@ fn rest(
         Ok(read) => read,
         Err(error) => return Rest::Unknown(format!("Spawn could not be read ({error})")),
     };
-    let awake = || match unread {
-        0 => Rest::Placed,
-        _ => Rest::Unknown(format!("{unread} Spawn foundation(s) not read yet")),
+    let awake = || {
+        if unread.is_empty() {
+            Rest::Placed
+        } else {
+            let named = unread
+                .members()
+                .take(8)
+                .map(|handle| hex::encode(handle.raw))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = unread.len().saturating_sub(8);
+            let extra = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            Rest::Unknown(format!(
+                "{} Spawn foundation(s) not read yet: {named}{extra}",
+                unread.len(),
+            ))
+        }
     };
     let only_at_rest = |declaration: Id| {
         let places: Vec<Id> = find!(
@@ -1503,10 +1530,11 @@ fn rest(
     let mut rests = Vec::new();
     for zooid in zooids {
         let heads = crate::spawn::declaration::heads(facts, zooid);
-        let standing =
-            (unread == 0 && !heads.is_empty() && heads.iter().all(|head| only_at_rest(*head)))
-                .then(|| heads.iter().max().copied())
-                .flatten();
+        let standing = (unread.is_empty()
+            && !heads.is_empty()
+            && heads.iter().all(|head| only_at_rest(*head)))
+        .then(|| heads.iter().max().copied())
+        .flatten();
         let since_record = || {
             find!(
                 (declaration: Id, at: (Epoch, Epoch)),
@@ -1875,7 +1903,7 @@ impl HealthObservation {
                 &facts,
                 &latest,
                 &people,
-                spawn.as_ref().map(|(facts, unread)| (facts, *unread)),
+                spawn.as_ref().map(|(facts, unread)| (facts, unread)),
                 &snapshot,
                 now,
                 Detail::Full,
@@ -1975,7 +2003,7 @@ impl HealthObservation {
             self.facts.view(),
             &self.latest,
             self.relations.view(),
-            spawn.as_ref().map(|(facts, unread)| (facts, *unread)),
+            spawn.as_ref().map(|(facts, unread)| (facts, unread)),
             reader,
             self.evaluated_at,
             detail,
@@ -1983,10 +2011,15 @@ impl HealthObservation {
         report
     }
 
-    fn spawn_view(&self) -> std::result::Result<(FactArchive, usize), String> {
+    fn spawn_view(
+        &self,
+    ) -> std::result::Result<
+        (FactArchive, triblespace::core::collection::Support<SimpleArchive>),
+        String,
+    > {
         self.spawn
             .as_ref()
-            .map(|spawn| (spawn.fact.view.clone(), spawn.unread))
+            .map(|spawn| (spawn.fact.view.clone(), spawn.unread.clone()))
             .map_err(Clone::clone)
     }
 
@@ -3952,18 +3985,20 @@ mod tests {
         }
 
         /// Commit Spawn facts whose bytes have not arrived.
-        fn announce_spawn(&mut self, facts: &Fragment) {
+        fn announce_spawn(&mut self, facts: &Fragment) -> String {
             let blob = <TribleSet as triblespace::core::blob::IntoBlob<SimpleArchive>>::to_blob(
                 facts.facts().clone(),
             );
+            let handle = blob.get_handle();
             let source = self.sources.spawn.as_ref().unwrap().source;
             let commit = CollectionCommit::sign(
                 &self.signer,
                 source.handle(),
-                inlineencodings::Handle::<SimpleArchive>::to_hash(blob.get_handle()),
+                inlineencodings::Handle::<SimpleArchive>::to_hash(handle),
                 empty_metadata_handle(),
             );
             self.store.insert(CollectionRecord::Commit(commit)).unwrap();
+            hex::encode(handle.raw)
         }
 
         /// A window whose zooid was placed at `placed` and beat at `beat`.
@@ -4082,17 +4117,25 @@ mod tests {
         // The rest is in a commit whose bytes have not arrived: what was read
         // cannot say the zooid is at rest, and must not stay quiet.
         let (rest, _) = spawn_declaration(zooid, true, &[placed], at(60.0));
-        f.announce_spawn(&rest);
+        let rest_handle = f.announce_spawn(&rest);
 
         let first = f.observe_at(at(21.0 * MIN));
         let (text, event) = only_news(&first, reader);
         assert!(text.contains("has not beaten"), "{text}");
         assert!(text.contains("at rest is unknown"), "{text}");
+        assert!(
+            text.contains(&format!("1 Spawn foundation(s) not read yet: {rest_handle}")),
+            "{text}"
+        );
         present(&mut f, vec![event]);
         let hour = f.observe_at(at(61.0 * MIN));
         let (text, _) = only_news(&hour, reader);
         assert!(text.contains("still silent after 60 min"), "{text}");
         assert!(text.contains("at rest is unknown"), "{text}");
+        assert!(
+            text.contains(&format!("1 Spawn foundation(s) not read yet: {rest_handle}")),
+            "{text}"
+        );
     }
 
     /// As on 20 Dec 2026: one foundation in flight, about someone else, and
@@ -4105,7 +4148,7 @@ mod tests {
         let (rest, _) = spawn_declaration(zooid, true, &[placed], at(60.0));
         f.publish_spawn(rest);
         let (other, _) = spawn_declaration(*fucid(), false, &[], at(70.0));
-        f.announce_spawn(&other);
+        let other_handle = f.announce_spawn(&other);
         assert!(quiet(&f.observe_at(at(21.0 * MIN)), reader));
         assert!(quiet(&f.observe_at(at(61.0 * MIN)), reader));
 
@@ -4115,6 +4158,37 @@ mod tests {
         let stale = f.observe_at(at(91.0 * MIN));
         let (text, _) = only_news(&stale, reader);
         assert!(text.contains("at rest is unknown"), "{text}");
+        assert!(
+            text.contains(&format!("1 Spawn foundation(s) not read yet: {other_handle}")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unread_spawn_foundations_in_rest_unknown_cap_at_eight_and_name_overflow() {
+        let mut f = Fixture::new();
+        let reader = *fucid();
+        let (_, zooid, placed) = f.spawned_window(at(-60.0), at(0.0));
+        let mut handles = Vec::new();
+        for idx in 0..10 {
+            let (decl, _) = spawn_declaration(zooid, true, &[placed], at(60.0 + idx as f64));
+            handles.push(f.announce_spawn(&decl));
+        }
+        handles.sort();
+
+        let first = f.observe_at(at(21.0 * MIN));
+        let (text, _) = only_news(&first, reader);
+        assert!(
+            text.contains("10 Spawn foundation(s) not read yet:"),
+            "{text}"
+        );
+        for handle in &handles[..8] {
+            assert!(text.contains(handle), "missing handle {handle} in {text}");
+        }
+        for handle in &handles[8..] {
+            assert!(!text.contains(handle), "overflow handle {handle} leaked in {text}");
+        }
+        assert!(text.contains("(+2 more)"), "{text}");
     }
 
     #[test]
