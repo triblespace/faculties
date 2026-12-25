@@ -9,7 +9,9 @@ use crate::storage::open_pile_strict_as;
 use crate::storage::FacultySnapshot;
 use crate::storage::{AcquiringReader, Authored, Commit, FactArchive, Noted};
 use crate::voice as voice_model;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+#[cfg(feature = "discord-hearing")]
+use std::collections::HashMap;
 use std::path::PathBuf;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 #[cfg(test)]
@@ -70,6 +72,242 @@ pub struct RoutePolicy {
 pub struct RouteReceipt {
     pub policy: RoutePolicy,
     pub ignored_private_patterns: Vec<String>,
+}
+
+/// One active enrolled speaker voiceprint stored in the Voice collection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnrolledVoiceprint {
+    pub id: Id,
+    pub person: Id,
+    pub min_score: f64,
+    pub format: String,
+    pub data: Vec<u8>,
+    pub created_at: (i128, i128),
+}
+
+#[cfg(feature = "discord-hearing")]
+#[derive(Clone, Debug)]
+struct EnrolledSpeakerModel {
+    person: Id,
+    label: String,
+    voiceprint: mary::models::voxtral::voiceprint::SpeakerVoiceprint,
+    min_score: f32,
+}
+
+/// Loaded open-set speaker bank ready for zero-extra-FLOP `Vox_L16` attribution.
+///
+/// When every enrolled person has a single settled `VP03` voiceprint and all
+/// share one embedding dimension, [`Self::attribute_frames`] delegates straight
+/// to [`mary::hear::ProsodyFrames::attribute_speaker`]. If concurrent maximal
+/// heads exist for one person in an open world, each person's heads are scored
+/// and collapsed to that person's strongest match before applying the same
+/// NaN-fail-closed `min_score` and runner-up `min_margin` rules across distinct
+/// people, so a person's concurrent heads never cancel each other out as an
+/// ambiguous margin.
+#[cfg(feature = "discord-hearing")]
+#[derive(Clone, Debug)]
+pub struct LoadedSpeakerBank {
+    entries: Vec<EnrolledSpeakerModel>,
+    settled_bank: Option<mary::models::voxtral::voiceprint::SpeakerBank>,
+    labels: HashMap<String, (Id, String)>,
+    distinct_people: usize,
+}
+
+#[cfg(feature = "discord-hearing")]
+impl LoadedSpeakerBank {
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            settled_bank: None,
+            labels: HashMap::new(),
+            distinct_people: 0,
+        }
+    }
+
+    pub fn from_enrolled(
+        enrolled: Vec<(
+            Id,
+            String,
+            mary::models::voxtral::voiceprint::SpeakerVoiceprint,
+            f32,
+        )>,
+    ) -> Result<Self> {
+        if enrolled.is_empty() {
+            return Ok(Self::empty());
+        }
+        let dim = enrolled[0].2.dim();
+        let mut entries = Vec::with_capacity(enrolled.len());
+        let mut labels: HashMap<String, (Id, String)> = HashMap::new();
+        let mut person_counts: HashMap<Id, usize> = HashMap::new();
+        for (person, label, voiceprint, min_score) in enrolled {
+            ensure!(
+                voiceprint.dim() == dim,
+                "voiceprint dim {} does not match bank dim {dim}",
+                voiceprint.dim()
+            );
+            ensure!(
+                min_score.is_finite(),
+                "voiceprint min_score for {:X} must be finite",
+                person
+            );
+            *person_counts.entry(person).or_insert(0) += 1;
+            labels.insert(format!("{person:X}"), (person, label.clone()));
+            entries.push(EnrolledSpeakerModel {
+                person,
+                label,
+                voiceprint,
+                min_score,
+            });
+        }
+        let distinct_people = person_counts.len();
+        let has_conflicts = person_counts.values().any(|&count| count > 1);
+        let settled_bank = if !has_conflicts {
+            let mut bank = mary::models::voxtral::voiceprint::SpeakerBank::new(dim)?;
+            for entry in &entries {
+                bank.push(
+                    format!("{:X}", entry.person),
+                    entry.voiceprint.clone(),
+                    entry.min_score,
+                )?;
+            }
+            Some(bank)
+        } else {
+            None
+        };
+        Ok(Self {
+            entries,
+            settled_bank,
+            labels,
+            distinct_people,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of distinct enrolled people in this bank.
+    pub fn len(&self) -> usize {
+        self.distinct_people
+    }
+
+    /// Attribute captured `Vox_L16` frames against the enrolled speaker bank.
+    pub fn attribute_frames(
+        &self,
+        frames: &mary::hear::ProsodyFrames,
+        active: Option<&[bool]>,
+        cfg: mary::models::voxtral::voiceprint::AttributionConfig,
+    ) -> Result<crate::discord::SpeakerAttribution> {
+        use crate::discord::{SpeakerAttribution, UnknownSpeakerReason};
+        use mary::models::voxtral::voiceprint::{AttributionDecision, UnknownReason};
+
+        if self.entries.is_empty() {
+            return Ok(SpeakerAttribution::Unknown {
+                reason: UnknownSpeakerReason::EmptyBank,
+                best_score: None,
+                margin: None,
+            });
+        }
+        if let Some(bank) = &self.settled_bank {
+            let decision = frames.attribute_speaker(bank, active, cfg)?;
+            return Ok(match decision {
+                AttributionDecision::Identified {
+                    speaker,
+                    score,
+                    margin,
+                    ..
+                } => {
+                    let (person, label) = self
+                        .labels
+                        .get(&speaker)
+                        .cloned()
+                        .context("SpeakerBank returned unknown speaker key")?;
+                    SpeakerAttribution::Identified {
+                        person,
+                        label,
+                        score: f64::from(score),
+                        margin: margin.is_finite().then_some(f64::from(margin)),
+                    }
+                }
+                AttributionDecision::Unknown {
+                    top_score,
+                    margin,
+                    reason,
+                    ..
+                } => SpeakerAttribution::Unknown {
+                    reason: match reason {
+                        UnknownReason::EmptyBank => UnknownSpeakerReason::EmptyBank,
+                        UnknownReason::BelowThreshold => UnknownSpeakerReason::BelowThreshold,
+                        UnknownReason::AmbiguousMargin => UnknownSpeakerReason::AmbiguousMargin,
+                    },
+                    best_score: top_score.is_finite().then_some(f64::from(top_score)),
+                    margin: margin.is_finite().then_some(f64::from(margin)),
+                },
+            });
+        }
+
+        // Open-world conflict path: multiple concurrent maximal voiceprints for
+        // at least one person. Collapse each person to their strongest head
+        // before applying the exact same NaN-fail-closed threshold & margin
+        // contract across distinct people.
+        let mut by_person: HashMap<Id, (f32, f32, String)> = HashMap::new();
+        for entry in &self.entries {
+            let sc = frames
+                .score_voiceprint(&entry.voiceprint, active)?
+                .top15_cos;
+            by_person
+                .entry(entry.person)
+                .and_modify(|cur| {
+                    if sc > cur.0 {
+                        *cur = (sc, entry.min_score, entry.label.clone());
+                    }
+                })
+                .or_insert_with(|| (sc, entry.min_score, entry.label.clone()));
+        }
+        let mut scored: Vec<(Id, f32, f32, String)> = by_person
+            .into_iter()
+            .map(|(person, (sc, min_score, label))| (person, sc, min_score, label))
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut best_idx = 0usize;
+        let mut best_s = scored[0].1;
+        let mut second_s = f32::NEG_INFINITY;
+        for (idx, (_, s, _, _)) in scored.iter().enumerate().skip(1) {
+            if *s > best_s {
+                second_s = best_s;
+                best_s = *s;
+                best_idx = idx;
+            } else if *s > second_s {
+                second_s = *s;
+            }
+        }
+        let (best_person, _, best_min, ref best_label) = scored[best_idx];
+        let runner_up = (scored.len() >= 2).then_some(second_s);
+        let margin = runner_up.map_or(f32::INFINITY, |r| best_s - r);
+        if !(best_s >= best_min) {
+            return Ok(SpeakerAttribution::Unknown {
+                reason: UnknownSpeakerReason::BelowThreshold,
+                best_score: best_s.is_finite().then_some(f64::from(best_s)),
+                margin: margin.is_finite().then_some(f64::from(margin)),
+            });
+        }
+        if let Some(r) = runner_up {
+            if !(best_s - r >= cfg.min_margin) {
+                return Ok(SpeakerAttribution::Unknown {
+                    reason: UnknownSpeakerReason::AmbiguousMargin,
+                    best_score: best_s.is_finite().then_some(f64::from(best_s)),
+                    margin: (best_s - r).is_finite().then_some(f64::from(best_s - r)),
+                });
+            }
+        }
+        Ok(SpeakerAttribution::Identified {
+            person: best_person,
+            label: best_label.clone(),
+            score: f64::from(best_s),
+            margin: margin.is_finite().then_some(f64::from(margin)),
+        })
+    }
 }
 impl RouteReceipt {
     pub fn emit(&self, out: &mut crate::out::Out<'_>) -> Result<()> {
@@ -169,6 +407,160 @@ impl Voice {
             session.commit(fragment, description)?;
             Ok(id)
         })
+    }
+    /// Enroll or update a Relations person's speaker voiceprint in the Voice
+    /// collection, monotonically superseding any prior maximal heads for that
+    /// person. Reads with `complete = true` so a missing foundation never
+    /// silently forks the person's chain.
+    pub fn enroll_voiceprint(
+        &self,
+        person: Id,
+        data: Vec<u8>,
+        min_score: f64,
+        format: &str,
+    ) -> Result<Id> {
+        ensure!(min_score.is_finite(), "voiceprint min_score must be finite");
+        ensure!(
+            !format.trim().is_empty(),
+            "voiceprint format must not be empty"
+        );
+        if format == voice_model::VOICEPRINT_FORMAT_VP03 {
+            voice_model::validate_vp03_bytes(&data)?;
+        }
+        let format_owned = format.to_owned();
+        self.storage().with_session(true, move |session| {
+            let heads = voice_model::voiceprint_head_ids(&session.facts, person);
+            let fragment = voice_model::voiceprint_fragment(
+                person,
+                data,
+                min_score,
+                &format_owned,
+                &heads,
+                now_tai()?,
+            )?;
+            let id = fragment.root().context("Voice voiceprint has no root")?;
+            session.commit(fragment, "voice voiceprint enroll")?;
+            Ok(id)
+        })
+    }
+    /// Monotonically retire a Relations person's active speaker voiceprint
+    /// heads. Returns `Ok(None)` when no active voiceprint exists for `person`.
+    pub fn retire_voiceprint(&self, person: Id) -> Result<Option<Id>> {
+        self.storage().with_session(true, move |session| {
+            let active = voice_model::active_voiceprint_rows(&session.facts)
+                .into_iter()
+                .any(|row| row.person == person);
+            if !active {
+                return Ok(None);
+            }
+            let heads = voice_model::voiceprint_head_ids(&session.facts, person);
+            let fragment = voice_model::voiceprint_retire_fragment(person, &heads, now_tai()?)?;
+            let id = fragment
+                .root()
+                .context("Voice voiceprint retire has no root")?;
+            session.commit(fragment, "voice voiceprint retire")?;
+            Ok(Some(id))
+        })
+    }
+    /// List all causally maximal active (unretired) enrolled voiceprints.
+    /// Open-world read: foundations or payloads that cannot be loaded are
+    /// reported in `notes` rather than hiding resident voiceprints.
+    pub fn voiceprints(&self) -> Result<Noted<Vec<EnrolledVoiceprint>>> {
+        self.storage().with_session(false, |session| {
+            let mut notes = session.notes.clone();
+            let mut enrolled = Vec::new();
+            for row in voice_model::active_voiceprint_rows(&session.facts) {
+                let format = match session.reader.get::<anybytes::View<str>, _>(row.format) {
+                    Ok(format) => format.to_string(),
+                    Err(error) => {
+                        notes.push(format!(
+                            "Voice voiceprint {:X} format could not be read: {error:#}",
+                            row.id
+                        ));
+                        continue;
+                    }
+                };
+                let data = match session.reader.get::<anybytes::Bytes, _>(row.data) {
+                    Ok(data) => data.as_ref().to_vec(),
+                    Err(error) => {
+                        notes.push(format!(
+                            "Voice voiceprint {:X} data could not be read: {error:#}",
+                            row.id
+                        ));
+                        continue;
+                    }
+                };
+                enrolled.push(EnrolledVoiceprint {
+                    id: row.id,
+                    person: row.person,
+                    min_score: row.min_score,
+                    format,
+                    data,
+                    created_at: row.created_at,
+                });
+            }
+            Ok(Noted {
+                value: enrolled,
+                notes,
+            })
+        })
+    }
+    /// Load every valid active `VP03` speaker voiceprint into a
+    /// [`LoadedSpeakerBank`] for live hearing, resolving human-readable labels
+    /// from `Relations` when available (falling back to the short person ID).
+    #[cfg(feature = "discord-hearing")]
+    pub fn load_speaker_bank(&self) -> Result<Noted<LoadedSpeakerBank>> {
+        let noted = self.voiceprints()?;
+        let mut notes = noted.notes;
+        let relations = crate::relations::Relations::with_storage(self.storage.clone());
+        let mut decoded = Vec::new();
+        let mut expected_dim: Option<usize> = None;
+        for entry in noted.value {
+            if entry.format != voice_model::VOICEPRINT_FORMAT_VP03 {
+                continue;
+            }
+            let voiceprint =
+                match mary::models::voxtral::voiceprint::SpeakerVoiceprint::from_le_bytes(
+                    &entry.data,
+                ) {
+                    Ok(vp) => vp,
+                    Err(error) => {
+                        notes.push(format!(
+                            "Voice voiceprint {:X} for person {:X} is invalid VP03: {error:#}",
+                            entry.id, entry.person
+                        ));
+                        continue;
+                    }
+                };
+            if let Some(dim) = expected_dim {
+                if voiceprint.dim() != dim {
+                    notes.push(format!(
+                        "Voice voiceprint {:X} dim {} does not match bank dim {dim}; skipped",
+                        entry.id,
+                        voiceprint.dim()
+                    ));
+                    continue;
+                }
+            } else {
+                expected_dim = Some(voiceprint.dim());
+            }
+            let min_score = entry.min_score as f32;
+            if !min_score.is_finite() {
+                notes.push(format!(
+                    "Voice voiceprint {:X} min_score is non-finite in f32; skipped",
+                    entry.id
+                ));
+                continue;
+            }
+            let label = relations
+                .label(entry.person)
+                .ok()
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or_else(|| format!("{:x}", entry.person)[..8].to_owned());
+            decoded.push((entry.person, label, voiceprint, min_score));
+        }
+        let bank = LoadedSpeakerBank::from_enrolled(decoded)?;
+        Ok(Noted { value: bank, notes })
     }
 }
 pub fn validate_text(text: &str) -> Result<()> {
@@ -920,6 +1312,272 @@ mod residual_tests {
                 .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
             "{strict_err:#}"
         );
+        Ok(())
+    }
+
+    fn synthetic_vp03(dim: usize, dir: &[f32]) -> Vec<u8> {
+        assert_eq!(dir.len(), dim);
+        let mut out = Vec::with_capacity(8 + dim * 16);
+        out.extend_from_slice(b"VP03");
+        out.extend_from_slice(&(dim as u32).to_le_bytes());
+        // mu_utt (2 * dim)
+        for &v in dir {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..dim {
+            out.extend_from_slice(&0.0_f32.to_le_bytes());
+        }
+        // frame_bg_mean (dim)
+        for _ in 0..dim {
+            out.extend_from_slice(&0.0_f32.to_le_bytes());
+        }
+        // frame_dir (dim)
+        for &v in dir {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn voiceprint_enroll_supersede_retire_and_validate_vp03() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pile = directory.path().join("voiceprint.pile");
+        let key = directory.path().join("voiceprint.key");
+        std::fs::File::create(&pile)?;
+        crate::storage::initialize_signer(&pile, Some(&key))?;
+        let voice = Voice::new(pile, Some(key));
+
+        let jp = Id::new([0x11; 16]).unwrap();
+        let fabio = Id::new([0x22; 16]).unwrap();
+
+        // Reject malformed VP03 payloads and non-finite scores at the boundary.
+        assert!(voice
+            .enroll_voiceprint(
+                jp,
+                b"BAD!".to_vec(),
+                0.15,
+                voice_model::VOICEPRINT_FORMAT_VP03
+            )
+            .is_err());
+        assert!(voice
+            .enroll_voiceprint(
+                jp,
+                synthetic_vp03(4, &[1.0, 0.0, 0.0, 0.0]),
+                f64::NAN,
+                voice_model::VOICEPRINT_FORMAT_VP03,
+            )
+            .is_err());
+        let mut nan_vp = synthetic_vp03(4, &[1.0, 0.0, 0.0, 0.0]);
+        nan_vp[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(voice
+            .enroll_voiceprint(jp, nan_vp, 0.15, voice_model::VOICEPRINT_FORMAT_VP03)
+            .is_err());
+
+        // Enroll JP, then supersede JP with an updated voiceprint, then enroll Fabio.
+        let jp_v1 = synthetic_vp03(4, &[1.0, 0.0, 0.0, 0.0]);
+        let jp_id1 = voice.enroll_voiceprint(
+            jp,
+            jp_v1.clone(),
+            0.14,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+        let list1 = voice.voiceprints()?;
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1[0].id, jp_id1);
+        assert_eq!(list1[0].person, jp);
+        assert_eq!(list1[0].min_score, 0.14);
+        assert_eq!(list1[0].data, jp_v1);
+
+        let jp_v2 = synthetic_vp03(4, &[0.9, 0.1, 0.0, 0.0]);
+        let jp_id2 = voice.enroll_voiceprint(
+            jp,
+            jp_v2.clone(),
+            0.16,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+        assert_ne!(jp_id1, jp_id2);
+        let fabio_v1 = synthetic_vp03(4, &[0.0, 1.0, 0.0, 0.0]);
+        let fabio_id = voice.enroll_voiceprint(
+            fabio,
+            fabio_v1.clone(),
+            0.15,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+
+        let list2 = voice.voiceprints()?;
+        assert_eq!(list2.len(), 2);
+        assert_eq!(list2[0].id, jp_id2);
+        assert_eq!(list2[0].min_score, 0.16);
+        assert_eq!(list2[1].id, fabio_id);
+        assert_eq!(list2[1].person, fabio);
+
+        // Retiring JP removes JP monotonically while Fabio stays enrolled.
+        assert!(voice.retire_voiceprint(jp)?.is_some());
+        assert!(voice.retire_voiceprint(jp)?.is_none());
+        let list3 = voice.voiceprints()?;
+        assert_eq!(list3.len(), 1);
+        assert_eq!(list3[0].person, fabio);
+        assert_eq!(list3[0].data, fabio_v1);
+        Ok(())
+    }
+
+    #[cfg(feature = "discord-hearing")]
+    #[test]
+    fn loaded_speaker_bank_identifies_abstains_and_handles_concurrent_heads() -> Result<()> {
+        use crate::discord::{SpeakerAttribution, UnknownSpeakerReason};
+        use crate::relations::{ProfileInput, Relations};
+        use mary::hear::ProsodyFrames;
+        use mary::models::voxtral::voiceprint::AttributionConfig;
+
+        let directory = tempfile::tempdir()?;
+        let pile = directory.path().join("bank.pile");
+        let key = directory.path().join("bank.key");
+        std::fs::File::create(&pile)?;
+        crate::storage::initialize_signer(&pile, Some(&key))?;
+        let storage = crate::storage::Storage::new(pile, Some(key));
+
+        let relations = Relations::with_storage(storage.clone());
+        let jp = relations
+            .add(
+                ProfileInput {
+                    label: "JP".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?
+            .person;
+        let fabio = relations
+            .add(
+                ProfileInput {
+                    label: "Fabio".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?
+            .person;
+
+        let voice = Voice::with_storage(storage.clone());
+        // Single-speaker bank: identified margin must be None (never inf).
+        voice.enroll_voiceprint(
+            jp,
+            synthetic_vp03(4, &[1.0, 0.0, 0.0, 0.0]),
+            0.50,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+        let bank_one = voice.load_speaker_bank()?.value;
+        assert_eq!(bank_one.len(), 1);
+        let jp_frames = ProsodyFrames {
+            frames: vec![1.0, 0.0, 0.0, 0.0],
+            count: 1,
+            dim: 4,
+        };
+        let one_decision =
+            bank_one.attribute_frames(&jp_frames, None, AttributionConfig::default())?;
+        assert!(matches!(
+            one_decision,
+            SpeakerAttribution::Identified {
+                person,
+                ref label,
+                score,
+                margin: None,
+            } if person == jp && label == "JP" && (score - 1.0).abs() < 1e-5
+        ));
+
+        // Two-speaker bank: JP vs Fabio vs unknown stranger vs 50/50 ambiguous overlap vs NaN.
+        voice.enroll_voiceprint(
+            fabio,
+            synthetic_vp03(4, &[0.0, 1.0, 0.0, 0.0]),
+            0.50,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+        )?;
+        let bank = voice.load_speaker_bank()?.value;
+        assert_eq!(bank.len(), 2);
+
+        assert!(matches!(
+            bank.attribute_frames(&jp_frames, None, AttributionConfig::default())?,
+            SpeakerAttribution::Identified {
+                person,
+                ref label,
+                margin: Some(m),
+                ..
+            } if person == jp && label == "JP" && m > 0.9
+        ));
+        let fabio_frames = ProsodyFrames {
+            frames: vec![0.0, 1.0, 0.0, 0.0],
+            count: 1,
+            dim: 4,
+        };
+        assert!(matches!(
+            bank.attribute_frames(&fabio_frames, None, AttributionConfig::default())?,
+            SpeakerAttribution::Identified {
+                person,
+                ref label,
+                margin: Some(m),
+                ..
+            } if person == fabio && label == "Fabio" && m > 0.9
+        ));
+        let stranger = ProsodyFrames {
+            frames: vec![0.0, 0.0, 1.0, 0.0],
+            count: 1,
+            dim: 4,
+        };
+        assert!(matches!(
+            bank.attribute_frames(&stranger, None, AttributionConfig::default())?,
+            SpeakerAttribution::Unknown {
+                reason: UnknownSpeakerReason::BelowThreshold,
+                ..
+            }
+        ));
+        let overlap = ProsodyFrames {
+            frames: vec![0.7071, 0.7071, 0.0, 0.0],
+            count: 1,
+            dim: 4,
+        };
+        assert!(matches!(
+            bank.attribute_frames(&overlap, None, AttributionConfig::default())?,
+            SpeakerAttribution::Unknown {
+                reason: UnknownSpeakerReason::AmbiguousMargin,
+                ..
+            }
+        ));
+        let nan_frames = ProsodyFrames {
+            frames: vec![f32::NAN, 0.0, 0.0, 0.0],
+            count: 1,
+            dim: 4,
+        };
+        assert!(
+            bank.attribute_frames(&nan_frames, None, AttributionConfig::default())
+                .is_err(),
+            "non-finite frames must fail closed rather than identify a speaker"
+        );
+
+        // Open-world concurrent enrollment: a second unsuperseded JP head must NOT
+        // make JP cancel himself out as AmbiguousMargin.
+        let concurrent_jp = voice_model::voiceprint_fragment(
+            jp,
+            synthetic_vp03(4, &[0.98, 0.0, 0.199, 0.0]),
+            0.50,
+            voice_model::VOICEPRINT_FORMAT_VP03,
+            &[],
+            now_tai()?,
+        )?;
+        VoiceStorage { storage: &storage }.with_session(false, |session| {
+            session.commit(concurrent_jp, "concurrent jp voiceprint")?;
+            Ok(())
+        })?;
+        let bank_conflict = voice.load_speaker_bank()?.value;
+        assert_eq!(bank_conflict.len(), 2);
+        assert!(matches!(
+            bank_conflict.attribute_frames(&jp_frames, None, AttributionConfig::default())?,
+            SpeakerAttribution::Identified {
+                person,
+                ref label,
+                margin: Some(m),
+                ..
+            } if person == jp && label == "JP" && m > 0.9
+        ));
         Ok(())
     }
 }

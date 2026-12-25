@@ -289,6 +289,9 @@ pub struct ObservedMessage {
     /// Somebody coming into or leaving a voice channel, when the message is
     /// that notice: presented as the event, never as its (empty) content.
     pub presence: Option<discord_model::Presence>,
+    /// Open-set voice speaker attribution recorded on this observation, if
+    /// voice attribution ran (`Goal c609e223`).
+    pub speaker: Option<discord_model::SpeakerAttribution>,
     pub variant_index: usize,
     pub variant_count: usize,
     /// Where this row stands among the alternatives one observation carries
@@ -340,7 +343,7 @@ pub struct AttachmentView {
 ///
 /// Its Debug output names the channel, the user and the sizes, never the
 /// transcript, so that a log line can never carry what was said.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Utterance {
     pub channel: u64,
     pub user: u64,
@@ -353,6 +356,8 @@ pub struct Utterance {
     /// The stored attachment entity it was heard from (a voice message's
     /// recording), which stands for its audio: none is stored again.
     pub attachment: Option<Id>,
+    /// Optional open-set speaker attribution produced during hearing.
+    pub speaker: Option<discord_model::SpeakerAttribution>,
 }
 
 impl std::fmt::Debug for Utterance {
@@ -364,6 +369,7 @@ impl std::fmt::Debug for Utterance {
             .field("transcript_chars", &self.transcript.chars().count())
             .field("wav_bytes", &self.wav.len())
             .field("attachment", &self.attachment)
+            .field("speaker", &self.speaker)
             .finish()
     }
 }
@@ -383,7 +389,7 @@ impl Utterance {
 /// utterance, once it closes, holds the whole transcript and audio.
 ///
 /// Its Debug output, like an [`Utterance`]'s, never carries the text.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Sentence {
     pub channel: u64,
     pub user: u64,
@@ -395,6 +401,8 @@ pub struct Sentence {
     /// after it.
     pub heard_ms: u64,
     pub text: String,
+    /// Optional open-set speaker attribution observed while speaking.
+    pub speaker: Option<discord_model::SpeakerAttribution>,
 }
 
 impl std::fmt::Debug for Sentence {
@@ -405,6 +413,7 @@ impl std::fmt::Debug for Sentence {
             .field("start_ms", &self.start_ms)
             .field("heard_ms", &self.heard_ms)
             .field("text_chars", &self.text.chars().count())
+            .field("speaker", &self.speaker)
             .finish()
     }
 }
@@ -878,7 +887,7 @@ impl Discord {
         let exclusive = self.line_audience(&channel, Some(anchor), utterance.started())?;
         self.storage().publish_as(
             |author| {
-                let mut fragment = discord_model::utterance_line_fragment(
+                let mut fragment = discord_model::utterance_line_fragment_with_speaker(
                     &channel,
                     &utterance.user.to_string(),
                     utterance.started(),
@@ -887,6 +896,7 @@ impl Discord {
                     utterance.attachment,
                     exclusive.as_ref(),
                     Some(publisher(author)),
+                    utterance.speaker.as_ref(),
                 )?;
                 fragment += discord_model::intake_fragment(&channel, floor)?;
                 Ok(fragment)
@@ -950,7 +960,7 @@ impl Discord {
         let exclusive = self.line_audience(&channel, Some(anchor), start)?;
         self.storage().publish_as(
             |author| {
-                let mut fragment = discord_model::sentence_line_fragment(
+                let mut fragment = discord_model::sentence_line_fragment_with_speaker(
                     &channel,
                     &user,
                     start,
@@ -958,6 +968,7 @@ impl Discord {
                     &sentence.text,
                     exclusive.as_ref(),
                     Some(publisher(author)),
+                    sentence.speaker.as_ref(),
                 )?;
                 fragment += discord_model::intake_fragment(&channel, floor)?;
                 Ok(fragment)
@@ -3123,6 +3134,8 @@ fn read_history(view: &CollectionView, options: &ReadOptions) -> Result<History>
         let attached = attachment_views(&view.facts, &view.reader, &message.attachments);
         let message_ids = message_ids_of(&view.facts, &view.reader, message.anchor);
         let replies_to = reply_targets(&view.facts, &view.reader, &author_names, &message.reply_to);
+        let speaker =
+            discord_model::read_speaker_attribution(&view.facts, &view.reader, message.observation);
         rows.push(observed_message(
             message,
             channel_name,
@@ -3131,6 +3144,7 @@ fn read_history(view: &CollectionView, options: &ReadOptions) -> Result<History>
             attached,
             message_ids,
             replies_to,
+            speaker,
         ));
     }
     Ok(History {
@@ -3141,6 +3155,7 @@ fn read_history(view: &CollectionView, options: &ReadOptions) -> Result<History>
 }
 
 /// One selected message version with its payloads read, as `read` shows it.
+#[allow(clippy::too_many_arguments)]
 fn observed_message(
     message: discord_model::SelectedMessageVersion,
     channel_name: Option<String>,
@@ -3149,6 +3164,7 @@ fn observed_message(
     attached: Vec<AttachmentView>,
     message_ids: Vec<String>,
     replies_to: Vec<ReplyTarget>,
+    speaker: Option<discord_model::SpeakerAttribution>,
 ) -> ObservedMessage {
     ObservedMessage {
         observation: message.observation,
@@ -3165,6 +3181,7 @@ fn observed_message(
         attached,
         message_ids,
         presence: message.presence,
+        speaker,
         variant_index: message.variant_index,
         variant_count: message.variant_count,
         alternative_index: message.alternative_index,
@@ -3597,6 +3614,7 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
                 )
             })
             .collect();
@@ -3684,6 +3702,7 @@ mod tests {
                     attached,
                     ids,
                     replies_to,
+                    None,
                 )
             })
             .collect()
@@ -6508,6 +6527,7 @@ mod tests {
             transcript: text.to_owned(),
             wav: Vec::new(),
             attachment: None,
+            speaker: None,
         }
     }
 
@@ -6518,6 +6538,7 @@ mod tests {
             start_ms: start.to_unix_milliseconds() as u64,
             heard_ms: heard.to_unix_milliseconds() as u64,
             text: text.to_owned(),
+            speaker: None,
         }
     }
 
@@ -7191,5 +7212,118 @@ mod tests {
             "a fault is not a gap: {error:#}"
         );
         assert!(discord.unsettled_speech(channel).is_err());
+    }
+
+    #[test]
+    fn speaker_attribution_round_trips_through_discord_read_and_fails_closed_on_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pile, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::new(pile, Some(key));
+        let discord = Discord::with_storage(storage);
+        let channel: u64 = 100000000000000790;
+        let user: u64 = 100000000000000791;
+        let floor: u64 = 100000000000000700;
+        let jp = Id::new([0x31; 16]).unwrap();
+        let fabio = Id::new([0x32; 16]).unwrap();
+
+        let t1 = Epoch::from_unix_seconds(1_790_500_001.0);
+        let t2 = Epoch::from_unix_seconds(1_790_500_002.0);
+        let mut identified = spoken(channel, user, t1, "who brought the board game?");
+        identified.speaker = Some(discord_model::SpeakerAttribution::Identified {
+            person: jp,
+            label: "JP".to_owned(),
+            score: 0.21,
+            margin: Some(0.08),
+        });
+        discord.observe_utterance(&identified, floor).unwrap();
+
+        let mut unknown = spoken(channel, user, t2, "hello from the hallway");
+        unknown.speaker = Some(discord_model::SpeakerAttribution::Unknown {
+            reason: discord_model::UnknownSpeakerReason::BelowThreshold,
+            best_score: Some(0.09),
+            margin: Some(0.01),
+        });
+        discord.observe_utterance(&unknown, floor).unwrap();
+
+        let history = discord
+            .read(ReadOptions {
+                channel_id: Some(channel.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(history.messages.len(), 2);
+        assert_eq!(history.messages[0].speaker, identified.speaker);
+        assert_eq!(history.messages[1].speaker, unknown.speaker);
+
+        // Render must show both the identified speaker badge and explicit unknown badge.
+        let mut text = String::new();
+        {
+            let mut emit = |part: crate::out::Part| {
+                if let crate::out::Part::Text { text: chunk } = part {
+                    text.push_str(&chunk);
+                }
+                Ok(())
+            };
+            let mut out = crate::out::Out::new(&mut emit);
+            crate::discord::render::history(&history, &mut out).unwrap();
+        }
+        assert!(
+            text.contains("[speaker: JP, score 0.21, margin 0.08]: who brought the board game?"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[speaker: unknown (below_threshold), score 0.09, margin 0.01]: hello from the hallway"
+            ),
+            "{text}"
+        );
+
+        // Divergent speaker observations on the same utterance anchor must not collapse.
+        let mut alt = spoken(channel, user, t1, "who brought the board game?");
+        alt.speaker = Some(discord_model::SpeakerAttribution::Identified {
+            person: fabio,
+            label: "Fabio".to_owned(),
+            score: 0.19,
+            margin: Some(0.05),
+        });
+        discord.observe_utterance(&alt, floor).unwrap();
+        let divergent = discord
+            .read(ReadOptions {
+                channel_id: Some(channel.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let t1_rows: Vec<_> = divergent
+            .messages
+            .iter()
+            .filter(|m| m.content == "who brought the board game?")
+            .collect();
+        assert_eq!(
+            t1_rows.len(),
+            2,
+            "divergent speaker attributions stay visible"
+        );
+        assert_eq!(t1_rows[0].variant_count, 2);
+
+        // Open-world fail-closed: an observation asserting conflicting speaker_person
+        // or mixing speaker_person with kind_speaker_unknown must read as Unknown(Conflicting).
+        let conflict_obs = Id::new([0x99; 16]).unwrap();
+        let mut conflict_frag = entity! { ExclusiveId::force_ref(&conflict_obs) @
+            discord::speaker_person: &jp,
+            discord::speaker_person: &fabio,
+            discord::speaker_score: 0.25_f64,
+        };
+        let label_h = conflict_frag.put::<blobencodings::UTF8String, _>("JP".to_owned());
+        conflict_frag += entity! { ExclusiveId::force_ref(&conflict_obs) @
+            discord::speaker_label: label_h,
+        };
+        let blobs = conflict_frag.blobs_mut().snapshot().unwrap();
+        assert!(matches!(
+            discord_model::read_speaker_attribution(conflict_frag.facts(), &blobs, conflict_obs),
+            Some(discord_model::SpeakerAttribution::Unknown {
+                reason: discord_model::UnknownSpeakerReason::Conflicting,
+                ..
+            })
+        ));
     }
 }

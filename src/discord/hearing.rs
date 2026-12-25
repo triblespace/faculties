@@ -535,6 +535,17 @@ pub trait Transcribe {
         session.push(samples)?;
         session.finish()
     }
+
+    /// Transcribe one utterance and return any open-set speaker attribution
+    /// observed from the same encoder pass.
+    fn transcribe_with_speaker(
+        &self,
+        samples: &[f32],
+    ) -> Result<(String, Option<super::SpeakerAttribution>)> {
+        let mut session = self.listen()?;
+        session.push(samples)?;
+        session.finish_with_speaker()
+    }
 }
 
 /// One utterance, borrowed from a model owned outside all active sessions.
@@ -547,6 +558,19 @@ pub trait Transcription {
     /// backend cannot say.
     fn heard(&self) -> &str {
         ""
+    }
+
+    /// Current open-set speaker attribution over the frames heard so far, if
+    /// speaker attribution is active on this session.
+    fn speaker(&self) -> Option<super::SpeakerAttribution> {
+        None
+    }
+
+    /// Finish the utterance and return its transcript together with its final
+    /// open-set speaker attribution.
+    fn finish_with_speaker(self: Box<Self>) -> Result<(String, Option<super::SpeakerAttribution>)> {
+        let speaker = self.speaker();
+        Ok((self.finish()?, speaker))
     }
 }
 
@@ -636,7 +660,9 @@ fn advance<'a>(
                     let fed = current.fed.min(spoken.samples.len());
                     current.push(&spoken.samples[fed..]);
                     let started = Instant::now();
-                    let result = current.session.and_then(|session| session.finish());
+                    let result = current
+                        .session
+                        .and_then(|session| session.finish_with_speaker());
                     current.compute_seconds += started.elapsed().as_secs_f64();
                     result
                 };
@@ -662,7 +688,7 @@ fn advance<'a>(
                     *active = None;
                 }
                 let started = Instant::now();
-                let result = ear.transcribe(&spoken.samples);
+                let result = ear.transcribe_with_speaker(&spoken.samples);
                 store_result(
                     result,
                     spoken,
@@ -749,6 +775,7 @@ fn publish_sentences(active: &mut Option<(u64, Active<'_>)>, channel: u64, intak
             start_ms: current.start_ms,
             heard_ms: current.start_ms + (current.fed * 1000 / RATE) as u64,
             text: text.to_owned(),
+            speaker: session.speaker(),
         };
         let characters = sentence.text.chars().count();
         if intake.send(Work::Sentence(sentence)).is_err() {
@@ -884,7 +911,15 @@ fn hear_with_activity(
         });
     }
     let run_loop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        hear_loop(moments, voice_messages, ear, channel, intake, unstored, activity);
+        hear_loop(
+            moments,
+            voice_messages,
+            ear,
+            channel,
+            intake,
+            unstored,
+            activity,
+        );
     }));
     if let Err(payload) = run_loop {
         let message = format!(
@@ -992,6 +1027,8 @@ struct Pieces {
     pieces: std::collections::VecDeque<Spoken>,
     /// The words of the pieces heard so far, or why one could not be.
     words: Result<Vec<String>>,
+    /// Any speaker attributions produced across pieces of this voice message.
+    speakers: Vec<super::SpeakerAttribution>,
     took: f64,
 }
 
@@ -1002,6 +1039,7 @@ impl Pieces {
             message,
             pieces,
             words: Ok(Vec::new()),
+            speakers: Vec::new(),
             took: 0.0,
         }
     }
@@ -1015,8 +1053,13 @@ impl Pieces {
             return true;
         };
         let started = Instant::now();
-        match ear.transcribe(&piece.samples) {
-            Ok(heard) => words.push(heard.trim().to_owned()),
+        match ear.transcribe_with_speaker(&piece.samples) {
+            Ok((heard, speaker)) => {
+                words.push(heard.trim().to_owned());
+                if let Some(speaker) = speaker {
+                    self.speakers.push(speaker);
+                }
+            }
             Err(error) => self.words = Err(error),
         }
         self.took += started.elapsed().as_secs_f64();
@@ -1034,13 +1077,15 @@ impl Pieces {
             message.channel,
             message.samples.len() as f64 / RATE as f64
         );
+        let combined_speaker = combine_piece_attributions(&self.speakers);
         let transcribed = self.words.map(|words| {
-            words
+            let text = words
                 .iter()
                 .filter(|words| !words.is_empty())
                 .map(String::as_str)
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" ");
+            (text, combined_speaker)
         });
         let spoken = Spoken {
             user: message.user,
@@ -1059,13 +1104,68 @@ impl Pieces {
     }
 }
 
+/// Combine per-piece speaker attributions across a multi-piece voice message:
+/// fails closed to `Unknown(Conflicting)` if pieces identify different people.
+fn combine_piece_attributions(
+    speakers: &[super::SpeakerAttribution],
+) -> Option<super::SpeakerAttribution> {
+    use super::{SpeakerAttribution, UnknownSpeakerReason};
+    if speakers.is_empty() {
+        return None;
+    }
+    if speakers.len() == 1 {
+        return Some(speakers[0].clone());
+    }
+    let mut identified: Option<(triblespace::prelude::Id, &SpeakerAttribution, f64)> = None;
+    for speaker in speakers {
+        if let SpeakerAttribution::Identified { person, score, .. } = speaker {
+            match identified {
+                None => identified = Some((*person, speaker, *score)),
+                Some((existing, _, best_score)) if existing == *person => {
+                    if *score > best_score {
+                        identified = Some((*person, speaker, *score));
+                    }
+                }
+                Some(_) => {
+                    return Some(SpeakerAttribution::Unknown {
+                        reason: UnknownSpeakerReason::Conflicting,
+                        best_score: None,
+                        margin: None,
+                    });
+                }
+            }
+        }
+    }
+    if let Some((_, best, _)) = identified {
+        return Some(best.clone());
+    }
+    speakers
+        .iter()
+        .max_by(|a, b| {
+            let sa = match a {
+                SpeakerAttribution::Unknown { best_score, .. } => {
+                    best_score.unwrap_or(f64::NEG_INFINITY)
+                }
+                _ => f64::NEG_INFINITY,
+            };
+            let sb = match b {
+                SpeakerAttribution::Unknown { best_score, .. } => {
+                    best_score.unwrap_or(f64::NEG_INFINITY)
+                }
+                _ => f64::NEG_INFINITY,
+            };
+            sa.total_cmp(&sb)
+        })
+        .cloned()
+}
+
 /// Transcribe one utterance and hand it to intake; keep it in `unstored`
 /// when intake is gone, and keep its audio there when it cannot be
 /// transcribed. One with no words in it is not stored.
 #[cfg(test)]
 fn store(ear: &mut dyn Transcribe, spoken: Spoken, channel: u64, intake: &Inbox, unstored: &Path) {
     let started = Instant::now();
-    let transcribed = ear.transcribe(&spoken.samples);
+    let transcribed = ear.transcribe_with_speaker(&spoken.samples);
     let took = started.elapsed().as_secs_f64();
     store_result(transcribed, spoken, None, took, channel, intake, unstored);
 }
@@ -1074,7 +1174,7 @@ fn store(ear: &mut dyn Transcribe, spoken: Spoken, channel: u64, intake: &Inbox,
 /// was heard from (a voice message's), which stands for its audio: then no
 /// WAV is made of it.
 fn store_result(
-    transcribed: Result<String>,
+    transcribed: Result<(String, Option<super::SpeakerAttribution>)>,
     spoken: Spoken,
     attachment: Option<triblespace::prelude::Id>,
     took: f64,
@@ -1093,9 +1193,10 @@ fn store_result(
             None => wav_pcm16(&spoken.samples),
         },
         attachment,
+        speaker: None,
     };
     match transcribed {
-        Ok(transcript) if transcript.trim().is_empty() => {
+        Ok((transcript, _)) if transcript.trim().is_empty() => {
             eprintln!(
                 "[discord] heard {seconds:.1} s from user {} with no words in it ({took:.1} s); \
                  not stored",
@@ -1103,7 +1204,10 @@ fn store_result(
             );
             return;
         }
-        Ok(transcript) => utterance.transcript = transcript.trim().to_owned(),
+        Ok((transcript, speaker)) => {
+            utterance.transcript = transcript.trim().to_owned();
+            utterance.speaker = speaker;
+        }
         Err(error) => {
             eprintln!(
                 "[discord] transcribing {seconds:.1} s from user {} failed: {error:#}; its \
@@ -1138,16 +1242,20 @@ fn store_result(
 /// is stored. A voice message is heard this way ([`Pieces`]).
 pub fn hear_clip(pile: &Path, clip: &[f32], out: &mut crate::out::Out<'_>) -> Result<()> {
     let started = Instant::now();
-    let mut ear = voxtral::Voxtral::load(pile)?;
+    let ear = voxtral::Voxtral::load(pile)?;
     out.line(format!(
         "transcriber loaded in {:.1} s",
         started.elapsed().as_secs_f64()
     ))?;
     for spoken in cut(clip) {
         let started = Instant::now();
-        let text = ear.transcribe(&spoken.samples)?;
+        let (text, speaker) = ear.transcribe_with_speaker(&spoken.samples)?;
+        let badge = speaker
+            .as_ref()
+            .map(|speaker| format!(" {}", speaker.format_badge()))
+            .unwrap_or_default();
         out.line(format!(
-            "at {:.2} s, {:.2} s of audio transcribed in {:.1} s: {}",
+            "at {:.2} s, {:.2} s of audio transcribed in {:.1} s{badge}: {}",
             spoken.start_ms as f64 / 1000.0,
             spoken.samples.len() as f64 / RATE as f64,
             started.elapsed().as_secs_f64(),
@@ -1247,8 +1355,11 @@ fn now_ms() -> u64 {
 /// mary's `voxtral-cuda`), behind [`Transcribe`].
 mod voxtral {
     use super::{Transcribe, Transcription};
+    use crate::discord::SpeakerAttribution;
+    use crate::voice::LoadedSpeakerBank;
     use anyhow::{Context, Result};
     use std::path::Path;
+    use std::sync::Arc;
 
     /// How far the text lags the audio, mary's default for the stream.
     const DELAY_MS: usize = 480;
@@ -1258,9 +1369,66 @@ mod voxtral {
     /// with one tick to spare (mary's `StreamingTranscriber::push` encodes
     /// token `k` once it has `1280 k + 1320` samples).
     const SETTLE_MS: usize = DELAY_MS + 120;
+    /// Samples per 80 ms Voxtral encoder frame at 16 kHz.
+    const SAMPLES_PER_FRAME: usize = 1_280;
+
+    fn load_optional_speaker_bank(
+        storage: &crate::storage::Storage,
+    ) -> Option<Arc<LoadedSpeakerBank>> {
+        match crate::voice::Voice::with_storage(storage.clone()).load_speaker_bank() {
+            Ok(noted) => {
+                for note in &noted.notes {
+                    eprintln!("[discord] speaker bank note: {note}");
+                }
+                if noted.value.is_empty() {
+                    None
+                } else {
+                    eprintln!(
+                        "[discord] speaker bank ready ({} enrolled speaker(s))",
+                        noted.value.len()
+                    );
+                    Some(Arc::new(noted.value))
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discord] speaker attribution off (could not load Voice speaker bank): \
+                     {error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Build an active-speech frame mask from per-80ms-frame RMS values,
+    /// matching `mary::models::voxtral::voiceprint::active_frame_mask`.
+    fn active_mask_from_rms(rms: &[f32], n_frames: usize) -> Vec<bool> {
+        if n_frames == 0 {
+            return Vec::new();
+        }
+        if rms.is_empty() {
+            return vec![true; n_frames];
+        }
+        let mean_sq = rms
+            .iter()
+            .take(n_frames)
+            .map(|&r| f64::from(r) * f64::from(r))
+            .sum::<f64>()
+            / n_frames as f64;
+        let clip_rms = (mean_sq.sqrt() as f32).max(1e-8);
+        let cutoff = mary::models::voxtral::voiceprint::DEFAULT_ACTIVE_REL_RMS * clip_rms;
+        let mut mask: Vec<bool> = (0..n_frames)
+            .map(|idx| rms.get(idx).copied().unwrap_or(0.0) >= cutoff)
+            .collect();
+        if !mask.iter().any(|&a| a) {
+            mask.fill(true);
+        }
+        mask
+    }
 
     pub struct Voxtral {
         ears: mary::hear::Ears,
+        speaker_bank: Option<Arc<LoadedSpeakerBank>>,
     }
 
     impl Voxtral {
@@ -1272,7 +1440,9 @@ mod voxtral {
             // Every tensor is copied to the device; nothing stays aliased.
             let ears = mary::hear::Ears::load(&models, Default::default())
                 .with_context(|| format!("load Voxtral from the models of {}", pile.display()))?;
-            Ok(Self { ears })
+            let storage = crate::storage::Storage::new(pile.to_path_buf(), None);
+            let speaker_bank = load_optional_speaker_bank(&storage);
+            Ok(Self { ears, speaker_bank })
         }
 
         pub fn load_from_storage(storage: &crate::storage::Storage) -> Result<Self> {
@@ -1284,21 +1454,126 @@ mod voxtral {
                     storage.path().display()
                 )
             })?;
-            Ok(Self { ears })
+            let speaker_bank = load_optional_speaker_bank(storage);
+            Ok(Self { ears, speaker_bank })
         }
     }
 
     struct Session<'a> {
         ears: &'a mary::hear::Ears,
         listening: Option<mary::hear::Listening<'a>>,
+        speaker_bank: Option<&'a LoadedSpeakerBank>,
+        prosody_frames: Vec<f32>,
+        prosody_count: usize,
+        prosody_dim: usize,
+        frame_rms: Vec<f32>,
+        rms_accum_sq: f64,
+        rms_accum_n: usize,
         text: String,
+    }
+
+    impl<'a> Session<'a> {
+        fn start_listening(&self) -> mary::hear::Listening<'a> {
+            if self.speaker_bank.is_some() {
+                self.ears.listen_with_prosody(DELAY_MS)
+            } else {
+                self.ears.listen(DELAY_MS)
+            }
+        }
+
+        fn track_samples(&mut self, samples: &[f32]) {
+            if self.speaker_bank.is_none() {
+                return;
+            }
+            for &sample in samples {
+                let s = f64::from(sample);
+                self.rms_accum_sq += s * s;
+                self.rms_accum_n += 1;
+                if self.rms_accum_n == SAMPLES_PER_FRAME {
+                    self.frame_rms
+                        .push((self.rms_accum_sq / SAMPLES_PER_FRAME as f64).sqrt() as f32);
+                    self.rms_accum_sq = 0.0;
+                    self.rms_accum_n = 0;
+                }
+            }
+        }
+
+        fn flush_partial_rms(&mut self) {
+            if self.rms_accum_n > 0 {
+                self.frame_rms
+                    .push((self.rms_accum_sq / self.rms_accum_n as f64).sqrt() as f32);
+                self.rms_accum_sq = 0.0;
+                self.rms_accum_n = 0;
+            }
+        }
+
+        fn append_prosody(&mut self, pf: mary::hear::ProsodyFrames) {
+            if pf.count == 0 || pf.dim == 0 {
+                return;
+            }
+            if self.prosody_dim == 0 {
+                self.prosody_dim = pf.dim;
+            }
+            if pf.dim == self.prosody_dim {
+                self.prosody_frames.extend_from_slice(&pf.frames);
+                self.prosody_count += pf.count;
+            }
+        }
+
+        fn finish_listening(&mut self, listening: mary::hear::Listening<'a>) {
+            if self.speaker_bank.is_some() {
+                let (tail, pf) = listening.finish_with_prosody();
+                self.text += &tail;
+                self.flush_partial_rms();
+                self.append_prosody(pf);
+            } else {
+                self.text += &listening.finish();
+            }
+        }
+
+        fn attribute_accumulated(&self) -> Option<SpeakerAttribution> {
+            let bank = self.speaker_bank?;
+            if self.prosody_count == 0 || self.prosody_dim == 0 {
+                return None;
+            }
+            let pf = mary::hear::ProsodyFrames {
+                frames: self.prosody_frames.clone(),
+                count: self.prosody_count,
+                dim: self.prosody_dim,
+            };
+            let active = active_mask_from_rms(&self.frame_rms, self.prosody_count);
+            match bank.attribute_frames(
+                &pf,
+                Some(&active),
+                mary::models::voxtral::voiceprint::AttributionConfig::default(),
+            ) {
+                Ok(attribution) => Some(attribution),
+                Err(error) => {
+                    eprintln!("[discord] speaker attribution failed: {error:#}");
+                    None
+                }
+            }
+        }
     }
 
     impl Transcribe for Voxtral {
         fn listen(&self) -> Result<Box<dyn Transcription + '_>> {
+            let speaker_bank = self.speaker_bank.as_deref();
+            let listening = if speaker_bank.is_some() {
+                self.ears.listen_with_prosody(DELAY_MS)
+            } else {
+                self.ears.listen(DELAY_MS)
+            };
             Ok(Box::new(Session {
                 ears: &self.ears,
-                listening: Some(self.ears.listen(DELAY_MS)),
+                listening: Some(listening),
+                speaker_bank,
+                prosody_frames: Vec::new(),
+                prosody_count: 0,
+                prosody_dim: 0,
+                frame_rms: Vec::new(),
+                rms_accum_sq: 0.0,
+                rms_accum_n: 0,
                 text: String::new(),
             }))
         }
@@ -1317,24 +1592,49 @@ mod voxtral {
                     "Voxtral ended before the utterance's remaining audio"
                 );
                 if listening.is_full() {
-                    self.text += &self.listening.take().unwrap().finish();
-                    self.listening = Some(self.ears.listen(DELAY_MS));
+                    let full = self.listening.take().unwrap();
+                    self.finish_listening(full);
+                    self.listening = Some(self.start_listening());
                     continue;
                 }
-                let (now, later) = samples.split_at(samples.len().min(listening.room()));
+                let room = listening.room();
+                let (now, later) = samples.split_at(samples.len().min(room));
                 self.text += &listening.push(now);
+                let drained = if self.speaker_bank.is_some() {
+                    Some(listening.drain_prosody_with_rms().0)
+                } else {
+                    None
+                };
+                self.track_samples(now);
+                if let Some(pf) = drained {
+                    self.append_prosody(pf);
+                }
                 samples = later;
             }
             Ok(())
         }
 
         fn finish(mut self: Box<Self>) -> Result<String> {
-            self.text += &self.listening.take().expect("finish once").finish();
+            let listening = self.listening.take().expect("finish once");
+            self.finish_listening(listening);
             Ok(self.text)
         }
 
         fn heard(&self) -> &str {
             &self.text
+        }
+
+        fn speaker(&self) -> Option<SpeakerAttribution> {
+            self.attribute_accumulated()
+        }
+
+        fn finish_with_speaker(
+            mut self: Box<Self>,
+        ) -> Result<(String, Option<SpeakerAttribution>)> {
+            let listening = self.listening.take().expect("finish once");
+            self.finish_listening(listening);
+            let speaker = self.attribute_accumulated();
+            Ok((self.text, speaker))
         }
     }
 }
@@ -2877,11 +3177,7 @@ mod tests {
         }
         let health = super::super::live::MediaHealth::new();
         let (tx, rx) = mpsc::channel();
-        for moment in ticks(
-            JP,
-            1000,
-            &[(false, 600), (true, 800), (false, 1200)],
-        ) {
+        for moment in ticks(JP, 1000, &[(false, 600), (true, 800), (false, 1200)]) {
             tx.send(moment).unwrap();
         }
         drop(tx);
@@ -2904,5 +3200,104 @@ mod tests {
             "{:?}",
             health.snapshot()
         );
+    }
+
+    #[test]
+    fn hearing_propagates_speaker_attribution_and_fails_closed_on_piece_conflict() {
+        use super::super::{SpeakerAttribution, UnknownSpeakerReason};
+        let jp = triblespace::prelude::Id::new([0x41; 16]).unwrap();
+        let fabio = triblespace::prelude::Id::new([0x42; 16]).unwrap();
+        let jp_attr = SpeakerAttribution::Identified {
+            person: jp,
+            label: "JP".to_owned(),
+            score: 0.23,
+            margin: Some(0.09),
+        };
+        let fabio_attr = SpeakerAttribution::Identified {
+            person: fabio,
+            label: "Fabio".to_owned(),
+            score: 0.20,
+            margin: Some(0.06),
+        };
+
+        struct AttributedEar(SpeakerAttribution);
+        struct AttributedSession {
+            text: String,
+            speaker: SpeakerAttribution,
+        }
+        impl Transcribe for AttributedEar {
+            fn listen(&self) -> Result<Box<dyn Transcription + '_>> {
+                Ok(Box::new(AttributedSession {
+                    text: String::new(),
+                    speaker: self.0.clone(),
+                }))
+            }
+        }
+        impl Transcription for AttributedSession {
+            fn push(&mut self, samples: &[f32]) -> Result<()> {
+                if !samples.is_empty() && self.text.is_empty() {
+                    self.text = "First sentence. Second".to_owned();
+                }
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> Result<String> {
+                Ok(format!("{} sentence.", self.text))
+            }
+            fn heard(&self) -> &str {
+                &self.text
+            }
+            fn speaker(&self) -> Option<SpeakerAttribution> {
+                Some(self.speaker.clone())
+            }
+        }
+
+        let ear = AttributedEar(jp_attr.clone());
+        let mut active = None;
+        let mut listener = Listener::default();
+        let directory = tempfile::tempdir().unwrap();
+        let (sender, queue) = mpsc::channel();
+        let worker = intake::Worker::from_sender(sender);
+        let intake = worker.inbox().unwrap();
+        for moment in ticks(JP, 0, &[(false, 600), (true, 800), (false, 1200)]) {
+            hear_moment(
+                &ear,
+                &mut active,
+                &mut listener,
+                moment,
+                7,
+                &intake,
+                directory.path(),
+            );
+        }
+        let mut saw_sentence = false;
+        let mut saw_utterance = false;
+        while let Ok(work) = queue.try_recv() {
+            match work {
+                Work::Sentence(s) => {
+                    assert_eq!(s.speaker, Some(jp_attr.clone()));
+                    saw_sentence = true;
+                }
+                Work::Utterance(u) => {
+                    assert_eq!(u.speaker, Some(jp_attr.clone()));
+                    saw_utterance = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_sentence, "mid-utterance sentence should carry speaker");
+        assert!(saw_utterance, "final utterance should carry speaker");
+
+        // Multi-piece voice messages fail closed when pieces disagree on person.
+        assert_eq!(
+            combine_piece_attributions(&[jp_attr.clone(), jp_attr.clone()]),
+            Some(jp_attr.clone())
+        );
+        assert!(matches!(
+            combine_piece_attributions(&[jp_attr, fabio_attr]),
+            Some(SpeakerAttribution::Unknown {
+                reason: UnknownSpeakerReason::Conflicting,
+                ..
+            })
+        ));
     }
 }

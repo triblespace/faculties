@@ -211,6 +211,38 @@ pub mod discord {
         /// Minted with `trible genid` on 2026-12-05:
         /// `6BB13C6D2A67FF13AFD9193FA1B59428`.
         "6BB13C6D2A67FF13AFD9193FA1B59428" as pub publisher: GenId;
+        /// Relations person anchor identified by voice speaker attribution on a
+        /// heard utterance or sentence. Absent when attribution abstained as
+        /// unknown ([`kind_speaker_unknown`]) or did not run.
+        ///
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `95AC6EFBC348A186CDDEB900D7A45D13`.
+        "95AC6EFBC348A186CDDEB900D7A45D13" as pub speaker_person: GenId;
+        /// Display label of the attributed speaker at observation time, so
+        /// readers without Relations mounted still show who spoke. Absent when
+        /// attribution abstained as unknown.
+        ///
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `4D22AAAFA2A474EC8B8A7D26B6FDA6C7`.
+        "4D22AAAFA2A474EC8B8A7D26B6FDA6C7" as pub speaker_label: Handle<UTF8String>;
+        /// Finite open-set speaker attribution score (e.g. `VP03` `top15_cos`).
+        ///
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `92F70E315B1E00AF89A98464781DC325`.
+        "92F70E315B1E00AF89A98464781DC325" as pub speaker_score: F64;
+        /// Finite margin above the runner-up speaker when two or more speakers
+        /// were enrolled in the speaker bank.
+        ///
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `1DD3A94127D1E2AA168493AFA7CF6482`.
+        "1DD3A94127D1E2AA168493AFA7CF6482" as pub speaker_margin: F64;
+        /// Explicit abstention reason when speaker attribution ran and
+        /// abstained as unknown (`"empty_bank"`, `"below_threshold"`,
+        /// `"ambiguous_margin"`, `"conflicting"`).
+        ///
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `4A0748B52C69D97FAD027ECBD252B002`.
+        "4A0748B52C69D97FAD027ECBD252B002" as pub speaker_unknown_reason: Handle<UTF8String>;
     }
 
     /// Root id for describing the Discord protocol in metadata.
@@ -462,4 +494,12 @@ pub mod discord {
     /// `1F7E8A0EB73E1AA57A74A5270116BF1C`.
     #[allow(non_upper_case_globals)]
     pub const kind_exclusive_sentence: Id = id_hex!("1F7E8A0EB73E1AA57A74A5270116BF1C");
+    /// Tag marking a voice observation whose speaker attribution ran and
+    /// explicitly abstained as unknown (never conflating an unknown or
+    /// ambiguous voice with an enrolled person).
+    ///
+    /// Minted with `trible genid` on 2026-12-25:
+    /// `38690A053B5BC966F420803083B2C787`.
+    #[allow(non_upper_case_globals)]
+    pub const kind_speaker_unknown: Id = id_hex!("38690A053B5BC966F420803083B2C787");
 }

@@ -3814,6 +3814,7 @@ struct DiscordMessageDetail {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct DiscordVersion {
     content: String,
+    speaker: String,
     replying: String,
     attachments: Vec<DiscordAttachment>,
 }
@@ -3838,6 +3839,9 @@ struct DiscordState {
     edited: BTreeSet<IntervalValue>,
     reply_to: BTreeSet<Id>,
     attachments: BTreeSet<Id>,
+    speaker_person: BTreeSet<Id>,
+    speaker_unknown: bool,
+    speaker_unknown_reason: BTreeSet<discord_model::TextHandle>,
 }
 
 fn discord_author(query: &OrientQuery<'_>, author: Id) -> Result<Option<String>> {
@@ -3978,10 +3982,27 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
                 pattern!(query.discord, [{ observation @ archive::attachment: ?attachment }])
             )
             .collect(),
+            speaker_person: find!(
+                person: Id,
+                pattern!(query.discord, [{ observation @ discord::speaker_person: ?person }])
+            )
+            .collect(),
+            speaker_unknown: exists!(pattern!(query.discord, [{
+                observation @ metadata::tag: discord::kind_speaker_unknown,
+            }])),
+            speaker_unknown_reason: find!(
+                reason: discord_model::TextHandle,
+                pattern!(query.discord, [{ observation @ discord::speaker_unknown_reason: ?reason }])
+            )
+            .collect(),
         };
         if versions.contains_key(&state) {
             continue;
         }
+        let speaker =
+            discord_model::read_speaker_attribution(query.discord, &query.payloads, observation)
+                .map(|attribution| format!(" {}", attribution.format_badge()))
+                .unwrap_or_default();
         let content = state
             .content
             .first()
@@ -4036,6 +4057,7 @@ fn discord_message_detail(query: &OrientQuery<'_>, anchor: Id) -> Result<Discord
             state,
             DiscordVersion {
                 content,
+                speaker,
                 replying,
                 attachments,
             },
@@ -4096,8 +4118,9 @@ fn discord_stream_text(detail: &DiscordMessageDetail, version: &DiscordVersion) 
         );
     }
     let mut text = format!(
-        "[{place}] {}{}{}:",
+        "[{place}] {}{}{}{}:",
         detail.author,
+        version.speaker,
         discord_when(detail),
         version.replying
     );
@@ -4149,8 +4172,9 @@ fn discord_news_text(detail: &DiscordMessageDetail, version: &DiscordVersion) ->
         ""
     };
     let mut text = format!(
-        "Discord message from {} in channel {}{}{of}{speaking}{}: {}\n",
+        "Discord message from {}{} in channel {}{}{of}{speaking}{}: {}\n",
         detail.author,
+        version.speaker,
         detail.channel,
         discord_when(detail),
         version.replying,
@@ -17860,6 +17884,7 @@ mod tests {
             transcript: "can you hear me?".to_owned(),
             wav: wav.clone(),
             attachment: None,
+            speaker: None,
         };
         assert_eq!(
             intake.handle(Work::Utterance(utterance)).unwrap(),
@@ -18036,6 +18061,7 @@ mod tests {
             transcript: "can you hear me?".to_owned(),
             wav: b"RIFF and the samples".to_vec(),
             attachment: None,
+            speaker: None,
         };
         assert_eq!(
             news.intake.handle(Work::Utterance(utterance)).unwrap(),
@@ -19508,5 +19534,101 @@ mod tests {
             "expected unsettled fork error, got: {err:#}"
         );
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn orient_presents_voice_speaker_attribution_for_utterances_and_sentences() {
+        use crate::discord::intake::{Done, Work};
+        use crate::discord::{Sentence, SpeakerAttribution, UnknownSpeakerReason, Utterance};
+
+        let mut news = VoiceNews::new();
+        let voice = VOICE_NEWS_CHANNEL;
+        let user = 100000000000000400_u64;
+        let jp = id(111);
+        let fabio = id(112);
+
+        let identified = Utterance {
+            channel: voice,
+            user,
+            start_ms: 1_790_455_310_000,
+            transcript: "did anyone draw a hybrid card?".to_owned(),
+            wav: b"RIFF wav".to_vec(),
+            attachment: None,
+            speaker: Some(SpeakerAttribution::Identified {
+                person: jp,
+                label: "JP".to_owned(),
+                score: 0.22,
+                margin: Some(0.09),
+            }),
+        };
+        let unknown = Utterance {
+            channel: voice,
+            user,
+            start_ms: 1_790_455_320_000,
+            transcript: "pass the snacks".to_owned(),
+            wav: b"RIFF wav2".to_vec(),
+            attachment: None,
+            speaker: Some(SpeakerAttribution::Unknown {
+                reason: UnknownSpeakerReason::AmbiguousMargin,
+                best_score: Some(0.16),
+                margin: Some(0.01),
+            }),
+        };
+        let live_sentence = Sentence {
+            channel: voice,
+            user,
+            start_ms: 1_790_455_330_000,
+            heard_ms: 1_790_455_332_000,
+            text: "My turn next.".to_owned(),
+            speaker: Some(SpeakerAttribution::Identified {
+                person: fabio,
+                label: "Fabio".to_owned(),
+                score: 0.20,
+                margin: Some(0.07),
+            }),
+        };
+
+        assert_eq!(
+            news.intake.handle(Work::Utterance(identified)).unwrap(),
+            Done::Stored
+        );
+        assert_eq!(
+            news.intake.handle(Work::Utterance(unknown)).unwrap(),
+            Done::Stored
+        );
+        assert_eq!(
+            news.intake.handle(Work::Sentence(live_sentence)).unwrap(),
+            Done::Stored
+        );
+
+        let News::Report { text, stream, .. } = news.news() else {
+            panic!("expected voice news report");
+        };
+        assert!(
+            text.contains("[speaker: JP, score 0.22, margin 0.09]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[speaker: unknown (ambiguous_margin), score 0.16, margin 0.01]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[speaker: Fabio, score 0.20, margin 0.07]"),
+            "{text}"
+        );
+        assert!(
+            stream.contains("[voice] 100000000000000400 [speaker: JP, score 0.22, margin 0.09]"),
+            "{stream}"
+        );
+        assert!(
+            stream.contains(
+                "[voice] 100000000000000400 [speaker: unknown (ambiguous_margin), score 0.16, margin 0.01]"
+            ),
+            "{stream}"
+        );
+        assert!(
+            stream.contains("[speaker: Fabio, score 0.20, margin 0.07]"),
+            "{stream}"
+        );
     }
 }

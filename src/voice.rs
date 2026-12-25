@@ -9,29 +9,36 @@
 
 pub mod device;
 pub mod mcp;
-pub mod options;
 mod operations;
+pub mod options;
 pub mod routing;
 pub mod stream;
 pub mod synthesis;
-pub use operations::{Channel, RoutePolicy, RouteReceipt, Voice};
+#[cfg(feature = "discord-hearing")]
+pub use operations::LoadedSpeakerBank;
+pub use operations::{Channel, EnrolledVoiceprint, RoutePolicy, RouteReceipt, Voice};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::collections::{BTreeSet, HashSet};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
 
 use crate::schemas::voice::{
-    route, utterance, CHANNEL_SAY, CHANNEL_SHOUT, KIND_LIVE_RECORD, KIND_ROUTE, KIND_UTTERANCE,
+    route, utterance, voiceprint, CHANNEL_SAY, CHANNEL_SHOUT, KIND_LIVE_RECORD, KIND_ROUTE,
+    KIND_UTTERANCE, KIND_VOICEPRINT, KIND_VOICEPRINT_RETIRE,
 };
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 pub type PriorityValue = Inline<inlineencodings::U256BE>;
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
 pub type AudioHandle = Inline<inlineencodings::Handle<blobencodings::RawBytes>>;
+pub type VoiceprintHandle = Inline<inlineencodings::Handle<blobencodings::RawBytes>>;
 
 pub const AUDIO_WAV_MIME: &str = "audio/wav";
+pub const VOICEPRINT_FORMAT_VP03: &str = "VP03-voxtral-l16";
+const VP03_MAGIC: &[u8; 4] = b"VP03";
 
 // TODO: Shadowmodel
 /// One decodable route row selected by a point-of-use query.
@@ -162,6 +169,219 @@ where
     .collect()
 }
 
+/// Validate a `VP03` binary voiceprint payload without requiring `mary`:
+/// `VP03` magic + `dim: u32` (`> 0`) + `4 * dim` finite little-endian `f32` values.
+pub fn validate_vp03_bytes(bytes: &[u8]) -> Result<usize> {
+    ensure!(
+        bytes.len() >= 8,
+        "VP03 voiceprint truncated: {} bytes (need at least 8)",
+        bytes.len()
+    );
+    ensure!(
+        &bytes[0..4] == VP03_MAGIC,
+        "voiceprint payload does not start with VP03 magic"
+    );
+    let dim = u32::from_le_bytes(bytes[4..8].try_into().expect("4-byte dim")) as usize;
+    ensure!(dim > 0, "VP03 voiceprint dim must be positive");
+    let expected = 8usize
+        .checked_add(
+            dim.checked_mul(16)
+                .context("VP03 voiceprint dim overflow")?,
+        )
+        .context("VP03 voiceprint byte length overflow")?;
+    ensure!(
+        bytes.len() == expected,
+        "VP03 voiceprint byte length {} does not match dim {dim} (expected {expected})",
+        bytes.len()
+    );
+    for (idx, chunk) in bytes[8..].chunks_exact(4).enumerate() {
+        let value = f32::from_le_bytes(chunk.try_into().expect("4-byte f32"));
+        ensure!(
+            value.is_finite(),
+            "VP03 voiceprint float at index {idx} is non-finite"
+        );
+    }
+    Ok(dim)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceprintRow {
+    pub id: Id,
+    pub person: Id,
+    pub data: VoiceprintHandle,
+    pub min_score: f64,
+    pub format: TextHandle,
+    pub created_at: (i128, i128),
+}
+
+/// Build one live speaker voiceprint snapshot linked to a Relations `person`.
+pub fn voiceprint_fragment(
+    person: Id,
+    data: Vec<u8>,
+    min_score: f64,
+    format: &str,
+    supersedes: &[Id],
+    created_at: IntervalValue,
+) -> Result<Fragment> {
+    ensure!(min_score.is_finite(), "voiceprint min_score must be finite");
+    ensure!(
+        !format.trim().is_empty(),
+        "voiceprint format must not be empty"
+    );
+    if format == VOICEPRINT_FORMAT_VP03 {
+        validate_vp03_bytes(&data)?;
+    }
+    let (lower, upper): (i128, i128) = created_at
+        .try_from_inline()
+        .map_err(|error| anyhow!("decode new Voice voiceprint timestamp: {error:?}"))?;
+    ensure!(
+        lower == upper,
+        "new Voice voiceprint timestamp must be a point interval"
+    );
+    let mut fragment = Fragment::empty();
+    let data = fragment.put::<blobencodings::RawBytes, _>(data);
+    let format = fragment.put::<blobencodings::UTF8String, _>(format.to_owned());
+    let supersedes: BTreeSet<Id> = supersedes.iter().copied().collect();
+    fragment += entity! {
+        metadata::tag: &KIND_LIVE_RECORD,
+        metadata::tag: &KIND_VOICEPRINT,
+        voiceprint::person: &person,
+        voiceprint::data: data,
+        voiceprint::min_score: min_score,
+        voiceprint::format: format,
+        metadata::supersedes*: supersedes,
+        metadata::created_at: created_at,
+    };
+    Ok(fragment)
+}
+
+/// Build one live retirement record superseding a Relations `person`'s active voiceprint heads.
+pub fn voiceprint_retire_fragment(
+    person: Id,
+    supersedes: &[Id],
+    created_at: IntervalValue,
+) -> Result<Fragment> {
+    let (lower, upper): (i128, i128) = created_at
+        .try_from_inline()
+        .map_err(|error| anyhow!("decode Voice voiceprint retire timestamp: {error:?}"))?;
+    ensure!(
+        lower == upper,
+        "Voice voiceprint retire timestamp must be a point interval"
+    );
+    let supersedes: BTreeSet<Id> = supersedes.iter().copied().collect();
+    Ok(entity! {
+        metadata::tag: &KIND_LIVE_RECORD,
+        metadata::tag: &KIND_VOICEPRINT_RETIRE,
+        voiceprint::person: &person,
+        metadata::supersedes*: supersedes,
+        metadata::created_at: created_at,
+    })
+}
+
+/// Return all causally maximal `KIND_VOICEPRINT` and `KIND_VOICEPRINT_RETIRE` head IDs for `person`.
+pub fn voiceprint_head_ids<P>(facts: &P, person: Id) -> Vec<Id>
+where
+    P: TriblePattern,
+{
+    let nodes: HashSet<Id> = find!(
+        id: Id,
+        or!(
+            pattern!(facts, [{
+                ?id @
+                    metadata::tag: KIND_LIVE_RECORD,
+                    metadata::tag: KIND_VOICEPRINT,
+                    voiceprint::person: person,
+            }]),
+            pattern!(facts, [{
+                ?id @
+                    metadata::tag: KIND_LIVE_RECORD,
+                    metadata::tag: KIND_VOICEPRINT_RETIRE,
+                    voiceprint::person: person,
+            }]),
+        )
+    )
+    .collect();
+    let superseded: HashSet<Id> = find!(
+        (child: Id, parent: Id),
+        pattern!(facts, [{ ?child @ metadata::supersedes: ?parent }])
+    )
+    .filter(|(child, parent)| nodes.contains(child) && nodes.contains(parent))
+    .map(|(_, parent)| parent)
+    .collect();
+    let mut heads: Vec<Id> = nodes.difference(&superseded).copied().collect();
+    heads.sort();
+    heads
+}
+
+/// Query all causally maximal active (unretired) live voiceprint rows.
+pub fn active_voiceprint_rows<P>(facts: &P) -> Vec<VoiceprintRow>
+where
+    P: TriblePattern,
+{
+    let all_nodes: HashSet<(Id, Id)> = find!(
+        (id: Id, person: Id),
+        or!(
+            pattern!(facts, [{
+                ?id @
+                    metadata::tag: KIND_LIVE_RECORD,
+                    metadata::tag: KIND_VOICEPRINT,
+                    voiceprint::person: ?person,
+            }]),
+            pattern!(facts, [{
+                ?id @
+                    metadata::tag: KIND_LIVE_RECORD,
+                    metadata::tag: KIND_VOICEPRINT_RETIRE,
+                    voiceprint::person: ?person,
+            }]),
+        )
+    )
+    .collect();
+    let node_ids: HashSet<Id> = all_nodes.iter().map(|(id, _)| *id).collect();
+    let superseded: HashSet<Id> = find!(
+        (child: Id, parent: Id),
+        pattern!(facts, [{ ?child @ metadata::supersedes: ?parent }])
+    )
+    .filter(|(child, parent)| node_ids.contains(child) && node_ids.contains(parent))
+    .map(|(_, parent)| parent)
+    .collect();
+
+    let mut rows: Vec<VoiceprintRow> = find!(
+        (
+            id: Id,
+            person: Id,
+            data: VoiceprintHandle,
+            min_score: f64,
+            format: TextHandle,
+            created_at: (i128, i128)
+        ),
+        pattern!(facts, [{
+            ?id @
+                metadata::tag: KIND_LIVE_RECORD,
+                metadata::tag: KIND_VOICEPRINT,
+                voiceprint::person: ?person,
+                voiceprint::data: ?data,
+                voiceprint::min_score: ?min_score,
+                voiceprint::format: ?format,
+                metadata::created_at: ?created_at,
+        }])
+    )
+    .filter_map(|(id, person, data, min_score, format, created_at)| {
+        (!superseded.contains(&id) && created_at.0 == created_at.1 && min_score.is_finite()).then(
+            || VoiceprintRow {
+                id,
+                person,
+                data,
+                min_score,
+                format,
+                created_at,
+            },
+        )
+    })
+    .collect();
+    rows.sort_by(|a, b| a.person.cmp(&b.person).then_with(|| a.id.cmp(&b.id)));
+    rows
+}
+
 /// Validate only payloads carried by one staged Voice fragment.
 ///
 /// This is a publication-boundary check over the fragment's own attachment
@@ -201,6 +421,28 @@ pub fn validate_staged_payloads(fragment: &mut Fragment) -> Result<()> {
         let _: anybytes::Bytes = attachments
             .get(audio)
             .with_context(|| format!("read staged Voice utterance {} audio", fmt_id(id)))?;
+    }
+
+    for (id, data, format) in find!(
+        (id: Id, data: VoiceprintHandle, format: TextHandle),
+        pattern!(fragment.facts(), [{
+            ?id @
+                metadata::tag: KIND_LIVE_RECORD,
+                metadata::tag: KIND_VOICEPRINT,
+                voiceprint::data: ?data,
+                voiceprint::format: ?format,
+        }])
+    ) {
+        let format_str: anybytes::View<str> = attachments
+            .get(format)
+            .with_context(|| format!("read staged Voice voiceprint {} format", fmt_id(id)))?;
+        let payload: anybytes::Bytes = attachments
+            .get(data)
+            .with_context(|| format!("read staged Voice voiceprint {} data", fmt_id(id)))?;
+        if format_str.as_ref() == VOICEPRINT_FORMAT_VP03 {
+            validate_vp03_bytes(payload.as_ref())
+                .with_context(|| format!("validate staged Voice voiceprint {}", fmt_id(id)))?;
+        }
     }
 
     Ok(())

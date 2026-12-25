@@ -26,7 +26,7 @@
 
 use triblespace::macros::id_hex;
 use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
-use triblespace::prelude::inlineencodings::{Handle, U256BE};
+use triblespace::prelude::inlineencodings::{GenId, Handle, F64, U256BE};
 use triblespace::prelude::*;
 
 /// Stable extrinsic scope of the one canonical Voice collection.
@@ -83,5 +83,42 @@ pub mod route {
         "AF7D8DB4D88A097A4DDA0DD1FF0755A8" as pub device: inlineencodings::Handle<blobencodings::UTF8String>;
         /// Preference order — lower is tried first.
         "F377C84B75C50B5B11FDE856F4C29B5F" unsafe as pub priority: U256BE;
+    }
+}
+
+/// Tag for an enrolled speaker voiceprint linked to a Relations person anchor
+/// (`voiceprint::person`). Re-enrolling a person supersedes their previous
+/// maximal voiceprint heads through `metadata::supersedes`.
+///
+/// Minted with `trible genid` on 2026-12-25:
+/// `0BECF28AB91B467B7D8DA017A45180AE`.
+pub const KIND_VOICEPRINT: Id = id_hex!("0BECF28AB91B467B7D8DA017A45180AE");
+
+/// Tag for retiring a Relations person's enrolled speaker voiceprint
+/// monotonically by superseding their active heads through `metadata::supersedes`.
+///
+/// Minted with `trible genid` on 2026-12-25:
+/// `4C6C8FA5AB77BD125E538AE91228BF1C`.
+pub const KIND_VOICEPRINT_RETIRE: Id = id_hex!("4C6C8FA5AB77BD125E538AE91228BF1C");
+
+pub mod voiceprint {
+    use super::*;
+    attributes! {
+        /// The Relations person anchor whose voice this voiceprint identifies.
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `977343D58FFDB3E071A980403912B49D`.
+        "977343D58FFDB3E071A980403912B49D" as pub person: GenId;
+        /// Content-addressed binary voiceprint payload (e.g. `VP03`).
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `D19E738ACC9D8890F28A50F33F3ED15F`.
+        "D19E738ACC9D8890F28A50F33F3ED15F" as pub data: Handle<RawBytes>;
+        /// Calibrated open-set acceptance floor for this speaker (`Frozen_Mid`).
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `9FD537D2C7C2F0C9084C650A1F1C80B2`.
+        "9FD537D2C7C2F0C9084C650A1F1C80B2" as pub min_score: F64;
+        /// Format/encoder identifier (e.g. `"VP03-voxtral-l16"`).
+        /// Minted with `trible genid` on 2026-12-25:
+        /// `655D8B993F5B4E60DCCBDE910CEF2DE0`.
+        "655D8B993F5B4E60DCCBDE910CEF2DE0" as pub format: Handle<UTF8String>;
     }
 }

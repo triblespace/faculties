@@ -2592,6 +2592,7 @@ mod tests {
             transcript: "so happy".to_owned(),
             wav: Vec::new(),
             attachment: Some(voice.attachment),
+            speaker: None,
         };
         assert_eq!(
             intake.handle(Work::Utterance(utterance)).unwrap(),
@@ -2732,6 +2733,7 @@ mod tests {
                 transcript: "so happy".to_owned(),
                 wav: Vec::new(),
                 attachment: Some(recording),
+                speaker: None,
             },
         );
         let name = format!("{CHANNEL}-{AUTHOR}-1790000000000");
@@ -2782,6 +2784,7 @@ mod tests {
             transcript: "can you hear me?".to_owned(),
             wav: b"RIFF and the rest".to_vec(),
             attachment: None,
+            speaker: None,
         };
         for _ in 0..2 {
             assert_eq!(
@@ -2863,6 +2866,7 @@ mod tests {
             transcript: "can you hear me?".to_owned(),
             wav: b"RIFF and the rest".to_vec(),
             attachment: None,
+            speaker: None,
         };
         assert_eq!(
             intake.handle(Work::Utterance(utterance)).unwrap(),

@@ -58,6 +58,287 @@ use crate::schemas::discord::discord;
 
 pub type TextHandle = Inline<Handle<UTF8String>>;
 
+/// Why open-set speaker attribution abstained instead of naming an enrolled person.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum UnknownSpeakerReason {
+    EmptyBank,
+    BelowThreshold,
+    AmbiguousMargin,
+    Conflicting,
+}
+
+impl UnknownSpeakerReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyBank => "empty_bank",
+            Self::BelowThreshold => "below_threshold",
+            Self::AmbiguousMargin => "ambiguous_margin",
+            Self::Conflicting => "conflicting",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "empty_bank" => Some(Self::EmptyBank),
+            "below_threshold" => Some(Self::BelowThreshold),
+            "ambiguous_margin" => Some(Self::AmbiguousMargin),
+            "conflicting" => Some(Self::Conflicting),
+            _ => None,
+        }
+    }
+}
+
+/// Open-set voice speaker attribution recorded on a heard utterance or sentence
+/// (`Goal c609e223`, Astra `872a8919`).
+///
+/// Explicit abstention (`Unknown`) is first-class so an unknown, unconfident,
+/// or conflicting voice is never mistaken for an enrolled person.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpeakerAttribution {
+    Identified {
+        person: Id,
+        label: String,
+        score: f64,
+        margin: Option<f64>,
+    },
+    Unknown {
+        reason: UnknownSpeakerReason,
+        best_score: Option<f64>,
+        margin: Option<f64>,
+    },
+}
+
+impl SpeakerAttribution {
+    /// Validate that every recorded numeric field is finite and labels are non-empty.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Identified {
+                label,
+                score,
+                margin,
+                ..
+            } => {
+                anyhow::ensure!(
+                    !label.trim().is_empty(),
+                    "identified speaker label must not be empty"
+                );
+                anyhow::ensure!(score.is_finite(), "identified speaker score must be finite");
+                if let Some(m) = margin {
+                    anyhow::ensure!(m.is_finite(), "identified speaker margin must be finite");
+                }
+            }
+            Self::Unknown {
+                best_score, margin, ..
+            } => {
+                if let Some(s) = best_score {
+                    anyhow::ensure!(s.is_finite(), "unknown speaker best_score must be finite");
+                }
+                if let Some(m) = margin {
+                    anyhow::ensure!(m.is_finite(), "unknown speaker margin must be finite");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Render the shared speaker attribution badge for `discord read` and `orient`.
+    pub fn format_badge(&self) -> String {
+        match self {
+            Self::Identified {
+                label,
+                score,
+                margin,
+                ..
+            } => match margin.filter(|m| m.is_finite()) {
+                Some(m) => format!("[speaker: {label}, score {score:.2}, margin {m:.2}]"),
+                None => format!("[speaker: {label}, score {score:.2}]"),
+            },
+            Self::Unknown {
+                reason,
+                best_score,
+                margin,
+            } => {
+                let mut parts = vec![format!("unknown ({})", reason.as_str())];
+                if let Some(s) = best_score.filter(|s| s.is_finite()) {
+                    parts.push(format!("score {s:.2}"));
+                }
+                if let Some(m) = margin.filter(|m| m.is_finite()) {
+                    parts.push(format!("margin {m:.2}"));
+                }
+                format!("[speaker: {}]", parts.join(", "))
+            }
+        }
+    }
+}
+
+/// Read open-set speaker attribution attached to one Discord observation
+/// (utterance or heard sentence). Fails closed to `Unknown(Conflicting)` if
+/// an observation simultaneously asserts conflicting identities or mixes
+/// `speaker_person` with `kind_speaker_unknown`.
+pub fn read_speaker_attribution<P, R>(
+    facts: &P,
+    reader: &R,
+    observation: Id,
+) -> Option<SpeakerAttribution>
+where
+    P: TriblePattern,
+    R: BlobStoreGet,
+{
+    let persons: BTreeSet<Id> = find!(
+        person: Id,
+        pattern!(facts, [{ observation @ discord::speaker_person: ?person }])
+    )
+    .collect();
+    let is_unknown = exists!(pattern!(facts, [{
+        observation @ metadata::tag: discord::kind_speaker_unknown,
+    }]));
+    let reason_handles: BTreeSet<TextHandle> = find!(
+        reason: TextHandle,
+        pattern!(facts, [{ observation @ discord::speaker_unknown_reason: ?reason }])
+    )
+    .collect();
+    if !is_unknown && persons.is_empty() && reason_handles.is_empty() {
+        return None;
+    }
+
+    let mut scores: Vec<f64> = find!(
+        score: f64,
+        pattern!(facts, [{ observation @ discord::speaker_score: ?score }])
+    )
+    .filter(|s| s.is_finite())
+    .collect();
+    scores.sort_by(f64::total_cmp);
+    let score = scores.last().copied();
+
+    let mut margins: Vec<f64> = find!(
+        margin: f64,
+        pattern!(facts, [{ observation @ discord::speaker_margin: ?margin }])
+    )
+    .filter(|m| m.is_finite())
+    .collect();
+    margins.sort_by(f64::total_cmp);
+    let margin = margins.last().copied();
+
+    if is_unknown || !reason_handles.is_empty() {
+        let reason = if !persons.is_empty() {
+            UnknownSpeakerReason::Conflicting
+        } else {
+            let decoded: BTreeSet<UnknownSpeakerReason> = reason_handles
+                .into_iter()
+                .filter_map(|handle| {
+                    let text: View<str> = reader.get(handle).ok()?;
+                    UnknownSpeakerReason::parse(text.as_ref())
+                })
+                .collect();
+            if decoded.len() > 1 {
+                UnknownSpeakerReason::Conflicting
+            } else {
+                decoded
+                    .into_iter()
+                    .next()
+                    .unwrap_or(UnknownSpeakerReason::BelowThreshold)
+            }
+        };
+        return Some(SpeakerAttribution::Unknown {
+            reason,
+            best_score: score,
+            margin,
+        });
+    }
+
+    if persons.len() > 1 {
+        return Some(SpeakerAttribution::Unknown {
+            reason: UnknownSpeakerReason::Conflicting,
+            best_score: score,
+            margin,
+        });
+    }
+
+    let person = *persons.first().expect("one attributed speaker person");
+    let Some(score) = score else {
+        // An identification without a finite score fails closed to unknown.
+        return Some(SpeakerAttribution::Unknown {
+            reason: UnknownSpeakerReason::Conflicting,
+            best_score: None,
+            margin,
+        });
+    };
+    let labels: BTreeSet<String> = find!(
+        handle: TextHandle,
+        pattern!(facts, [{ observation @ discord::speaker_label: ?handle }])
+    )
+    .filter_map(|handle| {
+        let text: View<str> = reader.get(handle).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+    .collect();
+    let label = if labels.is_empty() {
+        format!("{person:x}")[..8].to_owned()
+    } else {
+        labels.into_iter().collect::<Vec<_>>().join(" / ")
+    };
+    Some(SpeakerAttribution::Identified {
+        person,
+        label,
+        score,
+        margin,
+    })
+}
+
+struct StampedSpeaker {
+    person: Option<Id>,
+    label: Option<TextHandle>,
+    score: Option<f64>,
+    margin: Option<f64>,
+    unknown_tag: Option<Id>,
+    unknown_reason: Option<TextHandle>,
+}
+
+fn stamp_speaker_attribution(
+    fragment: &mut Fragment,
+    speaker: Option<&SpeakerAttribution>,
+) -> Result<StampedSpeaker> {
+    let Some(speaker) = speaker else {
+        return Ok(StampedSpeaker {
+            person: None,
+            label: None,
+            score: None,
+            margin: None,
+            unknown_tag: None,
+            unknown_reason: None,
+        });
+    };
+    speaker.validate()?;
+    Ok(match speaker {
+        SpeakerAttribution::Identified {
+            person,
+            label,
+            score,
+            margin,
+        } => StampedSpeaker {
+            person: Some(*person),
+            label: Some(fragment.put::<UTF8String, _>(label.trim().to_owned())),
+            score: Some(*score),
+            margin: *margin,
+            unknown_tag: None,
+            unknown_reason: None,
+        },
+        SpeakerAttribution::Unknown {
+            reason,
+            best_score,
+            margin,
+        } => StampedSpeaker {
+            person: None,
+            label: None,
+            score: *best_score,
+            margin: *margin,
+            unknown_tag: Some(discord::kind_speaker_unknown),
+            unknown_reason: Some(fragment.put::<UTF8String, _>(reason.as_str().to_owned())),
+        },
+    })
+}
+
 /// Public authentication references, never decrypted credential bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthStatus {
@@ -220,16 +501,47 @@ pub fn utterance_line_fragment(
     exclusive: Option<&ExclusiveRecipients>,
     publisher: Option<Id>,
 ) -> Result<Fragment> {
+    utterance_line_fragment_with_speaker(
+        channel_external_id,
+        user_external_id,
+        start,
+        transcript,
+        wav,
+        attachment,
+        exclusive,
+        publisher,
+        None,
+    )
+}
+
+/// [`utterance_line_fragment`] with optional open-set [`SpeakerAttribution`].
+#[allow(clippy::too_many_arguments)]
+pub fn utterance_line_fragment_with_speaker(
+    channel_external_id: &str,
+    user_external_id: &str,
+    start: Inline<NsTAIInterval>,
+    transcript: &str,
+    wav: Option<Vec<u8>>,
+    attachment: Option<Id>,
+    exclusive: Option<&ExclusiveRecipients>,
+    publisher: Option<Id>,
+    speaker: Option<&SpeakerAttribution>,
+) -> Result<Fragment> {
     let (mut fragment, channel, user, utterance) =
         utterance_anchor(channel_external_id, user_external_id, start)?;
     let audio = wav.map(|wav| fragment.put::<RawBytes, _>(wav));
+    let stamped = stamp_speaker_attribution(&mut fragment, speaker)?;
     let (tag, periods, recipients) = ExclusiveRecipients::stamp(
         exclusive,
         archive::kind_message,
         discord::kind_exclusive_message,
     );
+    let mut tags = BTreeSet::from([tag]);
+    if let Some(unknown_tag) = stamped.unknown_tag {
+        tags.insert(unknown_tag);
+    }
     fragment += entity! { _ @
-        metadata::tag: tag,
+        metadata::tag*: tags,
         discord::message: utterance,
         discord::channel: channel,
         archive::author: user,
@@ -240,6 +552,11 @@ pub fn utterance_line_fragment(
         discord::exclusive_period*: periods,
         discord::addressee*: recipients,
         discord::publisher?: publisher,
+        discord::speaker_person?: stamped.person,
+        discord::speaker_label?: stamped.label,
+        discord::speaker_score?: stamped.score,
+        discord::speaker_margin?: stamped.margin,
+        discord::speaker_unknown_reason?: stamped.unknown_reason,
     };
     Ok(fragment)
 }
@@ -328,15 +645,44 @@ pub fn sentence_line_fragment(
     exclusive: Option<&ExclusiveRecipients>,
     publisher: Option<Id>,
 ) -> Result<Fragment> {
+    sentence_line_fragment_with_speaker(
+        channel_external_id,
+        user_external_id,
+        start,
+        heard,
+        sentence,
+        exclusive,
+        publisher,
+        None,
+    )
+}
+
+/// [`sentence_line_fragment`] with optional open-set [`SpeakerAttribution`].
+#[allow(clippy::too_many_arguments)]
+pub fn sentence_line_fragment_with_speaker(
+    channel_external_id: &str,
+    user_external_id: &str,
+    start: Inline<NsTAIInterval>,
+    heard: Inline<NsTAIInterval>,
+    sentence: &str,
+    exclusive: Option<&ExclusiveRecipients>,
+    publisher: Option<Id>,
+    speaker: Option<&SpeakerAttribution>,
+) -> Result<Fragment> {
     let (mut fragment, channel, user, utterance) =
         utterance_anchor(channel_external_id, user_external_id, start)?;
+    let stamped = stamp_speaker_attribution(&mut fragment, speaker)?;
     let (tag, periods, recipients) = ExclusiveRecipients::stamp(
         exclusive,
         discord::kind_heard_sentence,
         discord::kind_exclusive_sentence,
     );
+    let mut tags = BTreeSet::from([tag]);
+    if let Some(unknown_tag) = stamped.unknown_tag {
+        tags.insert(unknown_tag);
+    }
     fragment += entity! { _ @
-        metadata::tag: tag,
+        metadata::tag*: tags,
         discord::message: utterance,
         discord::channel: channel,
         archive::author: user,
@@ -345,6 +691,11 @@ pub fn sentence_line_fragment(
         discord::exclusive_period*: periods,
         discord::addressee*: recipients,
         discord::publisher?: publisher,
+        discord::speaker_person?: stamped.person,
+        discord::speaker_label?: stamped.label,
+        discord::speaker_score?: stamped.score,
+        discord::speaker_margin?: stamped.margin,
+        discord::speaker_unknown_reason?: stamped.unknown_reason,
     };
     Ok(fragment)
 }
@@ -1077,6 +1428,9 @@ struct SemanticState {
     edited_at: BTreeSet<Inline<NsTAIInterval>>,
     reply_to: BTreeSet<Id>,
     attachments: BTreeSet<Id>,
+    speaker_person: BTreeSet<Id>,
+    speaker_unknown: bool,
+    speaker_unknown_reason: BTreeSet<TextHandle>,
 }
 
 impl SemanticState {
@@ -1240,6 +1594,48 @@ where
         }
     }
 
+    let mut speaker_persons: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    let mut speaker_unknowns: BTreeSet<Id> = BTreeSet::new();
+    let mut speaker_reasons: BTreeMap<Id, BTreeSet<TextHandle>> = BTreeMap::new();
+    for tag in [archive::kind_message, discord::kind_exclusive_message] {
+        for (observation, person) in find!(
+            (observation: Id, person: Id),
+            pattern!(facts, [{
+                ?observation @
+                metadata::tag: &tag,
+                discord::speaker_person: ?person,
+            }])
+        ) {
+            speaker_persons
+                .entry(observation)
+                .or_default()
+                .insert(person);
+        }
+        for observation in find!(
+            observation: Id,
+            pattern!(facts, [{
+                ?observation @
+                metadata::tag: &tag,
+                metadata::tag: discord::kind_speaker_unknown,
+            }])
+        ) {
+            speaker_unknowns.insert(observation);
+        }
+        for (observation, reason) in find!(
+            (observation: Id, reason: TextHandle),
+            pattern!(facts, [{
+                ?observation @
+                metadata::tag: &tag,
+                discord::speaker_unknown_reason: ?reason,
+            }])
+        ) {
+            speaker_reasons
+                .entry(observation)
+                .or_default()
+                .insert(reason);
+        }
+    }
+
     let mut by_anchor: BTreeMap<Id, BTreeMap<SemanticState, BTreeSet<Id>>> = BTreeMap::new();
     // The version of one observation of a message: the latest time any of its
     // projections claims. Versions are compared between observations, so the
@@ -1249,6 +1645,9 @@ where
         let edited_at = edits.remove(&observation).unwrap_or_default();
         let reply_to = replies.remove(&observation).unwrap_or_default();
         let attachments = attachments.remove(&observation).unwrap_or_default();
+        let speaker_person = speaker_persons.remove(&observation).unwrap_or_default();
+        let speaker_unknown = speaker_unknowns.contains(&observation);
+        let speaker_unknown_reason = speaker_reasons.remove(&observation).unwrap_or_default();
         for fields in candidates {
             let anchor = fields.anchor;
             let state = SemanticState {
@@ -1256,6 +1655,9 @@ where
                 edited_at: edited_at.clone(),
                 reply_to: reply_to.clone(),
                 attachments: attachments.clone(),
+                speaker_person: speaker_person.clone(),
+                speaker_unknown,
+                speaker_unknown_reason: speaker_unknown_reason.clone(),
             };
             let version = versions.entry((anchor, observation)).or_insert(i128::MIN);
             *version = (*version).max(state.version_key());

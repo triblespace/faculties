@@ -164,8 +164,13 @@ pub fn history(value: &History, out: &mut Out<'_>) -> Result<()> {
             format!(" {}", ids_label(&message.message_ids))
         };
         let replying = reply_context(&message.replies_to);
+        let speaker = message
+            .speaker
+            .as_ref()
+            .map(|speaker| format!(" {}", speaker.format_badge()))
+            .unwrap_or_default();
         out.line(format!(
-            "[{}]{channel}{edited}{conflict}{id} {}{replying}{said}",
+            "[{}]{channel}{edited}{conflict}{id} {}{speaker}{replying}{said}",
             format_interval(message.created_at),
             message.author,
         ))?;
