@@ -47,7 +47,7 @@ pub struct Cli {
     workspace: crate::cli_workspace::WorkspaceArgs,
     /// Path to the pile file to use.
     #[arg(long, env = "PILE")]
-    pub pile: PathBuf,
+    pub pile: Option<PathBuf>,
     /// Existing durable signing-key file. Reads and writes never create it.
     #[arg(long, env = "TRIBLESPACE_KEY")]
     pub key: Option<PathBuf>,
@@ -91,7 +91,7 @@ impl Cli {
         self.ids.is_empty()
             || matches!(
                 self.ids.first().map(String::as_str),
-                Some("create" | "cover")
+                Some("create" | "cover" | "correct")
             ) && self
                 .ids
                 .iter()
@@ -156,11 +156,17 @@ pub fn run() -> Result<()> {
 /// A nonzero successful value is the hook-friendly incomplete-cover status.
 /// Output routing is finalized before run() applies that process exit code.
 /// One-shot storage: every operation opens and closes its own store.
+fn require_pile(cli: &Cli) -> Result<PathBuf> {
+    cli.pile
+        .clone()
+        .ok_or_else(|| anyhow!("missing required argument: --pile <PILE> (or set PILE)"))
+}
+
 pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<i32> {
     let storage = if cli.information_only() {
-        crate::storage::Storage::new(cli.pile.clone(), cli.key.clone())
+        crate::storage::Storage::new(cli.pile.clone().unwrap_or_default(), cli.key.clone())
     } else {
-        cli.workspace.storage(cli.pile.clone(), cli.key.clone())?
+        cli.workspace.storage(require_pile(&cli)?, cli.key.clone())?
     };
     execute_in(&storage, cli, out)
 }
@@ -168,9 +174,9 @@ pub fn execute(cli: Cli, out: &mut Out<'_>) -> Result<i32> {
 /// The process's whole body: one store, closed for process exit.
 fn execute_to_exit(cli: Cli, out: &mut Out<'_>) -> Result<i32> {
     (if cli.information_only() {
-        crate::storage::Storage::new(cli.pile.clone(), cli.key.clone())
+        crate::storage::Storage::new(cli.pile.clone().unwrap_or_default(), cli.key.clone())
     } else {
-        cli.workspace.storage(cli.pile.clone(), cli.key.clone())?
+        cli.workspace.storage(require_pile(&cli)?, cli.key.clone())?
     })
     .scope_to_exit(|storage| execute_in(storage, cli, out))
 }
@@ -205,7 +211,7 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         }
         "create" => cmd_create(&memory, args, literal_from, out),
         "respan" => cmd_respan(&memory, args, out),
-        "correct" => cmd_correct(&memory, args, out),
+        "correct" => cmd_correct(&memory, args, literal_from, out),
         "respan-instants" => {
             memory.respan_instants(dry_run("usage: memory respan-instants [--dry-run]")?, out)
         }
@@ -411,7 +417,12 @@ fn cmd_respan(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()>
         .emit(out)
 }
 
-fn cmd_correct(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()> {
+fn cmd_correct(
+    memory: &Memory,
+    args: &[String],
+    literal_from: Option<usize>,
+    out: &mut Out<'_>,
+) -> Result<()> {
     let usage = "usage: memory correct <id> <text...> | memory correct <id> --withdraw | memory correct <id> --restore\n\
                  \n\
                  For a memory that should not be recalled as it stands. <text> is a full\n\
@@ -423,10 +434,17 @@ fn cmd_correct(memory: &Memory, args: &[String], out: &mut Out<'_>) -> Result<()
                  again. The original stays in the journal, readable by id. Naming a\n\
                  correction corrects its original again. Two corrections written at once\n\
                  both stand, and the cover names the conflict; the next correction settles it.";
+    if args
+        .iter()
+        .take(literal_from.unwrap_or(args.len()))
+        .any(|a| a == "--help" || a == "-h")
+    {
+        return out.line(usage);
+    }
     let [id, rest @ ..] = args else {
         bail!("{usage}");
     };
-    if rest.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if rest.is_empty() {
         bail!("{usage}");
     }
     let writer = std::env::var("PERSONA")
@@ -876,6 +894,8 @@ mod workspace_tests {
             vec!["create", "--help"],
             vec!["cover", "--help"],
             vec!["cover", "start", "--help"],
+            vec!["correct", "--help"],
+            vec!["correct", "-h"],
         ] {
             let mut args = vec![
                 "memory",
@@ -892,4 +912,32 @@ mod workspace_tests {
             assert!(!key.exists());
         }
     }
+
+    #[test]
+    fn correct_help_prints_to_stdout_with_exit_zero_without_pile() {
+        for flag in ["--help", "-h"] {
+            let cli = Cli::try_parse_from(["memory", "correct", flag]).unwrap();
+            assert!(cli.pile.is_none());
+            let mut printed = String::new();
+            let code = execute(
+                cli,
+                &mut Out::new(&mut |part| {
+                    if let crate::out::Part::Text { text } = part {
+                        printed.push_str(&text);
+                    }
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            assert!(
+                printed.contains("usage: memory correct <id> <text...>"),
+                "{printed}"
+            );
+        }
+        // Non-information-only commands still fail cleanly when --pile / PILE is absent.
+        let cli = Cli::try_parse_from(["memory", "list"]).unwrap();
+        assert!(execute(cli, &mut Out::new(&mut |_| Ok(()))).is_err());
+    }
+
 }
