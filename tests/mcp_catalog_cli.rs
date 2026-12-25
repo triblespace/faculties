@@ -218,7 +218,7 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
 }
 
 fn assert_catalog(tools: &[Value]) {
-    assert_eq!(tools.len(), 327);
+    assert_eq!(tools.len(), 328);
     assert!(!tools.iter().any(|tool| tool["name"] == "zooid_realise"));
     for name in [
         "body_write_preflight",
@@ -227,6 +227,7 @@ fn assert_catalog(tools: &[Value]) {
         "code_git_import",
         "code_history",
         "code_share",
+        "code_arch",
         "code_structure",
         "discord_say",
         "files_similar",

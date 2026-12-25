@@ -1338,7 +1338,7 @@ fn resolution_badge(ui: &egui::Ui, def: &Definition) -> (String, egui::Color32) 
     }
     match &def.answers[0] {
         Answer {
-            bound: Bound::Declaration(_),
+            bound: Bound::Declaration(_) | Bound::External(_),
             resolver: Some(r),
             ..
         } if *r == RESOLVER_RUSTC_V1 => (
@@ -1354,7 +1354,7 @@ fn resolution_badge(ui: &egui::Ui, def: &Definition) -> (String, egui::Color32) 
             color_syntactic_accent(ui),
         ),
         Answer {
-            bound: Bound::Declaration(_),
+            bound: Bound::Declaration(_) | Bound::External(_),
             ..
         } => (
             "SYNTACTIC \u{00b7} rust-nav-v1".to_owned(),
@@ -1399,6 +1399,16 @@ fn render_answer_row(
                     });
                 }
             });
+        }
+        Bound::External(ext) => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "\u{2192} external {} {}  (crate {})",
+                    ext.kind, ext.qualified, ext.crate_name
+                ))
+                .monospace()
+                .strong(),
+            );
         }
         Bound::Unresolved(reason) => {
             ui.label(

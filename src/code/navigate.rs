@@ -39,9 +39,9 @@ use super::operations::{
 };
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
-    attrs, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_OCCURRENCE,
-    KIND_RESOLUTION, RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_NAME, RESOLVER_RUST_NAV_V1,
-    RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2,
+    attrs, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_EXTERNAL_ITEM,
+    KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_NAME,
+    RESOLVER_RUST_NAV_V1, RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2,
 };
 use crate::storage::FactArchive;
 use resolve::{Pos, Site};
@@ -111,9 +111,18 @@ pub struct Declaration {
 }
 
 /// What one occurrence binds to in the selected revision.
+/// A compiler-resolved target belonging to an external crate outside the scan.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ExternalTarget {
+    pub crate_name: String,
+    pub qualified: String,
+    pub kind: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Bound {
     Declaration(Declaration),
+    External(ExternalTarget),
     Unresolved(String),
 }
 
@@ -230,7 +239,7 @@ fn covered_v2<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
     .is_some()
 }
 
-fn covered_rustc<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
+pub(crate) fn covered_rustc<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
     find!(
         mark: Id,
         pattern!(facts, [{ ?mark @
@@ -241,6 +250,51 @@ fn covered_rustc<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
     )
     .next()
     .is_some()
+}
+
+/// Every unit explicitly attested as compiled by `RESOLVER_RUSTC_V1` on `scan`.
+pub(crate) fn covered_rustc_units<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> BTreeSet<Id> {
+    find!(
+        unit: Id,
+        pattern!(facts, [{ _?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUSTC_V1,
+            attrs::holds: ?unit,
+        }])
+    )
+    .collect()
+}
+
+fn direct_external_targets<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<Id> {
+    find!(
+        ext: Id,
+        pattern!(facts, [{ binding @ attrs::binds_external: ?ext }])
+    )
+    .collect()
+}
+
+fn external_item_rows<P: TriblePattern + ?Sized>(
+    facts: &P,
+    ext: Id,
+) -> Vec<(TextHandle, TextHandle)> {
+    find!(
+        (crate_name: TextHandle, qualified: TextHandle),
+        pattern!(facts, [{ ext @
+            metadata::tag: &KIND_EXTERNAL_ITEM,
+            attrs::crate_name: ?crate_name,
+            attrs::qualified: ?qualified,
+        }])
+    )
+    .collect()
+}
+
+fn external_item_kinds<P: TriblePattern + ?Sized>(facts: &P, ext: Id) -> Vec<TextHandle> {
+    find!(
+        kind: TextHandle,
+        pattern!(facts, [{ ext @ attrs::kind: ?kind }])
+    )
+    .collect()
 }
 
 fn compiler_bindings_of<P: TriblePattern + ?Sized>(
@@ -765,6 +819,7 @@ impl<R: BlobStoreGet> Reading<'_, '_, R> {
         bindings.sort();
         let mut out = Vec::new();
         let mut seen: BTreeSet<(Id, Option<String>)> = BTreeSet::new();
+        let mut seen_ext: BTreeSet<ExternalTarget> = BTreeSet::new();
         for binding in bindings {
             let qualified = self.first(binding_outcomes(self.facts, binding))?;
             for target in direct_targets(self.facts, binding) {
@@ -783,6 +838,33 @@ impl<R: BlobStoreGet> Reading<'_, '_, R> {
                         present: Vec::new(),
                         absent: Vec::new(),
                     });
+                }
+            }
+            let mut exts = direct_external_targets(self.facts, binding);
+            exts.sort();
+            exts.dedup();
+            for ext in exts {
+                let kind = self
+                    .first(external_item_kinds(self.facts, ext))?
+                    .unwrap_or_else(|| "item".to_owned());
+                let mut rows = external_item_rows(self.facts, ext);
+                rows.sort_by_key(|(c, q)| (c.raw, q.raw));
+                for (crate_h, qual_h) in rows {
+                    let target = ExternalTarget {
+                        crate_name: self.texts.get(crate_h)?,
+                        qualified: self.texts.get(qual_h)?,
+                        kind: kind.clone(),
+                    };
+                    if seen_ext.insert(target.clone()) {
+                        out.push(Answer {
+                            bound: Bound::External(target),
+                            binding: Some(binding),
+                            resolver: Some(RESOLVER_RUSTC_V1),
+                            reads: Vec::new(),
+                            present: Vec::new(),
+                            absent: Vec::new(),
+                        });
+                    }
                 }
             }
             for reason in direct_reasons(self.facts, binding) {
@@ -943,7 +1025,7 @@ impl<R: BlobStoreGet> Reading<'_, '_, R> {
             let compiler = self.compiler_answers(occurrence)?;
             if compiler
                 .iter()
-                .any(|a| matches!(a.bound, Bound::Declaration(_)))
+                .any(|a| matches!(a.bound, Bound::Declaration(_) | Bound::External(_)))
             {
                 return Ok(compiler);
             }
@@ -1090,11 +1172,29 @@ impl Code {
         scan: Id,
         resolutions: &[store::CompilerResolution],
     ) -> Result<usize> {
+        self.record_compiler_facts(scan, &[], resolutions, &[])
+    }
+
+    /// Record complete compiler-backed facts (unit coverage, local/workspace
+    /// bindings, and external-crate bindings) for one scan into the selected
+    /// Code collection. Purely additive and idempotent.
+    pub fn record_compiler_facts(
+        &self,
+        scan: Id,
+        covered_units: &[Id],
+        resolutions: &[store::CompilerResolution],
+        external_resolutions: &[store::CompilerExternalResolution],
+    ) -> Result<usize> {
         self.storage().with_authored(|author, runtime| {
             let mut writer =
                 super::ingest::CodeImportWriter::selected(author, runtime.clone(), self.storage())?;
-            let count =
-                store::stage_compiler_bindings(scan, resolutions, |frag| writer.stage_fragment(frag))?;
+            let count = store::stage_compiler_facts(
+                scan,
+                covered_units,
+                resolutions,
+                external_resolutions,
+                |frag| writer.stage_fragment(frag),
+            )?;
             writer.commit_unit()?;
             Ok(count)
         })
@@ -1261,6 +1361,10 @@ fn references_to<R: BlobStoreGet>(
                             other.name.unwrap_or_default(),
                             other.site.label()
                         ),
+                    )),
+                    Bound::External(ext) => elsewhere.push((
+                        site.clone(),
+                        format!("external {} {}", ext.kind, ext.qualified),
                     )),
                     Bound::Unresolved(reason) => {
                         unbound.entry(reason).or_default().push(site.clone())

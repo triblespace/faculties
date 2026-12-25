@@ -55,6 +55,7 @@
 //! values to constants by exactly the same path
 //! (`triblespace-core/src/inline.rs:564`).
 
+pub mod arch;
 pub mod candidates;
 pub mod extract;
 pub mod git;

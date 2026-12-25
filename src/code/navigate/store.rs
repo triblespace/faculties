@@ -39,8 +39,8 @@ use super::methods::resolve_methods;
 use super::resolve::{Binding, Dep, Occurrence, Parsed, Resolver, Role, Site, Sources};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
-    attrs, Language, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_NAME_FACT,
-    KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_LAW,
+    attrs, Language, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_EXTERNAL_ITEM,
+    KIND_NAME_FACT, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_LAW,
     RESOLVER_RUSTC_V1_NAME, RESOLVER_RUST_NAV_V1, RESOLVER_RUST_NAV_V1_LAW,
     RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_LAW,
     RESOLVER_RUST_NAV_V2_NAME,
@@ -286,6 +286,15 @@ pub fn compiler_binding_core(scan: Id, occurrence: Id) -> Fragment {
     }
 }
 
+/// The core of a compiler-resolved external crate item.
+pub fn external_item_core(crate_name: TextHandle, qualified: TextHandle) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_EXTERNAL_ITEM,
+        attrs::crate_name: crate_name,
+        attrs::qualified: qualified,
+    }
+}
+
 /// One call or reference site resolved by the Rust compiler inside a unit.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct CompilerSite {
@@ -322,7 +331,26 @@ pub struct CompilerResolution {
     pub target: CompilerTarget,
 }
 
-/// Stage compiler-backed resolution facts for one scan.
+/// One compiler-resolved external crate target outside the scan.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CompilerExternalTarget {
+    /// Canonical external crate name (`tcx.crate_name`), independent of
+    /// `--extern` or `use ... as ...` aliases.
+    pub crate_name: String,
+    /// Compiler qualified definition path (e.g. `serde_json::from_str`).
+    pub qualified: String,
+    /// Declaration kind such as `"fn"`, `"method"`, `"struct"`, `"trait"`, `"mod"`.
+    pub kind: String,
+}
+
+/// One compiler-checked binding from an in-scan site to an external crate item.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CompilerExternalResolution {
+    pub site: CompilerSite,
+    pub target: CompilerExternalTarget,
+}
+
+/// Stage compiler-backed resolution facts (local bindings only) for one scan.
 ///
 /// Purely additive and idempotent: every occurrence keeps its `{unit, range}`
 /// core so it joins seamlessly with syntactic `rust-nav-v1`/`v2` occurrences,
@@ -331,6 +359,22 @@ pub struct CompilerResolution {
 pub fn stage_compiler_bindings(
     scan: Id,
     resolutions: &[CompilerResolution],
+    stage: impl FnMut(Fragment) -> Result<()>,
+) -> Result<usize> {
+    stage_compiler_facts(scan, &[], resolutions, &[], stage)
+}
+
+/// Stage complete compiler-backed facts for one scan: unit coverage marks on
+/// `KIND_RESOLUTION`, in-revision local/workspace target bindings, and
+/// external-crate bindings (`KIND_EXTERNAL_ITEM` + `attrs::binds_external`).
+///
+/// Purely additive and idempotent. Returns the total count of deduplicated
+/// local + external resolutions staged.
+pub fn stage_compiler_facts(
+    scan: Id,
+    covered_units: &[Id],
+    resolutions: &[CompilerResolution],
+    external_resolutions: &[CompilerExternalResolution],
     mut stage: impl FnMut(Fragment) -> Result<()>,
 ) -> Result<usize> {
     let put_text = |fragment: &mut Fragment, s: &str| -> TextHandle {
@@ -415,10 +459,66 @@ pub fn stage_compiler_bindings(
         stage(bind_frag)?;
     }
 
+    let mut unique_ext: Vec<CompilerExternalResolution> = external_resolutions.to_vec();
+    unique_ext.sort();
+    unique_ext.dedup();
+
+    let mut ext_ids: HashMap<(String, String), Id> = HashMap::new();
+    let mut ext_frag = Fragment::empty();
+    for res in &unique_ext {
+        let key = (res.target.crate_name.clone(), res.target.qualified.clone());
+        let ext_id = if let Some(&id) = ext_ids.get(&key) {
+            id
+        } else {
+            let crate_h = put_text(&mut ext_frag, &res.target.crate_name);
+            let qual_h = put_text(&mut ext_frag, &res.target.qualified);
+            let core = external_item_core(crate_h, qual_h);
+            let id = core.root().expect("external item core has one root");
+            ext_frag += core;
+            if !res.target.kind.is_empty() {
+                let kind_h = put_text(&mut ext_frag, &res.target.kind);
+                ext_frag += entity! { ExclusiveId::force_ref(&id) @
+                    attrs::kind: kind_h,
+                };
+            }
+            ext_ids.insert(key, id);
+            id
+        };
+        let range: SpanValue = res.site.range.to_inline();
+        let occ_core = occurrence_core(res.site.unit, range);
+        let occ_id = occ_core.root().expect("external site occurrence core has one root");
+        ext_frag += occ_core;
+        let role_h = put_text(&mut ext_frag, &res.site.role);
+        let spell_h = put_text(&mut ext_frag, &res.site.spelling);
+        ext_frag += entity! { ExclusiveId::force_ref(&occ_id) @
+            attrs::role: role_h,
+            attrs::mentions: spell_h,
+        };
+        let b_core = compiler_binding_core(scan, occ_id);
+        let b_id = b_core.root().expect("external compiler binding core has one root");
+        ext_frag += b_core;
+        ext_frag += entity! { ExclusiveId::force_ref(&b_id) @
+            attrs::binds_external: &ext_id,
+        };
+    }
+    if !ext_frag.facts().is_empty() {
+        stage(ext_frag)?;
+    }
+
     let mut mark = law_rustc_fragment();
-    mark += resolution_rustc_core(scan);
+    let res_core = resolution_rustc_core(scan);
+    let res_id = res_core.root().expect("rustc resolution core has one root");
+    mark += res_core;
+    if !covered_units.is_empty() {
+        let mut unique_units: Vec<Id> = covered_units.to_vec();
+        unique_units.sort();
+        unique_units.dedup();
+        mark += entity! { ExclusiveId::force_ref(&res_id) @
+            attrs::holds*: unique_units.iter(),
+        };
+    }
     stage(mark)?;
-    Ok(unique.len())
+    Ok(unique.len() + unique_ext.len())
 }
 
 /// Resolve every stored-worthy occurrence of one scan and stage it.

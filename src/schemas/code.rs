@@ -101,6 +101,19 @@ pub const KIND_BINDING: Id = id_hex!("0883F6309A4AFF0F4D1264B221B42449");
 /// `C16A4D9A0E233B9C43B25EE96B840A2B`.
 pub const KIND_COMPILER_BINDING: Id = id_hex!("C16A4D9A0E233B9C43B25EE96B840A2B");
 
+/// One compiler-resolved item belonging to an external crate outside the scan
+/// (e.g. `serde_json::from_str` or `axum::serve`).
+///
+/// Core: `{crate_name, qualified}`. Deliberately keyed on the compiler's
+/// canonical external crate name and qualified definition path so `--extern`
+/// aliases, `use ... as ...` renames, and `pub use` re-exports all converge
+/// onto the same external item entity. Optional `kind` (`fn`, `method`,
+/// `struct`, `trait`, `mod`, ...) annotates it outside the core.
+///
+/// Minted with `trible genid` on 2026-12-25:
+/// `0C5E6C9A7E7BD6A1975F6ACA93FC1F38`.
+pub const KIND_EXTERNAL_ITEM: Id = id_hex!("0C5E6C9A7E7BD6A1975F6ACA93FC1F38");
+
 /// What one file says under one name in one of its modules: core
 /// `{path, module, mentions (the name), outcome}`, e.g. `use:crate::a::f` or
 /// `def:fn`. Deliberately keyed by PATH, not unit, so an edit elsewhere in the
@@ -501,6 +514,30 @@ pub mod attrs {
         ///
         /// Minted with `trible genid` on 2026-12-01.
         "28220E2E37AA14D9639913394FE2F042" as resolver: inlineencodings::GenId;
+
+        /// Canonical external crate name resolved by a compiler (e.g.
+        /// `serde_json`, `axum`), independent of local `use ... as ...` or
+        /// `--extern` aliases. Part of [`KIND_EXTERNAL_ITEM`]'s core.
+        ///
+        /// Minted with `trible genid` on 2026-12-25.
+        "39BD7103D40C36A39A25FE462B2D2800" as crate_name:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// Compiler-resolved qualified external symbol path (e.g.
+        /// `serde_json::from_str`, `axum::serve`). Part of
+        /// [`KIND_EXTERNAL_ITEM`]'s core.
+        ///
+        /// Minted with `trible genid` on 2026-12-25.
+        "6968D68387F4D59C799BDC3F87BFB5D8" as qualified:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+
+        /// What a [`KIND_COMPILER_BINDING`] resolves to when its target lies
+        /// in an external crate outside the scan: a [`KIND_EXTERNAL_ITEM`].
+        /// Kept distinct from [`binds`] so readers that expect in-revision
+        /// declarations never confuse external items with local occurrences.
+        ///
+        /// Minted with `trible genid` on 2026-12-25.
+        "0C5BD4657A241F7F131009D97C924C2E" as binds_external: inlineencodings::GenId;
 
         // ── re-declared, not minted ───────────────────────────────────────
         // These two byte identities are already published by

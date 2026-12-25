@@ -16,6 +16,7 @@ use super::index::Tier;
 use super::operations::{Code as Operations, Filter, IngestOptions, Revision};
 use super::render;
 use super::share::{LineRange, ShareRequest};
+use super::arch::{render_arch, ArchRequest, ArchRule};
 use super::upward::{render_structure, StructureRequest};
 use crate::mcp::{decode_arguments, invalid_arguments, Faculty, Tool};
 use crate::out::Out;
@@ -118,6 +119,11 @@ const TOOLS: &[Tool] = &[
         name: "code_structure",
         description: "Upward-compile ONE catalogued revision via stratified Avalanche rules: trace direct and transitive field/alias type containment (`holds`, e.g. [\"BTreeMap\",\"BTreeSet\"]) and/or derive a Mermaid UML classDiagram (`uml: true`). Reports exact rust-syn-v2 and rust-nav-v1 coverage denominators and refuses `holds` on v1-only scans rather than claiming zero hits.",
         input_schema: r#"{"type":"object","properties":{"holds":{"type":"array","items":{"type":"string"},"description":"Target type names to trace directly and transitively through struct/enum/union fields and type aliases."},"path_prefix":{"type":"string","description":"Optional repo-relative path prefix restricting displayed hits and UML edges."},"uml":{"type":"boolean","description":"Include a Mermaid classDiagram of derived UML composition and use edges."},"limit":{"type":"integer","minimum":0,"description":"Maximum UML edges per relation (default 200; 0 means unlimited)."},"repo":{"type":"string"},"at":{"type":"string","description":"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>."}},"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "code_arch",
+        description: "Check compiler-backed architecture boundary rules over ONE catalogued revision via stratified positive Avalanche rules: e.g. only importer modules may use `serde_json`, or only MCP modules may use `axum`. Uses rustc-v1 canonical external crate identities (immune to `--extern` / `use ... as ...` renames, `pub use` re-exports, and same-named local modules), separates direct uses from transitive calls through disallowed code (stopping at allowed boundary modules), refuses scans with no rustc-v1 mark, and reports uncovered Rust units explicitly as unknown.",
+        input_schema: r#"{"type":"object","properties":{"rules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"crate":{"type":"string","minLength":1,"description":"Canonical external crate name (e.g. serde_json, axum)."},"symbol_prefix":{"type":"string","description":"Optional qualified symbol prefix inside the crate (e.g. axum::serve)."},"allow":{"type":"array","items":{"type":"string"},"description":"Repo-relative file or directory prefixes permitted to use this crate; empty forbids everywhere."},"roles":{"type":"array","items":{"type":"string"},"description":"Optional occurrence role filter (e.g. call, method, type, import); empty matches all roles."},"transitive":{"type":"boolean","default":true,"description":"Also trace transitive calls through disallowed items (stopping at allowed boundary modules)."}},"required":["crate"],"additionalProperties":false}},"repo":{"type":"string"},"at":{"type":"string","description":"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>."}},"required":["rules"],"additionalProperties":false}"#,
     },
 ];
 
@@ -289,6 +295,33 @@ struct Blame {
     dirs: Vec<PathBuf>,
     #[serde(default = "default_limit")]
     limit: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchRuleArg {
+    #[serde(rename = "crate")]
+    crate_name: String,
+    #[serde(default)]
+    symbol_prefix: Option<String>,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default = "default_true")]
+    transitive: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arch {
+    rules: Vec<ArchRuleArg>,
+    repo: Option<String>,
+    at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -540,6 +573,25 @@ impl Faculty for Code {
                     uml_limit: request.limit,
                 })?;
                 render_structure(&report, out)
+            }
+            "code_arch" => {
+                let request: Arch = decode_arguments(arguments)?;
+                let rules = request
+                    .rules
+                    .into_iter()
+                    .map(|r| ArchRule {
+                        crate_name: r.crate_name,
+                        symbol_prefix: r.symbol_prefix,
+                        allow: r.allow,
+                        roles: r.roles,
+                        transitive: r.transitive,
+                    })
+                    .collect();
+                let report = self.operations.arch(&ArchRequest {
+                    filter: filter(None, request.repo, request.at),
+                    rules,
+                })?;
+                render_arch(&report, out)
             }
             _ => bail!("unknown Code MCP tool {name:?}"),
         }

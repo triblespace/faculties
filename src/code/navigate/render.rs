@@ -150,6 +150,14 @@ fn verdict(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
                     None => out.line("  catalogue: no placement of that name holds it")?,
                 }
             }
+            Bound::External(ext) => {
+                out.line(format!(
+                    "EXTERNAL {} {}  (crate {})",
+                    ext.kind, ext.qualified, ext.crate_name
+                ))?;
+                spot_line(definition, out)?;
+                environment(answer, out)?;
+            }
             Bound::Unresolved(reason) => {
                 out.line(format!("UNRESOLVED ({reason})"))?;
                 spot_line(definition, out)?;
@@ -170,6 +178,10 @@ fn verdict(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
                         declaration.kind,
                         declaration.name.as_deref().unwrap_or("?"),
                         declaration.site.label()
+                    ))?,
+                    Bound::External(ext) => out.line(format!(
+                        "  external {} {} (crate {})",
+                        ext.kind, ext.qualified, ext.crate_name
                     ))?,
                     Bound::Unresolved(reason) => out.line(format!("  unresolved ({reason})"))?,
                 }
