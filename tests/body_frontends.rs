@@ -350,3 +350,72 @@ fn native_actions_validate_the_whole_resident_chunk_before_device_access() {
     let error = Device::new("not-a-daemon".into()).act(&action).unwrap_err();
     assert!(format!("{error:#}").contains("waypoint 1"));
 }
+
+#[test]
+fn body_intent_get_include_meta_exposes_id_tai_ns_and_verbatim_text() {
+    let fixture = Fixture::new();
+    let adapter = fixture.mcp();
+
+    // Unset body intent returns exact "none\n" under include_meta=true.
+    assert_eq!(
+        parts(|out| {
+            adapter.call(
+                "body_intent_get",
+                json(serde_json::json!({"include_meta": true})),
+                out,
+            )
+        })
+        .unwrap(),
+        vec![Part::Text {
+            text: "none\n".to_owned(),
+        }]
+    );
+
+    // Multiline literal text with @-like tokens and trailing newline round-trips verbatim.
+    let multiline = "Look at the amber lamp\n@not-a-file  \n";
+    parts(|out| {
+        adapter.call(
+            "body_intent_set",
+            json(serde_json::json!({"text": multiline})),
+            out,
+        )
+    })
+    .unwrap();
+    let stored = fixture.body().intent().unwrap().unwrap();
+    assert_eq!(stored.text, multiline);
+
+    // Default body_intent_get({}) stays backward-compatible (plain text only).
+    assert_eq!(
+        parts(|out| adapter.call("body_intent_get", json(serde_json::json!({})), out)).unwrap(),
+        vec![Part::Text {
+            text: format!("{multiline}\n"),
+        }]
+    );
+
+    // include_meta=true emits id, tai_ns, created_at, blank line, and verbatim text.
+    let meta_parts = parts(|out| {
+        adapter.call(
+            "body_intent_get",
+            json(serde_json::json!({"include_meta": true})),
+            out,
+        )
+    })
+    .unwrap();
+    let combined: String = meta_parts
+        .into_iter()
+        .map(|p| match p {
+            Part::Text { text } => text,
+            other => panic!("unexpected part: {other:?}"),
+        })
+        .collect();
+    let body = combined.strip_suffix('\n').expect("trailing newline");
+    let (l1, rest) = body.split_once('\n').unwrap();
+    let (l2, rest) = rest.split_once('\n').unwrap();
+    let (l3, rest) = rest.split_once('\n').unwrap();
+    let (sep, text) = rest.split_once('\n').unwrap();
+    assert_eq!(l1, format!("id: {:x}", stored.id));
+    assert_eq!(l2, format!("tai_ns: {}", stored.tai_ns));
+    assert!(l3.starts_with("created_at: ") && l3.len() > "created_at: ".len());
+    assert_eq!(sep, "");
+    assert_eq!(text, multiline);
+}
