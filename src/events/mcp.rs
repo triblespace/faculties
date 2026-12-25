@@ -25,17 +25,17 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "events_add",
         description: "Add an event and optional initial note in one publication. ISO dates and timezone-free datetimes are interpreted as UTC; timezone-bearing RFC3339 is respected. Missing end means one day for a date or one hour otherwise. All prose, including @ strings, is literal.",
-        input_schema: r#"{"type":"object","properties":{"summary":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"rrule":{"type":"string"},"location":{"type":"string"},"status":{"type":"string","enum":["tentative","confirmed","cancelled"]},"transp":{"type":"string","enum":["opaque","transparent"]},"description":{"type":"string"},"note":{"type":"string"}},"required":["summary","from"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"summary":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"rrule":{"type":"string"},"location":{"type":"string"},"status":{"type":"string","enum":["tentative","confirmed","cancelled"]},"transp":{"type":"string","enum":["opaque","transparent"]},"description":{"type":"string"},"note":{"type":"string"},"tags":{"type":"array","items":{"type":"string","minLength":1}}},"required":["summary","from"],"additionalProperties":false}"#,
     },
     Tool {
         name: "events_list",
         description: "List occurrences overlapping an explicit ISO window. Dates and timezone-free datetimes mean UTC; no host-local today/week assumption. Preserves the existing bounded recurrence projection (up to 10000 generated instances per event) and cancellation filtering.",
-        input_schema: r#"{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"include_cancelled":{"type":"boolean","default":false}},"required":["from","to"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"include_cancelled":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string","minLength":1}}},"required":["from","to"],"additionalProperties":false}"#,
     },
     Tool {
         name: "events_next",
         description: "Find the next noncancelled occurrence using existing RRULE/RDATE/EXDATE treatment, through the 2100-01-01 horizon. after is ISO/UTC; omit it to capture the current time once.",
-        input_schema: r#"{"type":"object","properties":{"after":{"type":"string"}},"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"after":{"type":"string"},"tags":{"type":"array","items":{"type":"string","minLength":1}}},"additionalProperties":false}"#,
     },
     Tool {
         name: "events_note",
@@ -88,6 +88,8 @@ struct Add {
     transp: Option<Transparency>,
     description: Option<String>,
     note: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,11 +98,15 @@ struct List {
     to: String,
     #[serde(default)]
     include_cancelled: bool,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Next {
     after: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +168,7 @@ impl Faculty for Events {
                 options.location = args.location;
                 options.description = args.description;
                 options.note = args.note;
+                options.tags = args.tags;
                 options.status = match args.status {
                     Some(Status::Tentative) => super::STATUS_TENTATIVE,
                     Some(Status::Cancelled) => super::STATUS_CANCELLED,
@@ -180,7 +187,12 @@ impl Faculty for Events {
                 let args: List = decode_arguments(arguments)?;
                 let window =
                     super::event_window(&args.from, Some(&args.to)).map_err(invalid_arguments)?;
-                let listed = self.operations.list(window, args.include_cancelled)?;
+                for tag in &args.tags {
+                    super::normalize_tag(tag).map_err(invalid_arguments)?;
+                }
+                let listed = self
+                    .operations
+                    .list_tagged(window, args.include_cancelled, &args.tags)?;
                 out.notes(&listed.notes)?;
                 presentation::occurrences(&listed, out)
             }
@@ -193,7 +205,10 @@ impl Faculty for Events {
                     .transpose()
                     .map_err(invalid_arguments)?
                     .map(super::chrono_to_epoch);
-                let next = self.operations.next(after)?;
+                for tag in &args.tags {
+                    super::normalize_tag(tag).map_err(invalid_arguments)?;
+                }
+                let next = self.operations.next_tagged(after, &args.tags)?;
                 out.notes(&next.notes)?;
                 presentation::occurrences(next.as_ref().map_or(&[], std::slice::from_ref), out)
             }

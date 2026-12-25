@@ -45,6 +45,7 @@ pub struct AddOptions {
     pub transp: String,
     pub description: Option<String>,
     pub note: Option<String>,
+    pub tags: Vec<String>,
 }
 impl AddOptions {
     pub fn new(summary: impl Into<String>, window: Window) -> Self {
@@ -58,6 +59,7 @@ impl AddOptions {
             transp: TRANSP_OPAQUE.to_owned(),
             description: None,
             note: None,
+            tags: Vec::new(),
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -68,6 +70,9 @@ impl AddOptions {
         }
         if let Some(location) = &self.location {
             events_model::validate_label("event location", location)?;
+        }
+        for tag in &self.tags {
+            events_model::normalize_tag(tag)?;
         }
         events_model::validate_status(&self.status)?;
         events_model::validate_transp(&self.transp)
@@ -104,6 +109,7 @@ pub struct EventDetail {
     pub uid: String,
     pub description: Option<String>,
     pub cancelled: bool,
+    pub tags: Vec<String>,
     pub notes: Vec<NoteDetail>,
 }
 /// A resident calendar. The name is diagnostic metadata, never a path to read.
@@ -248,6 +254,9 @@ impl Events {
         draft.rrule = options.rrule.clone();
         draft.location = options.location.clone();
         draft.description = options.description.clone();
+        for tag in &options.tags {
+            draft.tags.insert(events_model::normalize_tag(tag)?);
+        }
         let mut fragment = event_fragment(&draft)?;
         let event = fragment.root().expect("event fragment has one root");
         let note = if let Some(note) = &options.note {
@@ -265,14 +274,24 @@ impl Events {
         })
     }
     pub fn list(&self, window: Window, include_cancelled: bool) -> Result<Noted<Vec<Occurrence>>> {
+        self.list_tagged(window, include_cancelled, &[])
+    }
+    pub fn list_tagged(
+        &self,
+        window: Window,
+        include_cancelled: bool,
+        tags: &[String],
+    ) -> Result<Noted<Vec<Occurrence>>> {
         validate_window(window)?;
+        let required_tags = normalize_tag_filter(tags)?;
         self.read(|storage| {
             storage.with_view(|loaded| {
-                Ok(collect_occurrences(
+                Ok(collect_occurrences_tagged(
                     &loaded.reader,
                     &loaded.facts,
                     window,
                     include_cancelled,
+                    &required_tags,
                 ))
             })
         })
@@ -281,6 +300,14 @@ impl Events {
     /// Over what is here: an occurrence held only in a foundation that is
     /// away is not considered, and the answer's note says so.
     pub fn next(&self, after: Option<Epoch>) -> Result<Noted<Option<Occurrence>>> {
+        self.next_tagged(after, &[])
+    }
+    pub fn next_tagged(
+        &self,
+        after: Option<Epoch>,
+        tags: &[String],
+    ) -> Result<Noted<Option<Occurrence>>> {
+        let required_tags = normalize_tag_filter(tags)?;
         let start = match after {
             Some(start) => start,
             None => clock::now()?,
@@ -288,7 +315,14 @@ impl Events {
         let window = (start, default_window().1);
         validate_window(window)?;
         self.read(|storage| {
-            storage.with_view(|loaded| Ok(next_occurrence(&loaded.reader, &loaded.facts, window)))
+            storage.with_view(|loaded| {
+                Ok(next_occurrence_tagged(
+                    &loaded.reader,
+                    &loaded.facts,
+                    window,
+                    &required_tags,
+                ))
+            })
         })
     }
     /// A note is one more record beside its event, so it is written over
@@ -329,6 +363,7 @@ impl Events {
                     .map(|handle| read_text(&loaded.reader, handle))
                     .transpose()?;
                 let cancelled = events_model::event_is_cancelled(&loaded.facts, event_id);
+                let tags = read_event_tags(&loaded.reader, &event.tags);
                 // Notes belong to the lineage: one written on an earlier version
                 // still shows on the version that replaced it.
                 let mut notes = events_model::lineage_versions(&loaded.facts, &event)
@@ -354,6 +389,7 @@ impl Events {
                     uid,
                     description,
                     cancelled,
+                    tags,
                     notes,
                 })
             })
@@ -623,7 +659,70 @@ fn empty_event_draft(
         tzid: None,
         recurrence_id: None,
         last_modified: None,
+        tags: BTreeSet::new(),
     }
+}
+
+fn normalize_tag_filter(tags: &[String]) -> Result<BTreeSet<TextHandle>> {
+    tags.iter()
+        .map(|raw| Ok(events_model::text_handle(&events_model::normalize_tag(raw)?)))
+        .collect()
+}
+
+fn read_event_tags<R: BlobStoreGet>(reader: &R, handles: &BTreeSet<TextHandle>) -> Vec<String> {
+    let mut names = handles
+        .iter()
+        .filter_map(|&handle| read_text(reader, handle).ok())
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Format one `EventDetail` as an RFC 5545 `VEVENT` block, including
+/// `CATEGORIES` when tags are present, for round-trip iCalendar export.
+pub fn format_icalendar_vevent(detail: &EventDetail) -> Result<String> {
+    let (start_epoch, end_epoch) = unpack_interval(detail.event.time);
+    let start_utc = epoch_to_chrono_utc(start_epoch)?;
+    let end_utc = epoch_to_chrono_utc(end_epoch)?;
+    let mut lines = vec![
+        "BEGIN:VEVENT".to_owned(),
+        format!("UID:{}", detail.uid),
+        format!("SUMMARY:{}", events_model::escape_text(&detail.summary)),
+        format!("DTSTART:{}", start_utc.format("%Y%m%dT%H%M%SZ")),
+        format!("DTEND:{}", end_utc.format("%Y%m%dT%H%M%SZ")),
+        format!(
+            "STATUS:{}",
+            if detail.cancelled {
+                STATUS_CANCELLED
+            } else {
+                &detail.status
+            }
+        ),
+    ];
+    if let Some(rrule) = &detail.rrule {
+        lines.push(format!("RRULE:{rrule}"));
+    }
+    if let Some(location) = &detail.location {
+        lines.push(format!("LOCATION:{}", events_model::escape_text(location)));
+    }
+    if let Some(description) = &detail.description {
+        lines.push(format!(
+            "DESCRIPTION:{}",
+            events_model::escape_text(description)
+        ));
+    }
+    if !detail.tags.is_empty() {
+        let escaped = detail
+            .tags
+            .iter()
+            .map(|tag| events_model::escape_text(tag))
+            .collect::<Vec<_>>()
+            .join(",");
+        lines.push(format!("CATEGORIES:{escaped}"));
+    }
+    lines.push("END:VEVENT".to_owned());
+    Ok(lines.join("\r\n"))
 }
 
 #[derive(Clone, Debug)]
@@ -634,6 +733,7 @@ pub struct Occurrence {
     pub summary: String,
     pub status: String,
     pub location: Option<String>,
+    pub tags: Vec<String>,
 }
 
 type EpochInterval = (Epoch, Epoch);
@@ -656,6 +756,8 @@ struct OccurrenceEvent {
     /// same UID and that RECURRENCE-ID. Queried here, never stored on the
     /// master: the source said "replaced", not "excluded".
     overridden: Vec<[u8; 32]>,
+    tag_handles: BTreeSet<TextHandle>,
+    tags: Vec<String>,
 }
 
 fn occurrence_event<R, P>(reader: &R, space: &P, id: Id) -> Option<OccurrenceEvent>
@@ -753,6 +855,8 @@ where
                 .map(|start| start.raw)
                 .collect()
             },
+            tag_handles: events_model::event_tag_handles(space, id),
+            tags: read_event_tags(reader, &events_model::event_tag_handles(space, id)),
         })
     })
 }
@@ -881,6 +985,7 @@ fn make_occurrence(
             row.status.clone()
         },
         location: row.location.clone(),
+        tags: row.tags.clone(),
     }
 }
 
@@ -891,6 +996,7 @@ fn occurrence_key(occurrence: &Occurrence) -> ([u8; 32], Id) {
     )
 }
 
+#[cfg(test)]
 fn collect_occurrences<R, P>(
     reader: &R,
     space: &P,
@@ -901,11 +1007,28 @@ where
     R: BlobStoreGet,
     P: TriblePattern + ?Sized,
 {
+    collect_occurrences_tagged(reader, space, window, show_cancelled, &BTreeSet::new())
+}
+
+fn collect_occurrences_tagged<R, P>(
+    reader: &R,
+    space: &P,
+    window: EpochInterval,
+    show_cancelled: bool,
+    required_tags: &BTreeSet<TextHandle>,
+) -> Vec<Occurrence>
+where
+    R: BlobStoreGet,
+    P: TriblePattern + ?Sized,
+{
     let mut occurrences = Vec::new();
     for event_id in events_model::current_event_ids(space) {
         let Some(row) = occurrence_event(reader, space, event_id) else {
             continue;
         };
+        if !required_tags.is_subset(&row.tag_handles) {
+            continue;
+        }
         let cancelled = events_model::event_is_cancelled(space, row.id);
         if cancelled && !show_cancelled {
             continue;
@@ -964,7 +1087,21 @@ fn next_event_occurrence(row: &OccurrenceEvent, window: EpochInterval) -> Option
     next
 }
 
+#[cfg(test)]
 fn next_occurrence<R, P>(reader: &R, space: &P, window: EpochInterval) -> Option<Occurrence>
+where
+    R: BlobStoreGet,
+    P: TriblePattern + ?Sized,
+{
+    next_occurrence_tagged(reader, space, window, &BTreeSet::new())
+}
+
+fn next_occurrence_tagged<R, P>(
+    reader: &R,
+    space: &P,
+    window: EpochInterval,
+    required_tags: &BTreeSet<TextHandle>,
+) -> Option<Occurrence>
 where
     R: BlobStoreGet,
     P: TriblePattern + ?Sized,
@@ -974,6 +1111,9 @@ where
         let Some(row) = occurrence_event(reader, space, event_id) else {
             continue;
         };
+        if !required_tags.is_subset(&row.tag_handles) {
+            continue;
+        }
         if events_model::event_is_cancelled(space, row.id) {
             continue;
         }
@@ -1033,6 +1173,7 @@ struct IcalEvent {
     /// When the source wrote this VEVENT out. Not stored on the event (in an
     /// export it is the export time); it dates a complete export.
     dtstamp: Option<DateTime<Utc>>,
+    categories: BTreeSet<String>,
 }
 
 /// TZIDs a calendar defines itself. Only a VTIMEZONE whose every offset is
@@ -1244,6 +1385,7 @@ fn parse_ical_event(
     let mut sequence = None;
     let mut last_modified = None;
     let mut dtstamp = None;
+    let mut categories = BTreeSet::new();
 
     for property in &event.properties {
         let value = property.value.clone().unwrap_or_default();
@@ -1280,6 +1422,14 @@ fn parse_ical_event(
             "DTSTAMP" => {
                 if dtstamp.replace(property).is_some() {
                     bail!("VEVENT has more than one DTSTAMP property");
+                }
+            }
+            "CATEGORIES" => {
+                for item in events_model::split_ical_text_list(&value) {
+                    let trimmed = item.trim().trim_start_matches('#').trim();
+                    if !trimmed.is_empty() {
+                        categories.insert(events_model::normalize_tag(trimmed)?);
+                    }
                 }
             }
             _ => {}
@@ -1364,6 +1514,7 @@ fn parse_ical_event(
         sequence,
         last_modified,
         dtstamp,
+        categories,
     })
 }
 
@@ -1441,6 +1592,7 @@ fn same_event_definition(left: &EventRow, right: &EventRow) -> bool {
         && left.tzid == right.tzid
         && left.recurrence_id == right.recurrence_id
         && left.last_modified == right.last_modified
+        && left.tags == right.tags
 }
 
 fn ingest(
@@ -1509,6 +1661,7 @@ fn ingest(
                         let instant = chrono_to_epoch(instant);
                         make_interval(instant, instant)
                     });
+                    draft.tags = source.categories;
                     let fragment = event_fragment(&draft)?;
                     let id = fragment.root().expect("event fragment has one root");
                     held.insert(id);

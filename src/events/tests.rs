@@ -1424,3 +1424,126 @@ fn a_malformed_events_foundation_fails_loudly() {
     fault(events.resolve("00").unwrap_err());
     storage.close().unwrap();
 }
+
+#[test]
+fn events_tags_round_trip_icalendar_categories_and_filter_views() {
+    let directory = TestDirectory::new();
+    let (pile, key) = fresh_storage(&directory);
+    let events = Events::new(pile.clone(), Some(key.clone()));
+
+    let ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:bremen-ai-summit@example\r\n",
+        "SUMMARY:Bremen AI Summit\r\n",
+        "DTSTART:20260910T090000Z\r\n",
+        "DTEND:20260910T170000Z\r\n",
+        "CATEGORIES:Bremen,AI\\, ML\r\n",
+        "CATEGORIES:Start-up,#Bremen\r\n",
+        "END:VEVENT\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:bremen-port@example\r\n",
+        "SUMMARY:Port Logistics Forum\r\n",
+        "DTSTART:20260911T090000Z\r\n",
+        "DTEND:20260911T120000Z\r\n",
+        "CATEGORIES:Bremen,Industry\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n",
+    );
+    let first = events
+        .ingest(
+            &[CalendarInput {
+                name: "bremen.ics",
+                text: ics,
+            }],
+            IngestOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(first.imported.len(), 2);
+    assert_eq!(first.duplicates, 0);
+    assert_eq!(first.revisions, 0);
+
+    let window = (
+        chrono_to_epoch(utc("2026-09-01T00:00:00Z")),
+        chrono_to_epoch(utc("2026-09-30T00:00:00Z")),
+    );
+    let summit_id = events
+        .list(window, false)
+        .unwrap()
+        .iter()
+        .find(|occ| occ.summary == "Bremen AI Summit")
+        .expect("Bremen AI Summit listed")
+        .event_id;
+    let detail = events.show(&format!("{summit_id:x}")).unwrap();
+    assert_eq!(detail.tags, vec!["ai, ml", "bremen", "start-up"]);
+    let bremen = events
+        .list_tagged(window, false, &["#Bremen".to_owned()])
+        .unwrap();
+    assert_eq!(bremen.len(), 2);
+    assert_eq!(bremen[0].tags, vec!["ai, ml", "bremen", "start-up"]);
+    assert_eq!(bremen[1].tags, vec!["bremen", "industry"]);
+
+    let startup = events
+        .list_tagged(
+            window,
+            false,
+            &["bremen".to_owned(), "Start-Up".to_owned()],
+        )
+        .unwrap();
+    assert_eq!(startup.len(), 1);
+    assert_eq!(startup[0].event_id, summit_id);
+
+    let next_industry = events
+        .next_tagged(
+            Some(chrono_to_epoch(utc("2026-09-01T00:00:00Z"))),
+            &["industry".to_owned()],
+        )
+        .unwrap()
+        .value
+        .expect("industry event");
+    assert_eq!(next_industry.summary, "Port Logistics Forum");
+
+    // Round-trip via RFC 5545 CATEGORIES export -> re-ingest is an exact duplicate.
+    let exported = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{}\r\nEND:VCALENDAR\r\n",
+        format_icalendar_vevent(&detail).unwrap()
+    );
+    assert!(
+        exported.contains("CATEGORIES:ai\\, ml,bremen,start-up"),
+        "{exported}"
+    );
+    let replay = events
+        .ingest(
+            &[CalendarInput {
+                name: "roundtrip.ics",
+                text: &exported,
+            }],
+            IngestOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(replay.imported.len(), 0);
+    assert_eq!(replay.duplicates, 1);
+    assert_eq!(replay.revisions, 0);
+
+    // Changing only CATEGORIES on the same UID creates a new version cleanly.
+    let edited = exported.replace(
+        "CATEGORIES:ai\\, ml,bremen,start-up",
+        "CATEGORIES:bremen,funding",
+    );
+    let updated = events
+        .ingest(
+            &[CalendarInput {
+                name: "edited.ics",
+                text: &edited,
+            }],
+            IngestOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(updated.revisions, 1);
+    let funding = events
+        .list_tagged(window, false, &["funding".to_owned()])
+        .unwrap();
+    assert_eq!(funding.len(), 1);
+    assert_eq!(funding[0].tags, vec!["bremen", "funding"]);
+}
