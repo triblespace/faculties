@@ -39,9 +39,11 @@ use super::methods::resolve_methods;
 use super::resolve::{Binding, Dep, Occurrence, Parsed, Resolver, Role, Site, Sources};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
-    attrs, Language, KIND_BINDING, KIND_DECLARATION, KIND_NAME_FACT, KIND_OCCURRENCE,
-    KIND_RESOLUTION, RESOLVER_RUST_NAV_V1, RESOLVER_RUST_NAV_V1_LAW, RESOLVER_RUST_NAV_V1_NAME,
-    RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_LAW, RESOLVER_RUST_NAV_V2_NAME,
+    attrs, Language, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_NAME_FACT,
+    KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_LAW,
+    RESOLVER_RUSTC_V1_NAME, RESOLVER_RUST_NAV_V1, RESOLVER_RUST_NAV_V1_LAW,
+    RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_LAW,
+    RESOLVER_RUST_NAV_V2_NAME,
 };
 
 /// One scan's files, by repo-relative path, as ingest holds them.
@@ -251,6 +253,172 @@ pub fn law_v2_fragment() -> Fragment {
         metadata::description: law,
     };
     fragment
+}
+
+/// The compiler-backed resolution coverage mark's core.
+pub fn resolution_rustc_core(scan: Id) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_RESOLUTION,
+        attrs::scan: &scan,
+        attrs::resolver: &RESOLVER_RUSTC_V1,
+    }
+}
+
+/// The compiler-backed resolution law, published beside syntactic laws.
+pub fn law_rustc_fragment() -> Fragment {
+    let mut fragment = Fragment::empty();
+    let law = fragment.put::<blobencodings::UTF8String, _>(RESOLVER_RUSTC_V1_LAW.to_owned());
+    let name = fragment.put::<blobencodings::UTF8String, _>(RESOLVER_RUSTC_V1_NAME.to_owned());
+    fragment += entity! { ExclusiveId::force_ref(&RESOLVER_RUSTC_V1) @
+        metadata::name: name,
+        metadata::description: law,
+    };
+    fragment
+}
+
+/// The core of a scan-scoped compiler binding for one occurrence.
+pub fn compiler_binding_core(scan: Id, occurrence: Id) -> Fragment {
+    entity! { _ @
+        metadata::tag: &KIND_COMPILER_BINDING,
+        attrs::scan: &scan,
+        attrs::resolver: &RESOLVER_RUSTC_V1,
+        attrs::occurrence: &occurrence,
+    }
+}
+
+/// One call or reference site resolved by the Rust compiler inside a unit.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CompilerSite {
+    pub unit: Id,
+    /// `(start_line, start_col, end_line, end_col)`, 1-based lines and 0-based
+    /// character columns, matching [`SpanValue`].
+    pub range: (u64, u64, u64, u64),
+    /// Role spelling such as `"method"`, `"call"`, `"path"`, or `"definition"`.
+    pub role: String,
+    /// Spelled identifier text at `range`, e.g. `"play"`.
+    pub spelling: String,
+}
+
+/// One local definition site resolved to by the Rust compiler inside a unit.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CompilerTarget {
+    pub unit: Id,
+    /// `(start_line, start_col, end_line, end_col)`, 1-based lines and 0-based
+    /// character columns, matching [`SpanValue`].
+    pub range: (u64, u64, u64, u64),
+    /// Declaration kind such as `"method"`, `"fn"`, `"struct"`, `"enum"`,
+    /// `"trait"`, `"const"`, `"static"`, `"type"`, `"variant"`.
+    pub kind: String,
+    /// Short identifier name matching catalogue declarations, e.g. `"play"`.
+    pub name: String,
+    /// Compiler qualified definition path, e.g. `"provider::Alpha::play"`.
+    pub qualified: Option<String>,
+}
+
+/// One compiler-checked binding from a site to a local target definition.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CompilerResolution {
+    pub site: CompilerSite,
+    pub target: CompilerTarget,
+}
+
+/// Stage compiler-backed resolution facts for one scan.
+///
+/// Purely additive and idempotent: every occurrence keeps its `{unit, range}`
+/// core so it joins seamlessly with syntactic `rust-nav-v1`/`v2` occurrences,
+/// while every binding is keyed on `{scan, RESOLVER_RUSTC_V1, occurrence}` so
+/// identical caller bytes across two revisions never collide.
+pub fn stage_compiler_bindings(
+    scan: Id,
+    resolutions: &[CompilerResolution],
+    mut stage: impl FnMut(Fragment) -> Result<()>,
+) -> Result<usize> {
+    let put_text = |fragment: &mut Fragment, s: &str| -> TextHandle {
+        fragment.put::<blobencodings::UTF8String, _>(s.to_owned())
+    };
+    let mut unique: Vec<CompilerResolution> = resolutions.to_vec();
+    unique.sort();
+    unique.dedup();
+
+    let mut target_ids: HashMap<(Id, (u64, u64, u64, u64)), Id> = HashMap::new();
+    let mut target_frag = Fragment::empty();
+    for res in &unique {
+        let key = (res.target.unit, res.target.range);
+        if target_ids.contains_key(&key) {
+            continue;
+        }
+        let range: SpanValue = res.target.range.to_inline();
+        let core = occurrence_core(res.target.unit, range);
+        let target_id = core.root().expect("target occurrence core has one root");
+        target_frag += core;
+        let role_str = if res.target.kind == "method" {
+            "method_definition"
+        } else {
+            "definition"
+        };
+        let role_h = put_text(&mut target_frag, role_str);
+        let name_h = put_text(&mut target_frag, &res.target.name);
+        let kind_h = put_text(&mut target_frag, &res.target.kind);
+        target_frag += entity! { ExclusiveId::force_ref(&target_id) @
+            attrs::role: role_h,
+            attrs::mentions: name_h,
+            attrs::kind: kind_h,
+            metadata::name: name_h,
+        };
+        let self_core = compiler_binding_core(scan, target_id);
+        let self_bind = self_core
+            .root()
+            .expect("self compiler binding core has one root");
+        target_frag += self_core;
+        let qualified_h = res
+            .target
+            .qualified
+            .as_deref()
+            .map(|q| put_text(&mut target_frag, q));
+        target_frag += entity! { ExclusiveId::force_ref(&self_bind) @
+            attrs::binds: &target_id,
+            attrs::outcome?: qualified_h,
+        };
+        target_ids.insert(key, target_id);
+    }
+    if !target_frag.facts().is_empty() {
+        stage(target_frag)?;
+    }
+
+    let mut bind_frag = Fragment::empty();
+    for res in &unique {
+        let target_id = target_ids[&(res.target.unit, res.target.range)];
+        let range: SpanValue = res.site.range.to_inline();
+        let occ_core = occurrence_core(res.site.unit, range);
+        let occ_id = occ_core.root().expect("site occurrence core has one root");
+        bind_frag += occ_core;
+        let role_h = put_text(&mut bind_frag, &res.site.role);
+        let spell_h = put_text(&mut bind_frag, &res.site.spelling);
+        bind_frag += entity! { ExclusiveId::force_ref(&occ_id) @
+            attrs::role: role_h,
+            attrs::mentions: spell_h,
+        };
+        let b_core = compiler_binding_core(scan, occ_id);
+        let b_id = b_core.root().expect("compiler binding core has one root");
+        bind_frag += b_core;
+        let qualified_h = res
+            .target
+            .qualified
+            .as_deref()
+            .map(|q| put_text(&mut bind_frag, q));
+        bind_frag += entity! { ExclusiveId::force_ref(&b_id) @
+            attrs::binds: &target_id,
+            attrs::outcome?: qualified_h,
+        };
+    }
+    if !bind_frag.facts().is_empty() {
+        stage(bind_frag)?;
+    }
+
+    let mut mark = law_rustc_fragment();
+    mark += resolution_rustc_core(scan);
+    stage(mark)?;
+    Ok(unique.len())
 }
 
 /// Resolve every stored-worthy occurrence of one scan and stage it.

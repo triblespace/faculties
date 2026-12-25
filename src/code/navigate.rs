@@ -32,7 +32,8 @@ use triblespace::prelude::*;
 use super::operations::{read_facts, read_notes, select_scans, Code, Filter, ScanSummary, Texts};
 use crate::code::{self, SpanValue, TextHandle};
 use crate::schemas::code::{
-    attrs, KIND_BINDING, KIND_DECLARATION, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
+    attrs, KIND_BINDING, KIND_COMPILER_BINDING, KIND_DECLARATION, KIND_OCCURRENCE,
+    KIND_RESOLUTION, RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_NAME, RESOLVER_RUST_NAV_V1,
     RESOLVER_RUST_NAV_V1_NAME, RESOLVER_RUST_NAV_V2,
 };
 use crate::storage::FactArchive;
@@ -44,6 +45,10 @@ pub const EVIDENCE: &str = "stored syntactic Rust bindings (rust-nav-v1: module 
 /// Evidence string when the scan also carries additive `rust-nav-v2` Avalanche
 /// method-call bindings.
 pub const EVIDENCE_V2: &str = "stored syntactic Rust bindings (rust-nav-v1 + rust-nav-v2: additive 6-rule Avalanche syntactic method-call candidates within this revision), resolved at ingest; not compiler-checked: no macro expansion, cfg, trait-bound generic inference, or external impls";
+
+/// Evidence string when the scan carries compiler-checked `rustc-v1` bindings
+/// (possibly alongside syntactic `rust-nav-v1`/`v2` bindings for uncovered items).
+pub const EVIDENCE_RUSTC: &str = "stored compiler-checked Rust bindings (rustc-v1: type-checked method calls, associated items, and local paths in this revision; syntactic fallback where uncompiled)";
 
 /// A position in a file of the selected revision. Line and column are
 /// 1-based; the column counts characters, as rustc's diagnostics do.
@@ -144,6 +149,8 @@ pub struct Definition {
     pub catalogued: Option<Catalogued>,
     /// Whether this scan carries a [`RESOLVER_RUST_NAV_V2`] coverage mark.
     pub v2_covered: bool,
+    /// Whether this scan carries a [`RESOLVER_RUSTC_V1`] coverage mark.
+    pub rustc_covered: bool,
     pub notes: Vec<String>,
 }
 
@@ -210,6 +217,70 @@ fn covered_v2<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
             metadata::tag: &KIND_RESOLUTION,
             attrs::scan: scan,
             attrs::resolver: &RESOLVER_RUST_NAV_V2,
+        }])
+    )
+    .next()
+    .is_some()
+}
+
+fn covered_rustc<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> bool {
+    find!(
+        mark: Id,
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUSTC_V1,
+        }])
+    )
+    .next()
+    .is_some()
+}
+
+fn compiler_bindings_of<P: TriblePattern + ?Sized>(
+    facts: &P,
+    scan: Id,
+    occurrence: Id,
+) -> Vec<Id> {
+    find!(
+        binding: Id,
+        pattern!(facts, [{ ?binding @
+            metadata::tag: &KIND_COMPILER_BINDING,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUSTC_V1,
+            attrs::occurrence: occurrence,
+        }])
+    )
+    .collect()
+}
+
+fn compiler_references<P: TriblePattern + ?Sized>(
+    facts: &P,
+    scan: Id,
+    target: Id,
+) -> Vec<Id> {
+    find!(
+        occurrence: Id,
+        pattern!(facts, [{ _?binding @
+            metadata::tag: &KIND_COMPILER_BINDING,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUSTC_V1,
+            attrs::binds: target,
+            attrs::occurrence: ?occurrence,
+        }])
+    )
+    .collect()
+}
+
+fn binding_outcomes<P: TriblePattern + ?Sized>(facts: &P, binding: Id) -> Vec<TextHandle> {
+    find!(outcome: TextHandle, pattern!(facts, [{ binding @ attrs::outcome: ?outcome }])).collect()
+}
+
+fn has_any_compiler_binding<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> bool {
+    find!(
+        binding: Id,
+        pattern!(facts, [{ ?binding @
+            metadata::tag: &KIND_COMPILER_BINDING,
+            attrs::occurrence: occurrence,
         }])
     )
     .next()
@@ -305,15 +376,24 @@ fn has_role<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id, role: TextHand
         .is_some()
 }
 
-/// Whether `occurrence` belongs exclusively to `rust-nav-v2` and must stay
-/// hidden on a `v1`-only scan that happens to share the same unit bytes.
+/// Whether `occurrence` belongs exclusively to `rust-nav-v2` or `rustc-v1`
+/// and must stay hidden on a `v1`-only scan that shares the same unit bytes.
 fn hidden_on_v1_scan<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> bool {
     if has_role(facts, occurrence, code::text_handle("method_definition")) {
         return true;
     }
-    has_role(facts, occurrence, code::text_handle("method"))
+    if has_role(facts, occurrence, code::text_handle("method"))
         && direct_reasons(facts, occurrence).is_empty()
         && direct_targets(facts, occurrence).is_empty()
+    {
+        return true;
+    }
+    direct_reasons(facts, occurrence).is_empty()
+        && direct_targets(facts, occurrence).is_empty()
+        && !bindings_of(facts, occurrence)
+            .into_iter()
+            .any(|b| binding_resolvers(facts, b).is_empty())
+        && has_any_compiler_binding(facts, occurrence)
 }
 
 fn bindings_of<P: TriblePattern + ?Sized>(facts: &P, occurrence: Id) -> Vec<Id> {
@@ -652,6 +732,66 @@ impl Reading<'_, '_> {
         }
     }
 
+    /// Distinct compiler-resolved targets for `occurrence` in `self.scan`,
+    /// mapped to one deterministic supporting binding ID per target.
+    fn compiler_targets(&self, occurrence: Id) -> BTreeMap<Id, Id> {
+        let mut targets: BTreeMap<Id, Id> = BTreeMap::new();
+        if !covered_rustc(self.facts, self.scan) {
+            return targets;
+        }
+        let mut bindings = compiler_bindings_of(self.facts, self.scan, occurrence);
+        bindings.sort();
+        for binding in bindings {
+            for target in direct_targets(self.facts, binding) {
+                targets.entry(target).or_insert(binding);
+            }
+        }
+        targets
+    }
+
+    /// All compiler-backed answers for `occurrence` in `self.scan`.
+    fn compiler_answers(&mut self, occurrence: Id) -> Result<Vec<Answer>> {
+        if !covered_rustc(self.facts, self.scan) {
+            return Ok(Vec::new());
+        }
+        let mut bindings = compiler_bindings_of(self.facts, self.scan, occurrence);
+        bindings.sort();
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<(Id, Option<String>)> = BTreeSet::new();
+        for binding in bindings {
+            let qualified = self.first(binding_outcomes(self.facts, binding))?;
+            for target in direct_targets(self.facts, binding) {
+                if !seen.insert((target, qualified.clone())) {
+                    continue;
+                }
+                if let Some(mut declaration) = self.declaration(target)? {
+                    if let Some(q) = &qualified {
+                        declaration.name = Some(q.clone());
+                    }
+                    out.push(Answer {
+                        bound: Bound::Declaration(declaration),
+                        binding: Some(binding),
+                        resolver: Some(RESOLVER_RUSTC_V1),
+                        reads: Vec::new(),
+                        present: Vec::new(),
+                        absent: Vec::new(),
+                    });
+                }
+            }
+            for reason in direct_reasons(self.facts, binding) {
+                out.push(Answer {
+                    bound: Bound::Unresolved(self.texts.get(reason)?),
+                    binding: Some(binding),
+                    resolver: Some(RESOLVER_RUSTC_V1),
+                    reads: Vec::new(),
+                    present: Vec::new(),
+                    absent: Vec::new(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether an occurrence binds to `target` in this revision.
     fn binds_to(&self, occurrence: Id, target: Id) -> bool {
         if !covered_v2(self.facts, self.scan) && hidden_on_v1_scan(self.facts, occurrence) {
@@ -779,13 +919,27 @@ impl Reading<'_, '_> {
 
     /// Every stored answer for one occurrence that holds in this scan.
     ///
-    /// When a satisfied `rust-nav-v2` binding supplies a method-call answer for
-    /// this scan, `rust-nav-v1`'s generic own-file `Unresolved("method")`
-    /// placeholder is superseded for this scan while staying intact on v1-only scans.
+    /// When `rustc-v1` compiler evidence resolves an occurrence in this scan,
+    /// those compiler-checked answers supersede syntactic `v1`/`v2` answers on
+    /// that occurrence while preserving any disagreement between multiple
+    /// compiler bindings honestly. Otherwise, when a satisfied `rust-nav-v2`
+    /// binding supplies a method-call answer for this scan, `rust-nav-v1`'s
+    /// generic own-file `Unresolved("method")` placeholder is superseded for
+    /// this scan while staying intact on v1-only scans.
     fn answers(&mut self, occurrence: Id) -> Result<Vec<Answer>> {
         let v2_covered = covered_v2(self.facts, self.scan);
-        if !v2_covered && hidden_on_v1_scan(self.facts, occurrence) {
+        let rustc_covered = covered_rustc(self.facts, self.scan);
+        if !v2_covered && !rustc_covered && hidden_on_v1_scan(self.facts, occurrence) {
             return Ok(Vec::new());
+        }
+        if rustc_covered {
+            let compiler = self.compiler_answers(occurrence)?;
+            if compiler
+                .iter()
+                .any(|a| matches!(a.bound, Bound::Declaration(_)))
+            {
+                return Ok(compiler);
+            }
         }
         let mut direct = self.outcome(occurrence, None)?;
         let mut v1_bound = Vec::new();
@@ -896,11 +1050,7 @@ impl Reading<'_, '_> {
         .next() else {
             return Ok(None);
         };
-        let lookup_name = if declaration.kind == "method" {
-            name.rsplit_once("::").map(|(_, m)| m).unwrap_or(name)
-        } else {
-            name.as_str()
-        };
+        let lookup_name = name.rsplit_once("::").map(|(_, m)| m).unwrap_or(name);
         let line = declaration.site.start.line;
         let best = code::definitions_in_scan(self.facts, self.scan, code::text_handle(lookup_name))
             .into_iter()
@@ -926,6 +1076,23 @@ impl Reading<'_, '_> {
 // ── the operations ──────────────────────────────────────────────────────
 
 impl Code {
+    /// Record compiler-backed resolution facts for one scan into the selected
+    /// Code collection. Purely additive and idempotent.
+    pub fn record_compiler_bindings(
+        &self,
+        scan: Id,
+        resolutions: &[store::CompilerResolution],
+    ) -> Result<usize> {
+        self.storage().with_authored(|author, runtime| {
+            let mut writer =
+                super::ingest::CodeImportWriter::selected(author, runtime.clone(), self.storage())?;
+            let count =
+                store::stage_compiler_bindings(scan, resolutions, |frag| writer.stage_fragment(frag))?;
+            writer.commit_unit()?;
+            Ok(count)
+        })
+    }
+
     /// What the occurrence at `selection` binds to, in exactly one revision.
     pub fn definition(&self, selection: &Selection, filter: &Filter) -> Result<Definition> {
         self.with_operation(|code| {
@@ -982,32 +1149,75 @@ fn references_to(
     units_in_scan: usize,
 ) -> Result<References> {
     let facts = reading.facts;
-    let mut occurrences: BTreeSet<Id> = direct_references(facts, reading.scan, declaration.id)
-        .into_iter()
-        .collect();
-    for (binding, occurrence) in environmental_references(facts, reading.scan, declaration.id) {
-        let resolvers = binding_resolvers(facts, binding);
-        if !resolvers.is_empty() {
-            if resolvers.contains(&RESOLVER_RUST_NAV_V2)
-                && reading.v2_unique_target(occurrence) == Some(declaration.id)
-            {
+    let rustc_covered = covered_rustc(facts, reading.scan);
+
+    // Collect every target ID that denotes `declaration` in this scan so
+    // `code refs` joins syntactic `KIND_DECLARATION` references and compiler
+    // `KIND_OCCURRENCE` target references without duplicates.
+    let mut target_ids: BTreeSet<Id> = BTreeSet::new();
+    target_ids.insert(declaration.id);
+    for unit in units_at_path(facts, reading.scan, code::text_handle(&declaration.site.path)) {
+        for (occ, range, _) in occurrences_in_unit(facts, unit) {
+            if site_of(declaration.site.path.clone(), range) == declaration.site {
+                target_ids.insert(occ);
+                for direct in direct_targets(facts, occ) {
+                    target_ids.insert(direct);
+                }
+                for binding in bindings_of(facts, occ) {
+                    if binding_resolvers(facts, binding).is_empty() && reading.satisfied(binding) {
+                        for target in direct_targets(facts, binding) {
+                            target_ids.insert(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let compiler_points_elsewhere = |occ: Id| -> bool {
+        if !rustc_covered {
+            return false;
+        }
+        let targets = reading.compiler_targets(occ);
+        !targets.is_empty() && !targets.keys().any(|t| target_ids.contains(t))
+    };
+
+    let mut occurrences: BTreeSet<Id> = BTreeSet::new();
+    for &target_id in &target_ids {
+        if rustc_covered {
+            for occ in compiler_references(facts, reading.scan, target_id) {
+                let targets = reading.compiler_targets(occ);
+                if targets.len() == 1 && targets.contains_key(&target_id) {
+                    occurrences.insert(occ);
+                }
+            }
+        }
+        for occ in direct_references(facts, reading.scan, target_id) {
+            if !compiler_points_elsewhere(occ) {
+                occurrences.insert(occ);
+            }
+        }
+        for (binding, occurrence) in environmental_references(facts, reading.scan, target_id) {
+            if compiler_points_elsewhere(occurrence) {
+                continue;
+            }
+            let resolvers = binding_resolvers(facts, binding);
+            if !resolvers.is_empty() {
+                if resolvers.contains(&RESOLVER_RUST_NAV_V2)
+                    && reading.v2_unique_target(occurrence) == Some(target_id)
+                {
+                    occurrences.insert(occurrence);
+                }
+            } else if reading.satisfied(binding) {
                 occurrences.insert(occurrence);
             }
-        } else if reading.satisfied(binding) {
-            occurrences.insert(occurrence);
         }
     }
     let mut references = Vec::new();
     let mut spellings: BTreeSet<String> = declaration
         .name
         .iter()
-        .map(|n| {
-            if declaration.kind == "method" {
-                n.rsplit_once("::").map(|(_, m)| m).unwrap_or(n).to_owned()
-            } else {
-                n.clone()
-            }
-        })
+        .map(|n| n.rsplit_once("::").map(|(_, m)| m).unwrap_or(n).to_owned())
         .collect();
     for occurrence in &occurrences {
         let Some(spot) = reading.spot(*occurrence)? else {
@@ -1096,9 +1306,11 @@ fn definition_in(
     selection: &Selection,
     notes: Vec<String>,
 ) -> Result<Definition> {
-    if !covered(reading.facts, scan.id) {
+    let v1_covered = covered(reading.facts, scan.id);
+    let rustc_covered = covered_rustc(reading.facts, scan.id);
+    if !v1_covered && !rustc_covered {
         bail!(
-            "{} has no stored Rust bindings ({RESOLVER_RUST_NAV_V1_NAME}): it was catalogued \
+            "{} has no stored Rust bindings ({RESOLVER_RUST_NAV_V1_NAME} or {RESOLVER_RUSTC_V1_NAME}): it was catalogued \
              before they existed. Re-ingest that revision (`code ingest`, with --commit for a \
              commit) to resolve it",
             scan.label()
@@ -1121,7 +1333,7 @@ fn definition_in(
     let mut on_line = Vec::new();
     for unit in units {
         for (occurrence, range, spelling) in occurrences_in_unit(reading.facts, unit) {
-            if !v2_covered && hidden_on_v1_scan(reading.facts, occurrence) {
+            if !v2_covered && !rustc_covered && hidden_on_v1_scan(reading.facts, occurrence) {
                 continue;
             }
             let site = site_of(selection.path.clone(), range);
@@ -1158,6 +1370,7 @@ fn definition_in(
         answers,
         catalogued: None,
         v2_covered,
+        rustc_covered,
         notes,
     };
     if let Some(declaration) = definition.declaration().cloned() {

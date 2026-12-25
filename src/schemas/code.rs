@@ -87,6 +87,20 @@ pub const KIND_OCCURRENCE: Id = id_hex!("D86582E43075E76FB3248A6F9640BC2E");
 /// Minted with `trible genid` on 2026-12-01.
 pub const KIND_BINDING: Id = id_hex!("0883F6309A4AFF0F4D1264B221B42449");
 
+/// What one occurrence binds to in one specific scan according to a compiler
+/// resolution law (e.g. [`RESOLVER_RUSTC_V1`]).
+///
+/// Core: `{scan, resolver, occurrence}`. Deliberately distinct from
+/// [`KIND_BINDING`] so older syntactic readers that evaluate `KIND_BINDING`
+/// by empty `(relies, present, absent)` sets never misapply a scan-scoped
+/// compiler binding to other revisions. Annotated with `binds` (the target
+/// definition occurrence in that scan), optional `outcome` (the compiler's
+/// qualified path, e.g. `provider::Alpha::play`), or `unresolved`.
+///
+/// Minted with `trible genid` on 2026-12-25:
+/// `C16A4D9A0E233B9C43B25EE96B840A2B`.
+pub const KIND_COMPILER_BINDING: Id = id_hex!("C16A4D9A0E233B9C43B25EE96B840A2B");
+
 /// What one file says under one name in one of its modules: core
 /// `{path, module, mentions (the name), outcome}`, e.g. `use:crate::a::f` or
 /// `def:fn`. Deliberately keyed by PATH, not unit, so an edit elsewhere in the
@@ -148,6 +162,25 @@ pub const RESOLVER_RUST_NAV_V2: Id = id_hex!("AE50634140F06951D28A9DF43D71A23E")
 
 /// Human-readable name of the v2 method-resolution law above.
 pub const RESOLVER_RUST_NAV_V2_NAME: &str = "rust-nav-v2";
+
+/// Compiler-backed Rust resolution law (`rustc` type-checked `after_analysis`
+/// bindings recorded per scan via [`KIND_COMPILER_BINDING`]).
+///
+/// Minted with `trible genid` on 2026-12-25:
+/// `BD6C54825EFBB357EDF5DCD7F79CC914`.
+pub const RESOLVER_RUSTC_V1: Id = id_hex!("BD6C54825EFBB357EDF5DCD7F79CC914");
+
+/// Human-readable name of the compiler-backed resolution law above.
+pub const RESOLVER_RUSTC_V1_NAME: &str = "rustc-v1";
+
+/// The compiler-backed resolution law, published verbatim with its entity.
+pub const RESOLVER_RUSTC_V1_LAW: &str = "\
+Compiler-backed Rust resolution over one scan's units via rustc type checking: \
+every resolved method call, associated-item path, and local path expression \
+binds to its local target definition occurrence in that scan and records the \
+compiler's qualified definition path. External crate definitions, cfg-disabled \
+branches, and macro-expanded spans that do not map to a unit of the scan are \
+not bound.";
 
 /// The v2 method-resolution law, published verbatim with its entity.
 pub const RESOLVER_RUST_NAV_V2_LAW: &str = "\

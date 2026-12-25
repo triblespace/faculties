@@ -2147,3 +2147,266 @@ pub fn run(x: Widget) {
         check(&fixture, &rev, resolves);
     }
 }
+
+#[test]
+fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
+    use faculties::code::navigate::store::{CompilerResolution, CompilerSite, CompilerTarget};
+    use faculties::code::operations::Filter;
+    use faculties::schemas::code::RESOLVER_RUSTC_V1;
+    use triblespace::prelude::*;
+
+    let lib = "pub mod provider;\npub mod caller;\n";
+    let caller = concat!(
+        "use crate::provider::Carrier;\n",
+        "pub fn run() -> u32 {\n",
+        "    let x = crate::provider::make().take();\n",
+        "    x.play()\n",
+        "}\n",
+    );
+    let provider_r1 = concat!(
+        "pub struct Alpha;\n",
+        "impl Alpha {\n",
+        "    pub fn play(&self) -> u32 { 1 }\n",
+        "}\n",
+        "pub struct Beta;\n",
+        "impl Beta {\n",
+        "    pub fn play(&self) -> u32 { 2 }\n",
+        "}\n",
+        "pub trait Carrier {\n",
+        "    type Output;\n",
+        "    fn take(self) -> Self::Output;\n",
+        "}\n",
+        "pub struct Boxed;\n",
+        "impl Carrier for Boxed {\n",
+        "    type Output = Alpha;\n",
+        "    fn take(self) -> Self::Output { Alpha }\n",
+        "}\n",
+        "pub fn make() -> Boxed { Boxed }\n",
+    );
+    let provider_r2 = provider_r1
+        .replace("type Output = Alpha;", "type Output = Beta;")
+        .replace(
+            "fn take(self) -> Self::Output { Alpha }",
+            "fn take(self) -> Self::Output { Beta }",
+        );
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib.to_owned()),
+        ("src/provider.rs", provider_r1.to_owned()),
+        ("src/caller.rs", caller.to_owned()),
+    ]);
+    fixture.ingest();
+    let r1 = fixture.at_head();
+
+    fs::write(fixture.repo.join("src/provider.rs"), &provider_r2).unwrap();
+    commit_tree(&fixture.repo, "switch Carrier::Output from Alpha to Beta");
+    fixture.ingest();
+    let r2 = fixture.at_head();
+
+    // Third revision sharing the exact same src/caller.rs bytes, left without
+    // compiler evidence to verify scan isolation.
+    fs::write(fixture.repo.join("src/lib.rs"), format!("{lib}// r3\n")).unwrap();
+    commit_tree(&fixture.repo, "uncovered revision r3");
+    fixture.ingest();
+    let r3 = fixture.at_head();
+
+    let code = fixture.code();
+    let call_play = select("src/caller.rs:4:7");
+    let call_make = select("src/caller.rs:3:30");
+    let alpha_play = select("src/provider.rs:3:12");
+    let beta_play = select("src/provider.rs:7:12");
+    let def_make = select("src/provider.rs:18:8");
+
+    // Before compiler evidence: associated-type receiver projection cannot be
+    // resolved by syntactic rust-nav-v1/v2.
+    assert_eq!(unresolved(&code.definition(&call_play, &r1).unwrap()), "method");
+    assert_eq!(unresolved(&code.definition(&call_play, &r2).unwrap()), "method");
+    assert!(!code.definition(&call_play, &r1).unwrap().rustc_covered);
+
+    let scan_and_units = |filter: &Filter, prov_bytes: &[u8]| -> (Id, Id, Id) {
+        let def = code.definition(&def_make, filter).unwrap();
+        let scan_id = def.scan.id;
+        let caller_unit = faculties::code::unit_core(
+            faculties::code::text_handle("nav-demo"),
+            faculties::code::text_handle("src/caller.rs"),
+            faculties::code::bytes_handle(caller.as_bytes()),
+        )
+        .root()
+        .unwrap();
+        let provider_unit = faculties::code::unit_core(
+            faculties::code::text_handle("nav-demo"),
+            faculties::code::text_handle("src/provider.rs"),
+            faculties::code::bytes_handle(prov_bytes),
+        )
+        .root()
+        .unwrap();
+        (scan_id, caller_unit, provider_unit)
+    };
+
+    let (scan_r1, caller_u1, provider_u1) = scan_and_units(&r1, provider_r1.as_bytes());
+    let (scan_r2, caller_u2, provider_u2) = scan_and_units(&r2, provider_r2.as_bytes());
+    assert_eq!(caller_u1, caller_u2, "caller unit bytes must be identical across R1 and R2");
+
+    // 0-based columns for LineLocation:
+    // src/caller.rs line 4: "    x.play()" -> cols 6..10 ("play")
+    // src/caller.rs line 3: "    let x = crate::provider::make().take();" -> cols 29..33 ("make")
+    // src/provider.rs line 3: "    pub fn play(&self) -> u32 { 1 }" -> cols 11..15 ("play")
+    // src/provider.rs line 7: "    pub fn play(&self) -> u32 { 2 }" -> cols 11..15 ("play")
+    // src/provider.rs line 18: "pub fn make() -> Boxed { Boxed }" -> cols 7..11 ("make")
+    let play_site = CompilerSite {
+        unit: caller_u1,
+        range: (4, 6, 4, 10),
+        role: "method".to_owned(),
+        spelling: "play".to_owned(),
+    };
+    let make_site = CompilerSite {
+        unit: caller_u1,
+        range: (3, 29, 3, 33),
+        role: "call".to_owned(),
+        spelling: "make".to_owned(),
+    };
+
+    let alpha_target = |unit: Id| CompilerTarget {
+        unit,
+        range: (3, 11, 3, 15),
+        kind: "method".to_owned(),
+        name: "play".to_owned(),
+        qualified: Some("provider::Alpha::play".to_owned()),
+    };
+    let beta_target = |unit: Id| CompilerTarget {
+        unit,
+        range: (7, 11, 7, 15),
+        kind: "method".to_owned(),
+        name: "play".to_owned(),
+        qualified: Some("provider::Beta::play".to_owned()),
+    };
+    let make_target = |unit: Id| CompilerTarget {
+        unit,
+        range: (18, 7, 18, 11),
+        kind: "fn".to_owned(),
+        name: "make".to_owned(),
+        qualified: Some("provider::make".to_owned()),
+    };
+
+    code.record_compiler_bindings(
+        scan_r1,
+        &[
+            CompilerResolution {
+                site: play_site.clone(),
+                target: alpha_target(provider_u1),
+            },
+            CompilerResolution {
+                site: make_site.clone(),
+                target: make_target(provider_u1),
+            },
+        ],
+    )
+    .unwrap();
+
+    code.record_compiler_bindings(
+        scan_r2,
+        &[
+            CompilerResolution {
+                site: play_site.clone(),
+                target: beta_target(provider_u2),
+            },
+            CompilerResolution {
+                site: make_site.clone(),
+                target: make_target(provider_u2),
+            },
+        ],
+    )
+    .unwrap();
+
+    // R1: byte-identical caller resolves x.play() -> provider::Alpha::play.
+    let d1 = code.definition(&call_play, &r1).unwrap();
+    assert!(d1.rustc_covered);
+    assert_eq!(bound(&d1), "src/provider.rs:3:12-3:16");
+    assert_eq!(d1.declaration().unwrap().name.as_deref(), Some("provider::Alpha::play"));
+    assert_eq!(d1.answers[0].resolver, Some(RESOLVER_RUSTC_V1));
+    assert_eq!(d1.catalogued.as_ref().map(|c| c.line), Some(3));
+    let rendered_r1 = collect(|out| navigate::render::definition(&d1, out));
+    assert!(rendered_r1.contains("compiler-checked in this revision (rustc-v1"), "{rendered_r1}");
+    assert!(rendered_r1.contains("provider::Alpha::play"), "{rendered_r1}");
+
+    // R2: the EXACT same caller occurrence resolves x.play() -> provider::Beta::play.
+    let d2 = code.definition(&call_play, &r2).unwrap();
+    assert!(d2.rustc_covered);
+    assert_eq!(bound(&d2), "src/provider.rs:7:12-7:16");
+    assert_eq!(d2.declaration().unwrap().name.as_deref(), Some("provider::Beta::play"));
+    assert_eq!(d2.answers[0].resolver, Some(RESOLVER_RUSTC_V1));
+    assert_eq!(d2.catalogued.as_ref().map(|c| c.line), Some(7));
+
+    // References invert cleanly per revision.
+    let alpha_refs_r1 = code.references(&alpha_play, &r1).unwrap();
+    assert!(
+        alpha_refs_r1
+            .references
+            .iter()
+            .any(|r| r.spot.site.label() == "src/caller.rs:4:7-4:11"),
+        "expected R1 caller reference to Alpha::play, got {:?}",
+        alpha_refs_r1.references
+    );
+    let beta_refs_r1 = code.references(&beta_play, &r1).unwrap();
+    assert!(
+        !beta_refs_r1
+            .references
+            .iter()
+            .any(|r| r.spot.site.label() == "src/caller.rs:4:7-4:11"),
+        "Beta::play must not have R1 caller reference"
+    );
+
+    let alpha_refs_r2 = code.references(&alpha_play, &r2).unwrap();
+    assert!(
+        !alpha_refs_r2
+            .references
+            .iter()
+            .any(|r| r.spot.site.label() == "src/caller.rs:4:7-4:11"),
+        "Alpha::play must not have R2 caller reference"
+    );
+    let beta_refs_r2 = code.references(&beta_play, &r2).unwrap();
+    assert!(
+        beta_refs_r2
+            .references
+            .iter()
+            .any(|r| r.spot.site.label() == "src/caller.rs:4:7-4:11"),
+        "expected R2 caller reference to Beta::play, got {:?}",
+        beta_refs_r2.references
+    );
+
+    // Free function resolved by BOTH rust-nav-v1 and rustc-v1: zero duplicate/conflict.
+    let d_make = code.definition(&call_make, &r1).unwrap();
+    assert_eq!(d_make.answers.len(), 1);
+    assert_eq!(bound(&d_make), "src/provider.rs:18:8-18:12");
+    assert_eq!(d_make.answers[0].resolver, Some(RESOLVER_RUSTC_V1));
+    let refs_make = code.references(&def_make, &r1).unwrap();
+    assert!(
+        refs_make
+            .references
+            .iter()
+            .any(|r| r.spot.site.label() == "src/caller.rs:3:30-3:34"),
+        "expected caller reference to make(), got {:?}",
+        refs_make.references
+    );
+
+    // R3 (no rustc-v1 coverage) sees ZERO leakage from R1/R2 compiler bindings.
+    let d3 = code.definition(&call_play, &r3).unwrap();
+    assert!(!d3.rustc_covered);
+    assert_eq!(unresolved(&d3), "method");
+
+    // Open-world conflict: a second conflicting compiler binding on R1 surfaces honestly.
+    code.record_compiler_bindings(
+        scan_r1,
+        &[CompilerResolution {
+            site: play_site,
+            target: beta_target(provider_u1),
+        }],
+    )
+    .unwrap();
+    let d1_conflict = code.definition(&call_play, &r1).unwrap();
+    assert_eq!(d1_conflict.answers.len(), 2);
+    assert!(d1_conflict.declaration().is_none());
+    let rendered_conflict = collect(|out| navigate::render::definition(&d1_conflict, out));
+    assert!(rendered_conflict.contains("CONFLICTING stored answers (2)"), "{rendered_conflict}");
+}

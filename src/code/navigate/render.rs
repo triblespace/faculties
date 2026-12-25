@@ -4,9 +4,13 @@
 use anyhow::Result;
 
 use super::resolve::Site;
-use super::{Answer, Bound, Definition, References, ScanSummary, EVIDENCE, EVIDENCE_V2};
+use super::{
+    Answer, Bound, Definition, References, ScanSummary, EVIDENCE, EVIDENCE_RUSTC, EVIDENCE_V2,
+};
 use crate::out::Out;
-use crate::schemas::code::{RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_NAME};
+use crate::schemas::code::{
+    RESOLVER_RUSTC_V1, RESOLVER_RUSTC_V1_NAME, RESOLVER_RUST_NAV_V2, RESOLVER_RUST_NAV_V2_NAME,
+};
 
 /// `faculties@f18da9a3`, or `demo@worktree:1a2b3c4d5e6f` so two saved states differ.
 fn revision(scan: &ScanSummary) -> String {
@@ -31,15 +35,31 @@ fn spot_line(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
     }
 }
 
-fn footer(scan: &ScanSummary, v2_covered: bool, notes: &[String], out: &mut Out<'_>) -> Result<()> {
+fn footer(
+    scan: &ScanSummary,
+    v2_covered: bool,
+    rustc_covered: bool,
+    notes: &[String],
+    out: &mut Out<'_>,
+) -> Result<()> {
     out.notes(notes)?;
-    let evidence = if v2_covered { EVIDENCE_V2 } else { EVIDENCE };
+    let evidence = if rustc_covered {
+        EVIDENCE_RUSTC
+    } else if v2_covered {
+        EVIDENCE_V2
+    } else {
+        EVIDENCE
+    };
     out.line(format!("revision {} · evidence {evidence}", revision(scan)))
 }
 
 fn environment(answer: &Answer, out: &mut Out<'_>) -> Result<()> {
     match answer.binding {
         None => out.line("  depends on this file alone"),
+        Some(binding) if answer.resolver == Some(RESOLVER_RUSTC_V1) => out.line(format!(
+            "  compiler-checked in this revision ({RESOLVER_RUSTC_V1_NAME}; binding {})",
+            &format!("{binding:x}")[..8]
+        )),
         Some(binding) if answer.resolver == Some(RESOLVER_RUST_NAV_V2) => out.line(format!(
             "  unique syntactic candidate in this revision ({RESOLVER_RUST_NAV_V2_NAME} Avalanche; binding {}, not compiler-checked)",
             &format!("{binding:x}")[..8]
@@ -75,6 +95,7 @@ pub fn definition(definition: &Definition, out: &mut Out<'_>) -> Result<()> {
     footer(
         &definition.scan,
         definition.v2_covered,
+        definition.rustc_covered,
         &definition.notes,
         out,
     )
@@ -196,6 +217,7 @@ pub fn references(references: &References, limit: usize, out: &mut Out<'_>) -> R
         return footer(
             &definition.scan,
             definition.v2_covered,
+            definition.rustc_covered,
             &definition.notes,
             out,
         );
@@ -253,6 +275,7 @@ pub fn references(references: &References, limit: usize, out: &mut Out<'_>) -> R
     footer(
         &definition.scan,
         definition.v2_covered,
+        definition.rustc_covered,
         &definition.notes,
         out,
     )
