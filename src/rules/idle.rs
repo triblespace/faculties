@@ -212,6 +212,7 @@ fn install_config(storage: &Storage, config: Activation, brief_text: Option<&str
             rules::idle_seconds: seconds,
         };
         writer.commit(root, fragment)?;
+        writer.ensure_downstream(root)?;
         writer.store().flush()?;
         Ok(())
     })
@@ -421,6 +422,7 @@ impl Observer {
                 let root =
                     storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
                 writer.commit(root, sensed)?;
+                writer.ensure_downstream(root)?;
                 writer.store().flush()?;
                 Ok(())
             })?;

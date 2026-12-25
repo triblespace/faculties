@@ -771,6 +771,7 @@ pub fn install(storage: &Storage, spec: &ScheduleSpec) -> Result<Id> {
         }
 
         writer.commit(root, fragment)?;
+        writer.ensure_downstream(root)?;
         writer.store().flush()?;
         Ok(anchor)
     })
@@ -812,6 +813,7 @@ pub fn disable(storage: &Storage, host: HostKey, key: &str) -> Result<bool> {
             metadata::created_at: crate::clock::point_now()?,
         };
         writer.commit(root, fragment)?;
+        writer.ensure_downstream(root)?;
         writer.store().flush()?;
         Ok(true)
     })
@@ -1161,6 +1163,7 @@ impl Observer {
                 let root =
                     storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
                 writer.commit(root, sensed)?;
+                writer.ensure_downstream(root)?;
                 writer.store().flush()?;
                 Ok(())
             })?;
@@ -1250,6 +1253,7 @@ impl Observer {
                 let root =
                     storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
                 writer.commit(root, next_sensed)?;
+                writer.ensure_downstream(root)?;
                 writer.store().flush()?;
                 Ok(())
             })?;
@@ -1295,6 +1299,7 @@ mod tests {
                 let root =
                     storage.open_collection_write_as(writer.store(), SPAWN, &node, runtime)?;
                 writer.commit(root, fragment)?;
+                writer.ensure_downstream(root)?;
                 writer.store().flush()?;
                 Ok(())
             })
@@ -1383,6 +1388,9 @@ mod tests {
                     Bounds::default(),
                 );
                 let step = driver.poll_at(store, nanos(now))?;
+                if !step.commits.is_empty() {
+                    runtime.block_on(crate::storage::ensure_downstream(store, root, signer))?;
+                }
                 store.flush()?;
                 Ok((step.firings, step.commits.len(), driver.next_deadline()))
             })

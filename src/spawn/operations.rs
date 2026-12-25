@@ -19,13 +19,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
-use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use hifitime::Epoch;
-use triblespace::core::collection::{CollectionHandle, CollectionStoreExt};
+use triblespace::core::collection::CollectionHandle;
+#[cfg(test)]
+use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
@@ -8326,15 +8326,10 @@ pub(super) fn observe_scope_watched<T>(
         let node = authored.key().id();
         let host = node.host();
         let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
-        let (succinct, rank9) = crate::storage::attach_fact_indexes(authored.store(), source)?;
-        authored
-            .maintain_attached(succinct, runtime)
-            .and_then(|()| authored.maintain_attached(rank9, runtime))
-            .with_context(|| format!("maintain {label} fact collection"))?;
         let sampled = authored.store().snapshot()?;
         let observed = ObservedStore::new(sampled.clone());
         let reader = AcquiringReader::new(observed.clone(), Arc::clone(runtime));
-        let facts = crate::storage::acquire_facts(&reader, rank9)
+        let facts = crate::storage::stored_facts_with_residual(&reader, source)
             .with_context(|| format!("read {label} Rank9 collection"))?;
         let value = read(&facts, &reader, source.handle())?;
         Ok((value, sampled, host, observed.dependencies()))
@@ -8347,13 +8342,8 @@ pub(super) fn scope_facts(
     source: triblespace::core::collection::Collection<blobencodings::SimpleArchive>,
     label: &str,
 ) -> Result<(AcquiringReader<FacultySnapshot>, FactArchive)> {
-    let (succinct, rank9) = crate::storage::attach_fact_indexes(writer.store(), source)?;
-    writer
-        .maintain_attached(succinct, runtime)
-        .and_then(|()| writer.maintain_attached(rank9, runtime))
-        .with_context(|| format!("maintain {label} fact collection"))?;
     let snapshot = AcquiringReader::new(writer.store().snapshot()?, Arc::clone(runtime));
-    let facts = crate::storage::acquire_facts(&snapshot, rank9)
+    let facts = crate::storage::stored_facts_with_residual(&snapshot, source)
         .with_context(|| format!("read {label} Rank9 collection"))?;
     Ok((snapshot, facts))
 }
@@ -8373,16 +8363,9 @@ pub(super) fn observe_scope_read<T>(
     storage.with_authored(|authored, runtime| {
         let node = authored.key().id();
         let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
-        let succinct = authored.store().attach(source, simple_to_succinct())?;
-        let rank9 = authored.store().attach(source, raw_to_rank9(succinct))?;
-        authored
-            .maintain_attached(succinct, runtime)
-            .and_then(|()| authored.maintain_attached(rank9, runtime))
-            .with_context(|| format!("maintain {label} fact collection"))?;
         let snapshot = AcquiringReader::new(authored.store().snapshot()?, Arc::clone(runtime));
-        let (facts, unread) = crate::storage::acquire_facts_read(&snapshot, rank9)
-            .with_context(|| format!("read {label} Rank9 collection"))?
-            .into_parts();
+        let (facts, unread) = crate::storage::stored_facts_with_residual_read(&snapshot, source)
+            .with_context(|| format!("read {label} Rank9 collection"))?;
         let notes: Vec<String> = crate::storage::unread_foundations_note(label, &unread)
             .into_iter()
             .collect();
@@ -10627,6 +10610,79 @@ mod tests {
                 .downcast_ref::<crate::storage::IncompleteAttachedRead>()
                 .is_none(),
             "a fault is not an unread gap: {error:#}"
+        );
+    }
+
+    #[test]
+    fn spawn_reads_and_watches_append_zero_pile_bytes_and_stay_scope_local() {
+        let f = fixture();
+        let launched = f
+            .spawn
+            .run(&f.request("Resident whose reads write nothing."))
+            .unwrap();
+        // Use a retained SharedPile (matching a live Erlkönig owner) so snapshots share one record_origin.
+        let shared = f.storage.retained();
+        let shared_spawn = Spawn::new(shared.clone(), f.spawn.launch.clone());
+        let unrelated = shared
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let col = shared.open_collection_write_as(
+                    writer.store(),
+                    crate::schemas::wiki::DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                writer.store().flush()?;
+                Ok(col)
+            })
+            .unwrap();
+        let pile_path = f.directory.path().join("spawn.pile");
+        let before = std::fs::metadata(&pile_path).unwrap().len();
+
+        let listed = shared_spawn.list_read().unwrap();
+        assert!(listed.notes.is_empty(), "{:?}", listed.notes);
+        assert!(listed.value.iter().any(|item| item.name == launched.name));
+        let shown = shared_spawn.show_read(&launched.name).unwrap();
+        assert!(shown.notes.is_empty(), "{:?}", shown.notes);
+        let strict = shared_spawn.show(&launched.name).unwrap();
+        assert_eq!(strict.name, launched.name);
+        let (_, sampled, host, deps) = observe_scope_watched(
+            &shared,
+            DEFAULT_SCOPE_ID,
+            "Spawn",
+            |facts, reader, _| show_in(facts, reader, &launched.name),
+        )
+        .unwrap();
+        assert!(
+            !deps.all_records && !deps.all_blobs,
+            "observe_scope_watched must stay scope-local (all_records == false, all_blobs == false)"
+        );
+
+        let after = std::fs::metadata(&pile_path).unwrap().len();
+        assert_eq!(
+            after, before,
+            "spawn read/list/show/watch must append zero bytes to the pile"
+        );
+
+        // On a retained SharedPile, an unrelated collection commit must not invalidate ScopeWatch.
+        let mut watch = crate::storage::ScopeWatch::default();
+        watch.record_dependencies(sampled, host, deps);
+        shared
+            .with_authored(|writer, _| {
+                writer.commit(unrelated, entity! { metadata::name: "unrelated-note" })?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        let unchanged = shared
+            .with_authored(|writer, _| {
+                let snap = writer.store().snapshot()?;
+                Ok(watch.is_unchanged(&snap, host))
+            })
+            .unwrap();
+        assert!(
+            unchanged,
+            "unrelated collection commit on SharedPile must not invalidate Spawn ScopeWatch"
         );
     }
 

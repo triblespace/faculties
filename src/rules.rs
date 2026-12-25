@@ -66,6 +66,7 @@ fn publish_view(storage: &Storage, fragment: Fragment) -> Result<()> {
         let root =
             storage.open_collection_write_as(writer.store(), RULES_SCOPE_ID, &node, runtime)?;
         writer.commit(root, fragment)?;
+        writer.ensure_downstream(root)?;
         writer.store().flush()?;
         Ok(())
     })

@@ -358,6 +358,7 @@ pub fn install(
             };
         }
         writer.commit(root, fragment)?;
+        writer.ensure_downstream(root)?;
         writer.store().flush()?;
         Ok(())
     })
@@ -1063,6 +1064,7 @@ fn commit_rules(storage: &Storage, fragment: Fragment) -> Result<()> {
         let node = writer.key().id();
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         writer.commit(root, fragment)?;
+        writer.ensure_downstream(root)?;
         writer.store().flush()?;
         Ok(())
     })
