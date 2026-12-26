@@ -218,7 +218,7 @@ fn catalog_discovery_preserves_all_adapters_without_opening_configuration() {
 }
 
 fn assert_catalog(tools: &[Value]) {
-    assert_eq!(tools.len(), 328);
+    assert_eq!(tools.len(), 332);
     assert!(!tools.iter().any(|tool| tool["name"] == "zooid_realise"));
     for name in [
         "body_write_preflight",
@@ -236,6 +236,7 @@ fn assert_catalog(tools: &[Value]) {
         "posture_git",
         "quota_record",
         "quota_show",
+        "relations_tie_correct",
         "rules_idle_install",
         "rules_idle_list",
         "rules_peer_silence_install",
@@ -255,6 +256,9 @@ fn assert_catalog(tools: &[Value]) {
         "secrets_item_inspect",
         "secrets_item_export",
         "secrets_item_totp",
+        "voice_voiceprint_enroll",
+        "voice_voiceprint_list",
+        "voice_voiceprint_retire",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
     }
