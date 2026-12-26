@@ -743,7 +743,20 @@ pub fn cover_fragments<P: TriblePattern>(
     unreadable: &crate::storage::Unreadable<'_>,
 ) -> Result<CoverBeliefs> {
     let mut skipped = Vec::new();
-    let frontier: Vec<RevisionRecord> = find!(revision: Id, latest.has(revision))
+    let frontier_ids: BTreeSet<Id> = find!(
+        revision: Id,
+        and!(
+            latest.has(revision),
+            pattern!(facts, [{
+                ?revision @
+                    attrs::title: _?title,
+                    attrs::content: _?content,
+            }])
+        )
+    )
+    .collect();
+    let frontier: Vec<RevisionRecord> = frontier_ids
+        .into_iter()
         .flat_map(|revision| revision_records(facts, revision))
         .collect();
     let candidate_tags: BTreeSet<Id> = frontier
@@ -2807,4 +2820,42 @@ mod tests {
             "auditing links must not append a single byte"
         );
     }
+    #[test]
+    fn cover_fragments_constrains_latest_to_knowledge_revisions_on_shared_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover-shared.pile");
+        std::fs::File::create(&path).unwrap();
+        let signer = SigningKey::from_bytes(&[91u8; 32]);
+        let author = genid();
+        let author_fragment = entity! { &author @ metadata::name: "sol" };
+        let cover_tag = genid();
+        let cover_fragment = entity! { &cover_tag @ metadata::name: "cover" };
+        let mut rev = draft(*author, "standing", []);
+        rev.tags.insert(*cover_tag);
+        let (rev_fragment, rev_id) = revision_record(rev).unwrap();
+
+        let mut fragment = author_fragment + cover_fragment + rev_fragment;
+        for i in 0..200u32 {
+            let noise = genid();
+            fragment += entity! { &noise @ metadata::name: format!("noise-{i}") };
+        }
+
+        let mut pile = crate::storage::open_pile_strict_as(&path, signer.verifying_key()).unwrap();
+        let collection =
+            crate::collection_names::open(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key())
+                .unwrap();
+        pile.commit(collection, &signer, fragment).unwrap();
+        let (facts, reader) = materialize_collection(&mut pile, &signer).unwrap();
+        let order = latest_index(&facts);
+        let CoverBeliefs {
+            beliefs,
+            unreadable,
+        } = cover_fragments(&reader, &facts, &order, &|_| None).unwrap();
+        assert!(unreadable.is_empty());
+        assert_eq!(beliefs.len(), 1);
+        assert_eq!(beliefs[0].title, "standing");
+        assert_eq!(beliefs[0].revision, rev_id);
+        pile.close().unwrap();
+    }
+
 }
