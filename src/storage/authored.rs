@@ -831,9 +831,10 @@ where
         + Send,
 {
     /// Ensure `collection`'s downstream views after a write, as the node.
-    /// Keyed: Succinct, Rank9 and existing BM25 indexes by keyed ATTACH. Any other attached
-    /// or derived view is reported not maintained, never signed with a
-    /// legacy key (DERIVE has no keyed form).
+    /// Keyed: Succinct, Rank9, existing attribute BM25 indexes, and existing
+    /// LWW/Latest registers by keyed ATTACH. Any other attached or derived
+    /// view (including the unbounded Archive BM25 mapping) is reported not
+    /// maintained, never signed with a legacy key (DERIVE has no keyed form).
     pub fn ensure_downstream(&mut self, collection: Collection<SimpleArchive>) -> Result<()> {
         pollster::block_on(self.ensure_downstream_report(collection)).map(drop)
     }
@@ -845,23 +846,13 @@ where
         &mut self,
         collection: Collection<SimpleArchive>,
     ) -> Result<Vec<String>> {
-        self.ensure_views_report(collection, super::ArchiveSearch::Defer)
-            .await
+        self.ensure_downstream_report(collection).await
     }
 
     /// Keep individual view failures for callers diagnosing an incomplete read.
     pub async fn ensure_downstream_report(
         &mut self,
         collection: Collection<SimpleArchive>,
-    ) -> Result<Vec<String>> {
-        self.ensure_views_report(collection, super::ArchiveSearch::Advance)
-            .await
-    }
-
-    async fn ensure_views_report(
-        &mut self,
-        collection: Collection<SimpleArchive>,
-        archive_search: super::ArchiveSearch,
     ) -> Result<Vec<String>> {
         match self.key {
             NodeKey::Legacy(key) => {
@@ -879,7 +870,6 @@ where
                     collection,
                     &[],
                     node.signer(),
-                    archive_search,
                 )
                 .await?;
                 Ok(report

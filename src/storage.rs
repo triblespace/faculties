@@ -2788,7 +2788,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyed_writes_advance_archive_and_attribute_search_on_one_source() -> Result<()> {
+    fn keyed_writes_advance_attribute_search_and_defer_archive_bm25_on_one_source() -> Result<()> {
         use crate::archive_bm25::{ArchiveBM25View, ArchiveTextBm25Mapping};
         use crate::schemas::blockdag::content_fact;
         use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
@@ -2834,19 +2834,43 @@ mod tests {
                 },
             )?;
             writer.commit(source, entity! { metadata::name: "unrelated" })?;
+            let archive_hex = hex::encode(archive.handle().raw);
             for _ in 0..2 {
-                writer.ensure_downstream(source)?;
+                let not_maintained = runtime.block_on(writer.ensure_downstream_report(source))?;
+                assert!(
+                    not_maintained.iter().any(|entry| entry.contains(&archive_hex)),
+                    "Archive BM25 must stay deferred on foreground writes: {not_maintained:?}"
+                );
                 let snap = writer.store().snapshot()?;
-                for (target, hit, miss) in
-                    [(archive, "juniper", "willow"), (text, "willow", "juniper")]
-                {
-                    let attached = snap.attached(target)?;
-                    assert!(attached.residual().is_empty());
-                    let view = attached.view::<ArchiveBM25View>()?;
-                    let query = view.query()?;
-                    assert_eq!(query.query_multi(&hash_tokens(hit))?.len(), 1);
-                    assert!(query.query_multi(&hash_tokens(miss))?.is_empty());
-                }
+                let text_attached = snap.attached(text)?;
+                assert!(text_attached.residual().is_empty());
+                let text_view = text_attached.view::<ArchiveBM25View>()?;
+                let text_query = text_view.query()?;
+                assert_eq!(text_query.query_multi(&hash_tokens("willow"))?.len(), 1);
+                assert!(text_query.query_multi(&hash_tokens("juniper"))?.is_empty());
+
+                let archive_attached = snap.attached(archive)?;
+                assert!(
+                    !archive_attached.residual().is_empty(),
+                    "foreground ensure_downstream must not synchronously map ArchiveTextBm25Mapping"
+                );
+            }
+
+            // Bounded maintenance / explicit Archive mapping still indexes the deferred Archive commits cleanly.
+            runtime.block_on(
+                writer
+                    .store()
+                    .ensure_attached_keyed_with::<ArchiveTextBm25Mapping>(archive, node.signer()),
+            )?;
+            let snap = writer.store().snapshot()?;
+            for (target, hit, miss) in [(archive, "juniper", "willow"), (text, "willow", "juniper")]
+            {
+                let attached = snap.attached(target)?;
+                assert!(attached.residual().is_empty());
+                let view = attached.view::<ArchiveBM25View>()?;
+                let query = view.query()?;
+                assert_eq!(query.query_multi(&hash_tokens(hit))?.len(), 1);
+                assert!(query.query_multi(&hash_tokens(miss))?.is_empty());
             }
             Ok(())
         })?;
@@ -5616,10 +5640,16 @@ pub struct KeyedUpkeep {
 
 /// [`ensure_downstream`] for a store opened as the typed `signer`, as far as
 /// it goes: attach the Succinct and Rank9 pair to `source` and keyed-attach
-/// the source's current frontier into each and existing BM25 indexes, then report every other
-/// collection attached to or derived from it as not maintained. `seeded`
-/// names collections the caller keyed-attached in this pass. No MERGE is
-/// published and nothing is carried.
+/// the source's current frontier into each, existing attribute BM25 indexes,
+/// and existing LWW/Latest registers, then report every other collection
+/// attached to or derived from it as not maintained. `seeded` names collections
+/// the caller keyed-attached in this pass. No MERGE is published and nothing is
+/// carried.
+///
+/// The Archive text BM25 mapping (`ARCHIVE_TEXT_BM25_MAPPING_V3`) is always
+/// deferred to bounded search and background maintenance, matching legacy
+/// [`FacultiesRealizer`] so foreground writes on a unified workspace never
+/// synchronously map unbounded Archive history.
 pub async fn ensure_downstream_keyed<S>(
     pile: &mut S,
     source: Collection<SimpleArchive>,
@@ -5629,12 +5659,7 @@ pub async fn ensure_downstream_keyed<S>(
 where
     S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + Send,
 {
-    ensure_keyed_views(pile, source, seeded, signer, ArchiveSearch::Advance).await
-}
-
-enum ArchiveSearch {
-    Advance,
-    Defer,
+    ensure_keyed_views(pile, source, seeded, signer).await
 }
 
 async fn ensure_keyed_views<S>(
@@ -5642,7 +5667,6 @@ async fn ensure_keyed_views<S>(
     source: Collection<SimpleArchive>,
     seeded: &[CollectionHandle],
     signer: &Signer,
-    archive_search: ArchiveSearch,
 ) -> Result<KeyedUpkeep>
 where
     S: Store + AsyncBlobStoreAcquire + KeyedAttachStore + Send,
@@ -5662,31 +5686,22 @@ where
         .map_err(|error| anyhow!("list the collections attached to the source: {error}"))?;
     let derived = triblespace::core::collection::derived_from(&snapshot, source.handle())
         .map_err(|error| anyhow!("list the collections derived from the source: {error}"))?;
-    // Advance already-registered BM25, LWW register, and Latest attachments,
-    // matching FacultiesRealizer on the legacy write path so keyed guest and
-    // host writes never leave existing registers behind the source frontier.
+    // Advance already-registered attribute BM25, LWW register, and Latest
+    // attachments, matching FacultiesRealizer on the legacy write path so keyed
+    // guest and host writes never leave existing registers behind the source
+    // frontier while leaving the unbounded Archive BM25 mapping to bounded
+    // search and background maintenance.
     for view in &attached {
         if upkeep.maintained.contains(&view.handle) {
             continue;
         }
         if view.representation == <PortableBM25Blob as MetaDescribe>::id() {
-            let archive = view.algorithm == Some(crate::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3);
-            if archive && matches!(archive_search, ArchiveSearch::Defer) {
+            if view.algorithm == Some(crate::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3) {
                 continue;
             }
             let target = Collection::<PortableBM25Blob>::open(&snapshot, view.handle)
                 .map_err(|error| anyhow!("open the attached BM25 index: {error:?}"))?;
-            // Archive and text attributes share the portable carrier. Their
-            // descriptors select different mappings even on the same source.
-            if archive {
-                pile.ensure_attached_keyed_with::<crate::archive_bm25::ArchiveTextBm25Mapping>(
-                    target, signer,
-                )
-                .await
-                .context("seed the keyed Archive BM25 index")?;
-            } else {
-                seed_attached_keyed(pile, target, signer).await?;
-            }
+            seed_attached_keyed(pile, target, signer).await?;
             upkeep.maintained.push(view.handle);
         } else if view.representation
             == <triblespace::core::collection::lww_register::LwwRegisterBlob as MetaDescribe>::id()
