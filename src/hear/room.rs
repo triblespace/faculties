@@ -341,7 +341,11 @@ impl RoomHearConfig {
 /// VAD, RMS normalization, 24k->16k resampling, and DoA pipeline can be tested
 /// deterministically without a GPU and driven by Voxtral NVFP4 on a Spark.
 pub trait RoomHearBackend {
-    fn process_utterance(&mut self, pcm_16k: &[f32]) -> Result<RoomUtteranceAnalysis>;
+    fn process_utterance(
+        &mut self,
+        pcm_16k: &[f32],
+        bearing: Option<AudioBearing>,
+    ) -> Result<RoomUtteranceAnalysis>;
 }
 
 /// Stateful single-microphone room listener over 24 kHz Soma frames.
@@ -550,7 +554,7 @@ impl<B: RoomHearBackend> RoomListener<B> {
             return Ok(None);
         }
 
-        let analysis = self.backend.process_utterance(&pcm_16k)?;
+        let analysis = self.backend.process_utterance(&pcm_16k, bearing)?;
         Ok(Some(RoomUtterance {
             utc_ms: now_ms()?,
             start_s: seg.start_s,
@@ -585,13 +589,15 @@ fn frame_rms(samples: &[f32]) -> f32 {
 
 #[cfg(feature = "discord-hearing")]
 pub mod voxtral_room {
-    use super::{RoomHearBackend, RoomSpeakerLabel, RoomSubTurn, RoomUtteranceAnalysis};
+    use super::{
+        AudioBearing, RoomHearBackend, RoomSpeakerLabel, RoomSubTurn, RoomUtteranceAnalysis,
+    };
     use crate::discord::SpeakerAttribution;
     use crate::voice::{LoadedSpeakerBank, Voice, VOICEPRINT_FORMAT_VP03};
     use anyhow::{bail, ensure, Context, Result};
     use mary::models::voxtral::voiceprint::{
         AttributionConfig, DiarizerConfig, GuestClusterStats, OnlineRoomDiarizer, RoomSpeaker,
-        DEFAULT_ACTIVE_REL_RMS,
+        VoiceprintCalibration, DEFAULT_ACTIVE_REL_RMS,
     };
     use std::borrow::Borrow;
     use std::sync::{Arc, Mutex};
@@ -723,8 +729,8 @@ pub mod voxtral_room {
         }
 
         /// Promote an anonymous room guest cluster into a persistent `VP03`
-        /// speaker voiceprint in the `Voice` collection for `person`, then
-        /// retire the guest cluster so subsequent speech matches `Known(person)`.
+        /// speaker voiceprint in the `Voice` collection for `person` using an
+        /// explicit `min_score`, then retire the guest cluster.
         pub fn promote_guest_to_person(
             &mut self,
             guest_id: u32,
@@ -749,6 +755,37 @@ pub mod voxtral_room {
             Ok(id)
         }
 
+        /// Promote an anonymous room guest cluster into a persistent `VP03`
+        /// speaker voiceprint using strict out-of-sample `min_score` calibration
+        /// (`OnlineRoomDiarizer::promote_guest_to_voiceprint_calibrated`), then
+        /// retire the guest cluster so subsequent speech matches `Known(person)`.
+        pub fn promote_guest_to_person_calibrated(
+            &mut self,
+            guest_id: u32,
+            person: Id,
+            extra_bg_clips: &[(&[f32], usize, Option<&[bool]>)],
+            pos_quantile: f32,
+        ) -> Result<(Id, VoiceprintCalibration)> {
+            let diarizer = self
+                .diarizer
+                .as_mut()
+                .context("no room guest clusters have been observed yet")?;
+            let (vp, cal) = diarizer.promote_guest_to_voiceprint_calibrated(
+                guest_id,
+                extra_bg_clips,
+                pos_quantile,
+            )?;
+            let bytes = vp.to_le_bytes();
+            let id = Voice::with_storage(self.storage.clone()).enroll_voiceprint(
+                person,
+                bytes,
+                f64::from(cal.min_score),
+                VOICEPRINT_FORMAT_VP03,
+            )?;
+            let _ = diarizer.retire_guest(guest_id);
+            Ok((id, cal))
+        }
+
         /// Attribute one utterance's `Vox_L16` frames: known-first via
         /// `LoadedSpeakerBank`, anonymous online guest clustering via
         /// `OnlineRoomDiarizer`, and sliding-window sub-turn splitting on long
@@ -758,8 +795,24 @@ pub mod voxtral_room {
             frames: &mary::hear::ProsodyFrames,
             frame_rms: &[f32],
         ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+            self.attribute_and_diarize_with_bearing(frames, frame_rms, None)
+        }
+
+        /// Like [`Self::attribute_and_diarize`], forwarding an optional acoustic
+        /// direction-of-arrival bearing into [`OnlineRoomDiarizer::assign_clip_with_bearing`].
+        pub fn attribute_and_diarize_with_bearing(
+            &mut self,
+            frames: &mary::hear::ProsodyFrames,
+            frame_rms: &[f32],
+            bearing: Option<AudioBearing>,
+        ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
             let bank = self.current_speaker_bank();
-            self.attribute_and_diarize_with_bank(frames, frame_rms, bank.as_deref())
+            self.attribute_and_diarize_with_bank_and_bearing(
+                frames,
+                frame_rms,
+                bank.as_deref(),
+                bearing,
+            )
         }
 
         /// Attribute and diarize frames against an explicit [`LoadedSpeakerBank`]
@@ -769,6 +822,18 @@ pub mod voxtral_room {
             frames: &mary::hear::ProsodyFrames,
             frame_rms: &[f32],
             bank: Option<&LoadedSpeakerBank>,
+        ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+            self.attribute_and_diarize_with_bank_and_bearing(frames, frame_rms, bank, None)
+        }
+
+        /// Attribute and diarize frames against an explicit [`LoadedSpeakerBank`]
+        /// snapshot with optional direction-of-arrival fusion.
+        pub fn attribute_and_diarize_with_bank_and_bearing(
+            &mut self,
+            frames: &mary::hear::ProsodyFrames,
+            frame_rms: &[f32],
+            bank: Option<&LoadedSpeakerBank>,
+            bearing: Option<AudioBearing>,
         ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
             if frames.count == 0 || frames.dim == 0 {
                 return Ok((
@@ -818,7 +883,7 @@ pub mod voxtral_room {
                 }
             }
 
-            let label = self.assign_single_clip(frames, &active, bank)?;
+            let label = self.assign_single_clip(frames, &active, bank, bearing)?;
             let sub_turn = RoomSubTurn {
                 start_s: 0.0,
                 end_s: frames.count as f64 * FRAME_STEP_S,
@@ -856,6 +921,7 @@ pub mod voxtral_room {
             frames: &mary::hear::ProsodyFrames,
             active: &[bool],
             bank: Option<&LoadedSpeakerBank>,
+            bearing: Option<AudioBearing>,
         ) -> Result<RoomSpeakerLabel> {
             if let Some(b) = bank {
                 if let SpeakerAttribution::Identified {
@@ -875,7 +941,14 @@ pub mod voxtral_room {
             }
             let settled = bank.and_then(|b| b.settled_bank());
             let diarizer = self.diarizer.as_mut().expect("diarizer initialized");
-            let asgn = diarizer.assign_clip(&frames.frames, frames.count, Some(active), settled)?;
+            let bearing_rad = bearing.map(|b| b.angle_radians);
+            let asgn = diarizer.assign_clip_with_bearing(
+                &frames.frames,
+                frames.count,
+                Some(active),
+                settled,
+                bearing_rad,
+            )?;
             Ok(map_room_speaker(
                 asgn.speaker,
                 asgn.score,
@@ -1057,7 +1130,11 @@ pub mod voxtral_room {
     }
 
     impl<E: Borrow<mary::hear::Ears>> RoomHearBackend for VoxtralRoomBackend<E> {
-        fn process_utterance(&mut self, pcm_16k: &[f32]) -> Result<RoomUtteranceAnalysis> {
+        fn process_utterance(
+            &mut self,
+            pcm_16k: &[f32],
+            bearing: Option<AudioBearing>,
+        ) -> Result<RoomUtteranceAnalysis> {
             if pcm_16k.is_empty() {
                 bail!("room utterance PCM cannot be empty");
             }
@@ -1111,7 +1188,9 @@ pub mod voxtral_room {
                 count: prosody_count,
                 dim: prosody_dim,
             };
-            let (speaker, sub_turns) = self.engine.attribute_and_diarize(&pf, &frame_rms)?;
+            let (speaker, sub_turns) =
+                self.engine
+                    .attribute_and_diarize_with_bearing(&pf, &frame_rms, bearing)?;
             Ok(RoomUtteranceAnalysis {
                 text: text.trim().to_owned(),
                 speaker,
@@ -1211,12 +1290,18 @@ mod tests {
     struct CountingMockBackend {
         calls: usize,
         observed_rms: Vec<f32>,
+        received_bearings: Vec<Option<AudioBearing>>,
     }
 
     impl RoomHearBackend for CountingMockBackend {
-        fn process_utterance(&mut self, pcm_16k: &[f32]) -> Result<RoomUtteranceAnalysis> {
+        fn process_utterance(
+            &mut self,
+            pcm_16k: &[f32],
+            bearing: Option<AudioBearing>,
+        ) -> Result<RoomUtteranceAnalysis> {
             self.calls += 1;
             self.observed_rms.push(frame_rms(pcm_16k));
+            self.received_bearings.push(bearing);
             Ok(RoomUtteranceAnalysis {
                 text: format!("utterance-{}", self.calls),
                 speaker: RoomSpeakerLabel::Guest {
@@ -1361,6 +1446,7 @@ mod tests {
         let backend = CountingMockBackend {
             calls: 0,
             observed_rms: Vec::new(),
+            received_bearings: Vec::new(),
         };
         let cfg = RoomHearConfig {
             direction_poll_frames: 1,
@@ -1564,13 +1650,19 @@ mod tests {
                 sub_turns[1]
             );
 
-            // 5. Promote Guest 1 -> Beta in Voice collection -> retires Guest 1 -> next utterance is Known(Beta)!
+            // 5. Promote Guest 1 -> Beta via OOF-calibrated VP03 -> retires Guest 1 -> next utterance is Known(Beta)!
             let stats = engine.guest_stats();
             assert!(stats.iter().any(|s| s.guest_id == 1 && s.promotable));
-            let enrolled_id = engine
-                .promote_guest_to_person(1, beta, 0.20, &[(a_train.as_slice(), 24, None)])
-                .expect("promote Guest 1 to Beta");
+            let (enrolled_id, cal) = engine
+                .promote_guest_to_person_calibrated(
+                    1,
+                    beta,
+                    &[(a_train.as_slice(), 24, None)],
+                    0.10,
+                )
+                .expect("promote Guest 1 to Beta with OOF calibration");
             assert_ne!(enrolled_id, beta);
+            assert!(cal.min_score.is_finite());
             assert!(
                 !engine.guest_stats().iter().any(|s| s.guest_id == 1),
                 "Guest 1 must be retired after promotion"
@@ -1579,8 +1671,31 @@ mod tests {
             let (spk_b_after, _) = engine.attribute_and_diarize(&pf_b1, &rms12).unwrap();
             assert!(
                 matches!(spk_b_after, RoomSpeakerLabel::Known { person, ref label, .. } if person == beta && label == "Beta"),
-                "expected live hot-reloaded Known(Beta) immediately after promotion, got {spk_b_after:?}"
+                "expected live hot-reloaded Known(Beta) immediately after calibrated promotion, got {spk_b_after:?}"
             );
+
+            // 6. Verify bearing forwarding tracks guest seat angles on Guest 2.
+            let left_seat = AudioBearing {
+                angle_radians: 0.45,
+                yaw_radians: FRAC_PI_2 - 0.45,
+                front_back_ambiguous: true,
+                samples: 3,
+                read_unix_s: 1234.0,
+            };
+            let (spk_c_bearing, _) = engine
+                .attribute_and_diarize_with_bearing(&pf_c, &rms12, Some(left_seat))
+                .unwrap();
+            assert!(
+                matches!(spk_c_bearing, RoomSpeakerLabel::Guest { guest_id: 2, .. }),
+                "expected Guest 2 with bearing, got {spk_c_bearing:?}"
+            );
+            let g2 = engine
+                .guest_stats()
+                .into_iter()
+                .find(|g| g.guest_id == 2)
+                .expect("Guest 2 stats");
+            assert_eq!(g2.bearing_count, 1);
+            assert!((g2.mean_bearing_rad.unwrap() - 0.45).abs() < 1e-3);
         }
 
         #[test]
