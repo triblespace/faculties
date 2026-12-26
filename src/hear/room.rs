@@ -1,0 +1,1699 @@
+//! Single-stream far-field room hearing over Soma capture and direction-of-arrival.
+//!
+//! Bridges the robot's single room microphone (`soma_client::SomaCapture` at
+//! 24 kHz mono) and optional microphone-array direction reading
+//! (`soma_client::audio_direction`) into far-field utterance segmentation
+//! (`VadConfig::room_far_field`), soft-limited loudness normalization
+//! (`normalize_room_segment_rms`), anti-aliased 24 kHz -> 16 kHz resampling,
+//! and (under `discord-hearing`) single-pass Voxtral transcription with live
+//! enrolled-speaker attribution (`LoadedSpeakerBank`), zero-enrollment guest
+//! diarization (`OnlineRoomDiarizer`), back-to-back sub-turn splitting, and
+//! live guest-to-voiceprint promotion.
+
+use super::operations::{now_ms, CAPTURE_RATE, HEAR_RATE};
+use super::segmenter::{
+    normalize_room_segment_rms, Segment, Segmenter, VadConfig, ROOM_MAX_GAIN_DB, ROOM_TARGET_RMS,
+};
+use anyhow::{ensure, Context, Result};
+use std::f32::consts::{FRAC_PI_2, PI};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use triblespace::prelude::Id;
+
+/// Exact 3:2 rational polyphase Kaiser-windowed sinc anti-aliasing resampler
+/// from Soma's 24 kHz capture clock to Voxtral's 16 kHz hearing clock.
+///
+/// Output length is `(samples_24k.len() * 2) / 3`, so one 80 ms Soma capture
+/// frame (`1,920` samples at 24 kHz) maps to exactly one 80 ms Voxtral encoder
+/// frame (`1,280` samples at 16 kHz).
+pub fn resample_24k_to_16k(samples_24k: &[f32]) -> Vec<f32> {
+    if samples_24k.len() < 2 {
+        return Vec::new();
+    }
+    const HALF: isize = 16;
+    const BETA: f64 = 6.5;
+    // Cutoff at 0.30 * 24 kHz = 7.2 kHz (< 8 kHz Nyquist of 16 kHz).
+    const FC: f64 = 0.30;
+
+    let even_taps = kaiser_sinc_phase(0.0, HALF, FC, BETA);
+    let odd_taps = kaiser_sinc_phase(0.5, HALF, FC, BETA);
+
+    let n_in = samples_24k.len();
+    let n_out = ((n_in as u64 * 2) / 3) as usize;
+    let max_idx = (n_in - 1) as isize;
+    let mut out = Vec::with_capacity(n_out);
+
+    for m in 0..n_out {
+        let pair = (m / 2) as isize;
+        let is_odd = (m & 1) == 1;
+        let center = if is_odd { 3 * pair + 1 } else { 3 * pair };
+        let taps = if is_odd { &odd_taps } else { &even_taps };
+        let mut acc = 0.0f64;
+        for (k, &w) in taps.iter().enumerate() {
+            let offset = k as isize - HALF;
+            let idx = (center + offset).clamp(0, max_idx) as usize;
+            acc += f64::from(samples_24k[idx]) * w;
+        }
+        out.push(acc as f32);
+    }
+    out
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let half_x = 0.5 * x;
+    let sq = half_x * half_x;
+    for k in 1..=25 {
+        term *= sq / ((k * k) as f64);
+        sum += term;
+        if term < 1e-15 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+fn kaiser_sinc_phase(frac: f64, half: isize, fc: f64, beta: f64) -> Vec<f64> {
+    let denom = bessel_i0(beta);
+    let half_f = half as f64;
+    let len = (2 * half + 1) as usize;
+    let mut taps = Vec::with_capacity(len);
+    let mut sum = 0.0f64;
+    for k in 0..len {
+        let j = k as isize - half;
+        let d = (j as f64) - frac;
+        let r = d / half_f;
+        let win = if r.abs() >= 1.0 {
+            0.0
+        } else {
+            bessel_i0(beta * (1.0 - r * r).sqrt()) / denom
+        };
+        let sinc = if d.abs() < 1e-12 {
+            1.0
+        } else {
+            let arg = std::f64::consts::PI * 2.0 * fc * d;
+            arg.sin() / arg
+        };
+        let w = 2.0 * fc * sinc * win;
+        taps.push(w);
+        sum += w;
+    }
+    if sum.abs() > 1e-12 {
+        for w in &mut taps {
+            *w /= sum;
+        }
+    }
+    taps
+}
+
+/// Aggregated acoustic direction-of-arrival estimate for one utterance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioBearing {
+    /// Array-relative angle in `[0, PI]` (`0` = robot left, `PI/2` = front/back,
+    /// `PI` = robot right), matching `soma_client::audio_direction::Reading`.
+    pub angle_radians: f32,
+    /// Right-handed head-relative yaw in `[-PI/2, +PI/2]` (`+` = robot left,
+    /// `-` = robot right, `0` = straight ahead/behind).
+    pub yaw_radians: f32,
+    /// True for a linear microphone array (Reachy Mini XVF3800) which cannot
+    /// disambiguate front from back along the arc without visual or head-turn cues.
+    pub front_back_ambiguous: bool,
+    /// Number of active-speech direction samples combined into this estimate.
+    pub samples: usize,
+    /// Latest Soma wall-clock Unix timestamp (seconds) among combined samples.
+    pub read_unix_s: f64,
+}
+
+impl AudioBearing {
+    /// Human-readable directional cue in degrees relative to straight ahead.
+    pub fn format_short(&self) -> String {
+        let deg = self.yaw_radians.to_degrees();
+        if deg.abs() < 5.0 {
+            "~0° center".to_owned()
+        } else if deg > 0.0 {
+            format!("~+{:.0}° left", deg)
+        } else {
+            format!("~{:.0}° right", deg)
+        }
+    }
+}
+
+/// Accumulates active-speech direction readings during one VAD segment.
+///
+/// Strictly ignores readings with `speech_detected == false` (which the XVF3800
+/// firmware reports as a stale held angle) and non-finite values.
+#[derive(Clone, Debug, Default)]
+pub struct BearingAccumulator {
+    sum_cos: f64,
+    sum_sin: f64,
+    samples: usize,
+    last_unix_s: f64,
+}
+
+impl BearingAccumulator {
+    pub fn observe(&mut self, reading: soma_client::audio_direction::Reading) {
+        if !reading.speech_detected || !reading.angle_radians.is_finite() {
+            return;
+        }
+        let clamped = f64::from(reading.angle_radians.clamp(0.0, PI));
+        self.sum_cos += clamped.cos();
+        self.sum_sin += clamped.sin();
+        self.samples += 1;
+        if reading.read_unix_s.is_finite() {
+            self.last_unix_s = reading.read_unix_s;
+        }
+    }
+
+    pub fn take_finished(&mut self) -> Option<AudioBearing> {
+        let out = self.finish();
+        self.reset();
+        out
+    }
+
+    pub fn finish(&self) -> Option<AudioBearing> {
+        if self.samples == 0 {
+            return None;
+        }
+        let norm = (self.sum_cos * self.sum_cos + self.sum_sin * self.sum_sin).sqrt();
+        if norm < 1e-9 {
+            return None;
+        }
+        let angle = (self.sum_sin.atan2(self.sum_cos) as f32).clamp(0.0, PI);
+        Some(AudioBearing {
+            angle_radians: angle,
+            yaw_radians: FRAC_PI_2 - angle,
+            front_back_ambiguous: true,
+            samples: self.samples,
+            read_unix_s: self.last_unix_s,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.sum_cos = 0.0;
+        self.sum_sin = 0.0;
+        self.samples = 0;
+        self.last_unix_s = 0.0;
+    }
+}
+
+/// Speaker identity attributed to a room utterance or sub-turn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomSpeakerLabel {
+    Known {
+        person: Id,
+        label: String,
+        score: f64,
+        margin: Option<f64>,
+    },
+    Guest {
+        guest_id: u32,
+        score: f32,
+        is_new_guest: bool,
+    },
+    Unattributed {
+        reason: String,
+    },
+}
+
+impl RoomSpeakerLabel {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Known { label, .. } => label.clone(),
+            Self::Guest { guest_id, .. } => format!("Guest {guest_id}"),
+            Self::Unattributed { .. } => "Unknown".to_owned(),
+        }
+    }
+
+    pub fn same_speaker_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Known { person: a, .. }, Self::Known { person: b, .. }) => a == b,
+            (Self::Guest { guest_id: a, .. }, Self::Guest { guest_id: b, .. }) => a == b,
+            (Self::Unattributed { .. }, Self::Unattributed { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+/// One speaker-attributed sub-turn inside a longer room VAD segment (for example
+/// when two people speak back-to-back without an 800 ms pause between them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomSubTurn {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub speaker: RoomSpeakerLabel,
+    pub frames: usize,
+}
+
+/// Output of one room backend analysis pass on a normalized 16 kHz utterance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomUtteranceAnalysis {
+    pub text: String,
+    pub speaker: RoomSpeakerLabel,
+    pub sub_turns: Vec<RoomSubTurn>,
+}
+
+/// One completed, normalized, speaker-attributed room utterance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomUtterance {
+    pub utc_ms: u64,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub dur_s: f64,
+    pub text: String,
+    pub speaker: RoomSpeakerLabel,
+    pub sub_turns: Vec<RoomSubTurn>,
+    pub bearing: Option<AudioBearing>,
+    pub input_rms: f32,
+    pub normalized_rms: f32,
+    pub pcm_16k: Vec<f32>,
+}
+
+impl RoomUtterance {
+    /// Compact human- and resident-readable transcript line with speaker,
+    /// multi-speaker sub-turn switch cue (if any), and acoustic bearing.
+    pub fn format_line(&self) -> String {
+        let who = if self.sub_turns.len() > 1 {
+            self.sub_turns
+                .iter()
+                .map(|t| t.speaker.display_name())
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        } else {
+            self.speaker.display_name()
+        };
+        match self.bearing {
+            Some(b) => format!("[{who} | {}] {}", b.format_short(), self.text.trim()),
+            None => format!("[{who}] {}", self.text.trim()),
+        }
+    }
+}
+
+/// Configuration for [`RoomListener`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomHearConfig {
+    /// Use the far-field room VAD profile (`-55 dBFS` floor, `+8.9 dB` ratio)
+    /// rather than close-mic default (`-42 dBFS`). Default: `true`.
+    pub far_field_vad: bool,
+    /// Optional silence duration override (ms) to close an utterance.
+    pub end_silence_ms: Option<usize>,
+    /// Target RMS for soft-limited per-segment loudness normalization.
+    pub normalize_target_rms: f32,
+    /// Maximum linear gain (dB) applied to quiet far-field speech.
+    pub normalize_max_gain_db: f32,
+    /// Drop segments shorter than this duration (seconds) before inference.
+    pub min_dur_s: f64,
+    /// Poll Soma's `/audio/direction` at most once every N 80 ms active frames.
+    pub direction_poll_frames: usize,
+    /// Whether to poll `/audio/direction` when running [`RoomListener::run_soma_stream`].
+    pub poll_direction: bool,
+}
+
+impl Default for RoomHearConfig {
+    fn default() -> Self {
+        Self {
+            far_field_vad: true,
+            end_silence_ms: None,
+            normalize_target_rms: ROOM_TARGET_RMS,
+            normalize_max_gain_db: ROOM_MAX_GAIN_DB,
+            min_dur_s: 0.25,
+            direction_poll_frames: 3,
+            poll_direction: true,
+        }
+    }
+}
+
+impl RoomHearConfig {
+    fn vad_config(&self) -> VadConfig {
+        let base = if self.far_field_vad {
+            VadConfig::room_far_field()
+        } else {
+            VadConfig::default()
+        };
+        match self.end_silence_ms {
+            Some(ms) => base.with_end_silence_ms(ms),
+            None => base,
+        }
+    }
+}
+
+/// Injectable room speech + attribution backend so the Soma capture, far-field
+/// VAD, RMS normalization, 24k->16k resampling, and DoA pipeline can be tested
+/// deterministically without a GPU and driven by Voxtral NVFP4 on a Spark.
+pub trait RoomHearBackend {
+    fn process_utterance(&mut self, pcm_16k: &[f32]) -> Result<RoomUtteranceAnalysis>;
+}
+
+/// Stateful single-microphone room listener over 24 kHz Soma frames.
+pub struct RoomListener<B> {
+    cfg: RoomHearConfig,
+    segmenter: Segmenter,
+    bearing: BearingAccumulator,
+    active_frames_in_burst: usize,
+    backend: B,
+}
+
+impl<B: RoomHearBackend> RoomListener<B> {
+    pub fn new(cfg: RoomHearConfig, backend: B) -> Result<Self> {
+        ensure!(
+            cfg.min_dur_s.is_finite() && cfg.min_dur_s >= 0.0,
+            "min_dur_s must be finite and nonnegative"
+        );
+        ensure!(
+            cfg.normalize_target_rms.is_finite() && cfg.normalize_target_rms > 0.0,
+            "normalize_target_rms must be finite and positive"
+        );
+        ensure!(
+            cfg.normalize_max_gain_db.is_finite() && cfg.normalize_max_gain_db >= 0.0,
+            "normalize_max_gain_db must be finite and nonnegative"
+        );
+        let segmenter = Segmenter::new(CAPTURE_RATE, cfg.vad_config());
+        Ok(Self {
+            cfg,
+            segmenter,
+            bearing: BearingAccumulator::default(),
+            active_frames_in_burst: 0,
+            backend,
+        })
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// True while the far-field segmenter is currently inside an open speech segment.
+    pub fn in_speech(&self) -> bool {
+        self.segmenter.captured().is_some()
+    }
+
+    /// Feed one 24 kHz mono PCM frame (and optional concurrent direction reading)
+    /// into the far-field room pipeline, returning any completed utterances.
+    pub fn push_frame(
+        &mut self,
+        samples_24k: &[f32],
+        direction: Option<soma_client::audio_direction::Reading>,
+    ) -> Result<Vec<RoomUtterance>> {
+        let mut completed: Vec<(Segment, Option<AudioBearing>)> = Vec::new();
+        let bearing = &mut self.bearing;
+        let active_frames = &mut self.active_frames_in_burst;
+        self.segmenter.push(samples_24k, &mut |seg| {
+            completed.push((seg, bearing.take_finished()));
+            *active_frames = 0;
+        });
+
+        if self.segmenter.captured().is_some() {
+            if let Some(reading) = direction {
+                self.bearing.observe(reading);
+            }
+            self.active_frames_in_burst += 1;
+        } else {
+            self.bearing.reset();
+            self.active_frames_in_burst = 0;
+        }
+
+        let mut out = Vec::with_capacity(completed.len());
+        for (seg, seg_bearing) in completed {
+            if let Some(utt) = self.finalize_segment(seg, seg_bearing)? {
+                out.push(utt);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Flush any trailing open speech segment when the stream ends.
+    pub fn flush(&mut self) -> Result<Vec<RoomUtterance>> {
+        let mut completed: Vec<(Segment, Option<AudioBearing>)> = Vec::new();
+        let bearing = &mut self.bearing;
+        let active_frames = &mut self.active_frames_in_burst;
+        self.segmenter.flush(&mut |seg| {
+            completed.push((seg, bearing.take_finished()));
+            *active_frames = 0;
+        });
+        self.bearing.reset();
+        self.active_frames_in_burst = 0;
+
+        let mut out = Vec::with_capacity(completed.len());
+        for (seg, seg_bearing) in completed {
+            if let Some(utt) = self.finalize_segment(seg, seg_bearing)? {
+                out.push(utt);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stream live 24 kHz framed PCM from a Soma HTTP endpoint (`soma_base`),
+    /// polling `/audio/direction` fail-soft during active speech and invoking
+    /// `on_utterance` for every completed room utterance until EOF, `stop`, or
+    /// `max_utterances` is reached.
+    pub fn run_soma_stream(
+        &mut self,
+        soma_base: &str,
+        max_utterances: Option<usize>,
+        stop: &AtomicBool,
+        mut on_utterance: impl FnMut(RoomUtterance) -> Result<()>,
+    ) -> Result<usize> {
+        let mut capture = soma_client::SomaCapture::open(soma_base)
+            .with_context(|| format!("open Soma room capture at {soma_base}"))?;
+        let dir_client = if self.cfg.poll_direction {
+            Some(
+                reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_millis(250))
+                    .timeout(Duration::from_millis(250))
+                    .no_proxy()
+                    .build()
+                    .context("build Soma direction HTTP client")?,
+            )
+        } else {
+            None
+        };
+        let poll_every = self.cfg.direction_poll_frames.max(1);
+        let mut emitted = 0usize;
+
+        while !stop.load(Ordering::Relaxed) {
+            if max_utterances.is_some_and(|limit| emitted >= limit) {
+                break;
+            }
+            let frame = match capture.next_frame() {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let msg = format!("{error:#}");
+                    if msg.contains("ended between frames") {
+                        break;
+                    }
+                    return Err(error).context("read Soma room capture frame");
+                }
+            };
+
+            let should_poll = dir_client.is_some()
+                && (self.in_speech() || frame_rms(&frame.samples) >= 0.0018)
+                && (self.active_frames_in_burst == 0
+                    || self.active_frames_in_burst % poll_every == 0);
+            let reading = if should_poll {
+                dir_client
+                    .as_ref()
+                    .and_then(|c| soma_client::audio_direction::read(c, soma_base).ok())
+                    .flatten()
+            } else {
+                None
+            };
+
+            let utterances = self.push_frame(&frame.samples, reading)?;
+            for utt in utterances {
+                on_utterance(utt)?;
+                emitted += 1;
+                if max_utterances.is_some_and(|limit| emitted >= limit) {
+                    return Ok(emitted);
+                }
+            }
+        }
+
+        if !max_utterances.is_some_and(|limit| emitted >= limit) {
+            for utt in self.flush()? {
+                on_utterance(utt)?;
+                emitted += 1;
+                if max_utterances.is_some_and(|limit| emitted >= limit) {
+                    break;
+                }
+            }
+        }
+        Ok(emitted)
+    }
+
+    fn finalize_segment(
+        &mut self,
+        seg: Segment,
+        bearing: Option<AudioBearing>,
+    ) -> Result<Option<RoomUtterance>> {
+        let dur_s = seg.dur_s();
+        if dur_s < self.cfg.min_dur_s || seg.samples.is_empty() {
+            return Ok(None);
+        }
+        let input_rms = frame_rms(&seg.samples);
+        let normalized_24k = normalize_room_segment_rms(
+            &seg.samples,
+            self.cfg.normalize_target_rms,
+            self.cfg.normalize_max_gain_db,
+        );
+        let normalized_rms = frame_rms(&normalized_24k);
+        let pcm_16k = if seg.rate == HEAR_RATE {
+            normalized_24k
+        } else if seg.rate == CAPTURE_RATE {
+            resample_24k_to_16k(&normalized_24k)
+        } else {
+            anyhow::bail!("unsupported room capture sample rate {}", seg.rate);
+        };
+        if pcm_16k.is_empty() {
+            return Ok(None);
+        }
+
+        let analysis = self.backend.process_utterance(&pcm_16k)?;
+        Ok(Some(RoomUtterance {
+            utc_ms: now_ms()?,
+            start_s: seg.start_s,
+            end_s: seg.end_s,
+            dur_s,
+            text: analysis.text,
+            speaker: analysis.speaker,
+            sub_turns: analysis.sub_turns,
+            bearing,
+            input_rms,
+            normalized_rms,
+            pcm_16k,
+        }))
+    }
+}
+
+fn frame_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mean_sq = samples
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / samples.len() as f64;
+    mean_sq.sqrt() as f32
+}
+
+// ---------------------------------------------------------------------------
+// Voxtral Realtime + LoadedSpeakerBank + OnlineRoomDiarizer backend
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "discord-hearing")]
+pub mod voxtral_room {
+    use super::{RoomHearBackend, RoomSpeakerLabel, RoomSubTurn, RoomUtteranceAnalysis};
+    use crate::discord::SpeakerAttribution;
+    use crate::voice::{LoadedSpeakerBank, Voice, VOICEPRINT_FORMAT_VP03};
+    use anyhow::{bail, ensure, Context, Result};
+    use mary::models::voxtral::voiceprint::{
+        AttributionConfig, DiarizerConfig, GuestClusterStats, OnlineRoomDiarizer, RoomSpeaker,
+        DEFAULT_ACTIVE_REL_RMS,
+    };
+    use std::borrow::Borrow;
+    use std::sync::{Arc, Mutex};
+    use triblespace::prelude::Id;
+
+    /// Voxtral default streaming delay (ms).
+    const DELAY_MS: usize = 480;
+    /// 80 ms Voxtral encoder frame length at 16 kHz.
+    const SAMPLES_PER_FRAME: usize = 1_280;
+    /// Frame step in seconds (80 ms).
+    const FRAME_STEP_S: f64 = 0.080;
+    /// Minimum segment length in 80 ms frames (1.6 s) before running sliding
+    /// sub-turn diarization to detect back-to-back speaker changes inside one
+    /// continuous VAD window.
+    pub const DEFAULT_MIN_SUBTURN_FRAMES: usize = 20;
+
+    /// Compute active-speech frame mask from per-80ms-frame RMS values,
+    /// matching `mary::models::voxtral::voiceprint::active_frame_mask`.
+    pub fn active_mask_from_rms(rms: &[f32], n_frames: usize) -> Vec<bool> {
+        if n_frames == 0 {
+            return Vec::new();
+        }
+        if rms.is_empty() {
+            return vec![true; n_frames];
+        }
+        let mean_sq = rms
+            .iter()
+            .take(n_frames)
+            .map(|&r| f64::from(r) * f64::from(r))
+            .sum::<f64>()
+            / n_frames as f64;
+        let clip_rms = (mean_sq.sqrt() as f32).max(1e-8);
+        let cutoff = DEFAULT_ACTIVE_REL_RMS * clip_rms;
+        let mut mask: Vec<bool> = (0..n_frames)
+            .map(|idx| rms.get(idx).copied().unwrap_or(0.0) >= cutoff)
+            .collect();
+        if !mask.iter().any(|&a| a) {
+            mask.fill(true);
+        }
+        mask
+    }
+
+    /// Per-80ms-frame RMS values for a 16 kHz mono utterance.
+    pub fn per_frame_rms_16k(pcm_16k: &[f32]) -> Vec<f32> {
+        pcm_16k
+            .chunks(SAMPLES_PER_FRAME)
+            .map(super::frame_rms)
+            .collect()
+    }
+
+    /// Pure CPU attribution + zero-enrollment guest diarization engine backed by
+    /// the live `Voice` collection in `Storage`.
+    ///
+    /// Decoupled from GPU `mary::hear::Ears` so live bank hot-reload, open-world
+    /// concurrent voiceprints, guest clustering, sub-turn splitting, and
+    /// `promote_guest_to_person` can be tested directly against real piles.
+    pub struct VoxtralRoomDiarizerEngine {
+        storage: crate::storage::Storage,
+        diarizer_cfg: DiarizerConfig,
+        attribution_cfg: AttributionConfig,
+        min_subturn_frames: usize,
+        diarizer: Option<OnlineRoomDiarizer>,
+        last_bank_count: Mutex<Option<usize>>,
+    }
+
+    impl VoxtralRoomDiarizerEngine {
+        pub fn new(
+            storage: crate::storage::Storage,
+            diarizer_cfg: DiarizerConfig,
+            attribution_cfg: AttributionConfig,
+        ) -> Self {
+            Self {
+                storage,
+                diarizer_cfg,
+                attribution_cfg,
+                min_subturn_frames: DEFAULT_MIN_SUBTURN_FRAMES,
+                diarizer: None,
+                last_bank_count: Mutex::new(None),
+            }
+        }
+
+        pub fn with_min_subturn_frames(mut self, frames: usize) -> Self {
+            self.min_subturn_frames = frames.max(1);
+            self
+        }
+
+        /// Query the active enrolled `LoadedSpeakerBank` directly from `Storage`
+        /// (stored-only Rank9 + residual), so enrollments and retirements take
+        /// effect immediately on the next utterance without restarting.
+        pub fn current_speaker_bank(&self) -> Option<Arc<LoadedSpeakerBank>> {
+            let mut last = self
+                .last_bank_count
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match Voice::with_storage(self.storage.clone()).load_speaker_bank() {
+                Ok(noted) => {
+                    let count = noted.value.len();
+                    if *last != Some(count) {
+                        for note in &noted.notes {
+                            eprintln!("[hear::room] speaker bank note: {note}");
+                        }
+                        *last = Some(count);
+                    }
+                    (count > 0).then(|| Arc::new(noted.value))
+                }
+                Err(error) => {
+                    if *last != Some(0) {
+                        eprintln!(
+                            "[hear::room] speaker bank unavailable (falling back to guest clustering): {error:#}"
+                        );
+                        *last = Some(0);
+                    }
+                    None
+                }
+            }
+        }
+
+        pub fn guest_stats(&self) -> Vec<GuestClusterStats> {
+            self.diarizer
+                .as_ref()
+                .map(|d| d.guest_stats())
+                .unwrap_or_default()
+        }
+
+        pub fn retire_guest(&mut self, guest_id: u32) -> bool {
+            self.diarizer
+                .as_mut()
+                .is_some_and(|d| d.retire_guest(guest_id))
+        }
+
+        /// Promote an anonymous room guest cluster into a persistent `VP03`
+        /// speaker voiceprint in the `Voice` collection for `person`, then
+        /// retire the guest cluster so subsequent speech matches `Known(person)`.
+        pub fn promote_guest_to_person(
+            &mut self,
+            guest_id: u32,
+            person: Id,
+            min_score: f32,
+            extra_bg_clips: &[(&[f32], usize, Option<&[bool]>)],
+        ) -> Result<Id> {
+            ensure!(min_score.is_finite(), "min_score must be finite");
+            let diarizer = self
+                .diarizer
+                .as_mut()
+                .context("no room guest clusters have been observed yet")?;
+            let vp = diarizer.promote_guest_to_voiceprint(guest_id, extra_bg_clips)?;
+            let bytes = vp.to_le_bytes();
+            let id = Voice::with_storage(self.storage.clone()).enroll_voiceprint(
+                person,
+                bytes,
+                f64::from(min_score),
+                VOICEPRINT_FORMAT_VP03,
+            )?;
+            let _ = diarizer.retire_guest(guest_id);
+            Ok(id)
+        }
+
+        /// Attribute one utterance's `Vox_L16` frames: known-first via
+        /// `LoadedSpeakerBank`, anonymous online guest clustering via
+        /// `OnlineRoomDiarizer`, and sliding-window sub-turn splitting on long
+        /// segments (`>= min_subturn_frames`).
+        pub fn attribute_and_diarize(
+            &mut self,
+            frames: &mary::hear::ProsodyFrames,
+            frame_rms: &[f32],
+        ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+            let bank = self.current_speaker_bank();
+            self.attribute_and_diarize_with_bank(frames, frame_rms, bank.as_deref())
+        }
+
+        /// Attribute and diarize frames against an explicit [`LoadedSpeakerBank`]
+        /// snapshot (or `None` for pure zero-enrollment guest clustering).
+        pub fn attribute_and_diarize_with_bank(
+            &mut self,
+            frames: &mary::hear::ProsodyFrames,
+            frame_rms: &[f32],
+            bank: Option<&LoadedSpeakerBank>,
+        ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+            if frames.count == 0 || frames.dim == 0 {
+                return Ok((
+                    RoomSpeakerLabel::Unattributed {
+                        reason: "no encoder frames".to_owned(),
+                    },
+                    Vec::new(),
+                ));
+            }
+            self.ensure_diarizer(frames.dim, bank)?;
+            let active = active_mask_from_rms(frame_rms, frames.count);
+
+            if frames.count >= self.min_subturn_frames {
+                let sub_turns = self.segment_sub_turns(frames, &active, bank)?;
+                if sub_turns.len() > 1 {
+                    let dominant = dominant_speaker(&sub_turns);
+                    return Ok((dominant, sub_turns));
+                }
+                if let Some(only) = sub_turns.into_iter().next() {
+                    // Single consistent speaker across the whole segment:
+                    // keep full-clip known margin if bank identifies them.
+                    if let Some(b) = bank {
+                        if let SpeakerAttribution::Identified {
+                            person,
+                            label,
+                            score,
+                            margin,
+                        } = b.attribute_frames(frames, Some(&active), self.attribution_cfg)?
+                        {
+                            let known = RoomSpeakerLabel::Known {
+                                person,
+                                label,
+                                score,
+                                margin,
+                            };
+                            let single = RoomSubTurn {
+                                start_s: only.start_s,
+                                end_s: only.end_s,
+                                speaker: known.clone(),
+                                frames: only.frames,
+                            };
+                            return Ok((known, vec![single]));
+                        }
+                    }
+                    let primary = only.speaker.clone();
+                    return Ok((primary, vec![only]));
+                }
+            }
+
+            let label = self.assign_single_clip(frames, &active, bank)?;
+            let sub_turn = RoomSubTurn {
+                start_s: 0.0,
+                end_s: frames.count as f64 * FRAME_STEP_S,
+                speaker: label.clone(),
+                frames: frames.count,
+            };
+            Ok((label, vec![sub_turn]))
+        }
+
+        fn ensure_diarizer(
+            &mut self,
+            dim: usize,
+            bank: Option<&LoadedSpeakerBank>,
+        ) -> Result<()> {
+            if let Some(existing) = &self.diarizer {
+                ensure!(
+                    existing.dim() == dim,
+                    "encoder frame dim {dim} does not match initialized diarizer dim {}",
+                    existing.dim()
+                );
+                return Ok(());
+            }
+            let diarizer = match bank.and_then(|b| b.reference_bg_mean()) {
+                Some(mean) if mean.len() == dim => {
+                    OnlineRoomDiarizer::with_reference_mean(dim, self.diarizer_cfg.clone(), mean)?
+                }
+                _ => OnlineRoomDiarizer::new(dim, self.diarizer_cfg.clone())?,
+            };
+            self.diarizer = Some(diarizer);
+            Ok(())
+        }
+
+        fn assign_single_clip(
+            &mut self,
+            frames: &mary::hear::ProsodyFrames,
+            active: &[bool],
+            bank: Option<&LoadedSpeakerBank>,
+        ) -> Result<RoomSpeakerLabel> {
+            if let Some(b) = bank {
+                if let SpeakerAttribution::Identified {
+                    person,
+                    label,
+                    score,
+                    margin,
+                } = b.attribute_frames(frames, Some(active), self.attribution_cfg)?
+                {
+                    return Ok(RoomSpeakerLabel::Known {
+                        person,
+                        label,
+                        score,
+                        margin,
+                    });
+                }
+            }
+            let settled = bank.and_then(|b| b.settled_bank());
+            let diarizer = self.diarizer.as_mut().expect("diarizer initialized");
+            let asgn = diarizer.assign_clip(&frames.frames, frames.count, Some(active), settled)?;
+            Ok(map_room_speaker(
+                asgn.speaker,
+                asgn.score,
+                asgn.created_guest,
+                bank,
+            ))
+        }
+
+        fn segment_sub_turns(
+            &mut self,
+            frames: &mary::hear::ProsodyFrames,
+            active: &[bool],
+            bank: Option<&LoadedSpeakerBank>,
+        ) -> Result<Vec<RoomSubTurn>> {
+            // Fast path: conflict-free bank (or empty bank) uses OnlineRoomDiarizer::segment_stream directly.
+            if bank.is_none() || bank.is_some_and(|b| b.settled_bank().is_some()) {
+                let settled = bank.and_then(|b| b.settled_bank());
+                let diarizer = self.diarizer.as_mut().expect("diarizer initialized");
+                let turns =
+                    diarizer.segment_stream(&frames.frames, frames.count, Some(active), settled)?;
+                return Ok(turns
+                    .into_iter()
+                    .map(|t| RoomSubTurn {
+                        start_s: t.start_frame as f64 * FRAME_STEP_S,
+                        end_s: t.end_frame as f64 * FRAME_STEP_S,
+                        speaker: map_room_speaker(t.speaker, t.mean_score, false, bank),
+                        frames: t.end_frame.saturating_sub(t.start_frame),
+                    })
+                    .collect());
+            }
+
+            // Open-world concurrent-head path: attribute each sliding window through
+            // LoadedSpeakerBank first so concurrent heads for one person never cancel.
+            let b = bank.expect("open-world bank present");
+            let count = frames.count;
+            let dim = frames.dim;
+            let win = self.diarizer_cfg.window_frames.min(count).max(1);
+            let hop = self.diarizer_cfg.hop_frames.max(1);
+            let mut merged: Vec<(usize, usize, RoomSpeakerLabel)> = Vec::new();
+            let mut start = 0usize;
+            while start < count {
+                let end = (start + win).min(count);
+                let len = end - start;
+                let sub_active = &active[start..end];
+                let has_speech = sub_active.iter().any(|&a| a);
+                if has_speech
+                    && (len >= self.diarizer_cfg.min_turn_frames.min(win) || merged.is_empty())
+                {
+                    let slice = &frames.frames[start * dim..end * dim];
+                    let sub_pf = mary::hear::ProsodyFrames {
+                        frames: slice.to_vec(),
+                        count: len,
+                        dim,
+                    };
+                    let spk = match b.attribute_frames(
+                        &sub_pf,
+                        Some(sub_active),
+                        self.attribution_cfg,
+                    )? {
+                        SpeakerAttribution::Identified {
+                            person,
+                            label,
+                            score,
+                            margin,
+                        } => RoomSpeakerLabel::Known {
+                            person,
+                            label,
+                            score,
+                            margin,
+                        },
+                        SpeakerAttribution::Unknown { .. } => {
+                            let diarizer = self.diarizer.as_mut().expect("diarizer initialized");
+                            let asgn = diarizer.assign_clip(slice, len, Some(sub_active), None)?;
+                            map_room_speaker(asgn.speaker, asgn.score, asgn.created_guest, bank)
+                        }
+                    };
+                    if let Some(prev) = merged.last_mut() {
+                        if prev.2.same_speaker_as(&spk) && start <= prev.1 {
+                            prev.1 = prev.1.max(end);
+                        } else {
+                            let mut adj_start = start;
+                            if start < prev.1 {
+                                let mid = (start + prev.1) / 2;
+                                let split = mid.max(prev.0 + 1);
+                                prev.1 = split;
+                                adj_start = split;
+                            }
+                            if adj_start < end {
+                                merged.push((adj_start, end, spk));
+                            }
+                        }
+                    } else {
+                        merged.push((start, end, spk));
+                    }
+                }
+                if end == count {
+                    break;
+                }
+                start += hop;
+            }
+            Ok(merged
+                .into_iter()
+                .map(|(s, e, speaker)| RoomSubTurn {
+                    start_s: s as f64 * FRAME_STEP_S,
+                    end_s: e as f64 * FRAME_STEP_S,
+                    speaker,
+                    frames: e.saturating_sub(s),
+                })
+                .collect())
+        }
+    }
+
+    fn map_room_speaker(
+        spk: RoomSpeaker,
+        score: f32,
+        created_guest: bool,
+        bank: Option<&LoadedSpeakerBank>,
+    ) -> RoomSpeakerLabel {
+        match spk {
+            RoomSpeaker::Known(key) => {
+                if let Some((person, label)) = bank.and_then(|b| b.resolve_person(&key)) {
+                    RoomSpeakerLabel::Known {
+                        person,
+                        label,
+                        score: f64::from(score),
+                        margin: None,
+                    }
+                } else {
+                    RoomSpeakerLabel::Unattributed {
+                        reason: format!("unknown bank key {key}"),
+                    }
+                }
+            }
+            RoomSpeaker::Guest(guest_id) => RoomSpeakerLabel::Guest {
+                guest_id,
+                score,
+                is_new_guest: created_guest,
+            },
+        }
+    }
+
+    fn dominant_speaker(sub_turns: &[RoomSubTurn]) -> RoomSpeakerLabel {
+        let mut best_idx = 0usize;
+        let mut best_frames = 0usize;
+        for (idx, turn) in sub_turns.iter().enumerate() {
+            let total: usize = sub_turns
+                .iter()
+                .filter(|other| other.speaker.same_speaker_as(&turn.speaker))
+                .map(|other| other.frames)
+                .sum();
+            if total > best_frames {
+                best_frames = total;
+                best_idx = idx;
+            }
+        }
+        sub_turns[best_idx].speaker.clone()
+    }
+
+    /// Live Voxtral Realtime NVFP4 room backend reusing any owned or borrowed
+    /// `mary::hear::Ears` (zero second GPU weight copy) alongside
+    /// [`VoxtralRoomDiarizerEngine`].
+    pub struct VoxtralRoomBackend<E> {
+        ears: E,
+        engine: VoxtralRoomDiarizerEngine,
+    }
+
+    impl<E: Borrow<mary::hear::Ears>> VoxtralRoomBackend<E> {
+        pub fn new(ears: E, engine: VoxtralRoomDiarizerEngine) -> Self {
+            Self { ears, engine }
+        }
+
+        pub fn engine(&self) -> &VoxtralRoomDiarizerEngine {
+            &self.engine
+        }
+
+        pub fn engine_mut(&mut self) -> &mut VoxtralRoomDiarizerEngine {
+            &mut self.engine
+        }
+    }
+
+    impl<E: Borrow<mary::hear::Ears>> RoomHearBackend for VoxtralRoomBackend<E> {
+        fn process_utterance(&mut self, pcm_16k: &[f32]) -> Result<RoomUtteranceAnalysis> {
+            if pcm_16k.is_empty() {
+                bail!("room utterance PCM cannot be empty");
+            }
+            let frame_rms = per_frame_rms_16k(pcm_16k);
+            let mut listening = Some(self.ears.borrow().listen_with_prosody(DELAY_MS));
+            let mut text = String::new();
+            let mut prosody_frames: Vec<f32> = Vec::new();
+            let mut prosody_count = 0usize;
+            let mut prosody_dim = 0usize;
+            let mut append_pf = |pf: mary::hear::ProsodyFrames| {
+                if pf.count > 0 && pf.dim > 0 {
+                    if prosody_dim == 0 {
+                        prosody_dim = pf.dim;
+                    }
+                    if pf.dim == prosody_dim {
+                        prosody_frames.extend_from_slice(&pf.frames);
+                        prosody_count += pf.count;
+                    }
+                }
+            };
+
+            let mut remaining = pcm_16k;
+            while !remaining.is_empty() {
+                let active = listening.as_mut().expect("active stream");
+                if active.is_finished() {
+                    break;
+                }
+                if active.is_full() {
+                    let full = listening.take().expect("active stream");
+                    let (tail, pf) = full.finish_with_prosody();
+                    text.push_str(&tail);
+                    append_pf(pf);
+                    listening = Some(self.ears.borrow().listen_with_prosody(DELAY_MS));
+                    continue;
+                }
+                let room = active.room();
+                let (now, later) = remaining.split_at(remaining.len().min(room));
+                text.push_str(&active.push(now));
+                let (pf, _) = active.drain_prosody_with_rms();
+                append_pf(pf);
+                remaining = later;
+            }
+            if let Some(active) = listening.take() {
+                let (tail, pf) = active.finish_with_prosody();
+                text.push_str(&tail);
+                append_pf(pf);
+            }
+
+            let pf = mary::hear::ProsodyFrames {
+                frames: prosody_frames,
+                count: prosody_count,
+                dim: prosody_dim,
+            };
+            let (speaker, sub_turns) = self.engine.attribute_and_diarize(&pf, &frame_rms)?;
+            Ok(RoomUtteranceAnalysis {
+                text: text.trim().to_owned(),
+                speaker,
+                sub_turns,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn resample_24k_to_16k_preserves_dc_inband_and_rejects_alias() {
+        // Exact 3:2 frame ratio: 1920 @ 24 kHz -> 1280 @ 16 kHz.
+        let dc = vec![0.42f32; soma_client::FRAME_SAMPLES];
+        let dc_out = resample_24k_to_16k(&dc);
+        assert_eq!(dc_out.len(), 1_280);
+        let max_dc_err = dc_out
+            .iter()
+            .map(|&v| (v - 0.42).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_dc_err < 1e-4, "DC error too large: {max_dc_err}");
+
+        // 1 kHz in-band tone preserved (> 0.99 RMS ratio in steady interior).
+        let n_in = 4_800usize;
+        let tone_1k: Vec<f32> = (0..n_in)
+            .map(|i| (2.0 * PI * 1_000.0 * (i as f32) / 24_000.0).sin())
+            .collect();
+        let out_1k = resample_24k_to_16k(&tone_1k);
+        assert_eq!(out_1k.len(), 3_200);
+        let rms_in = frame_rms(&tone_1k[200..n_in - 200]);
+        let rms_out = frame_rms(&out_1k[200..out_1k.len() - 200]);
+        assert!(
+            (rms_out / rms_in - 1.0).abs() < 0.01,
+            "1 kHz passband ratio out of spec: {rms_out} vs {rms_in}"
+        );
+
+        // 10 kHz out-of-band alias tone (> 8 kHz Nyquist of 16 kHz) attenuated > 40 dB.
+        let tone_10k: Vec<f32> = (0..n_in)
+            .map(|i| (2.0 * PI * 10_000.0 * (i as f32) / 24_000.0).sin())
+            .collect();
+        let out_10k = resample_24k_to_16k(&tone_10k);
+        let rms_10k_in = frame_rms(&tone_10k[200..n_in - 200]);
+        let rms_10k_out = frame_rms(&out_10k[200..out_10k.len() - 200]);
+        let atten_db = 20.0 * (rms_10k_in / rms_10k_out.max(1e-9)).log10();
+        assert!(
+            atten_db > 40.0,
+            "10 kHz alias rejection too weak: {atten_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn bearing_accumulator_ignores_held_non_speech_and_averages_circularly() {
+        let mut acc = BearingAccumulator::default();
+        // Held non-speech angles must never contaminate the estimate.
+        acc.observe(soma_client::audio_direction::Reading {
+            angle_radians: 3.0,
+            speech_detected: false,
+            read_unix_s: 100.0,
+        });
+        assert!(acc.finish().is_none());
+
+        // Non-finite angles must be ignored safely.
+        acc.observe(soma_client::audio_direction::Reading {
+            angle_radians: f32::NAN,
+            speech_detected: true,
+            read_unix_s: 100.1,
+        });
+        assert!(acc.finish().is_none());
+
+        // Two readings symmetric around PI/4 (robot left +45 deg).
+        acc.observe(soma_client::audio_direction::Reading {
+            angle_radians: 0.70,
+            speech_detected: true,
+            read_unix_s: 101.0,
+        });
+        acc.observe(soma_client::audio_direction::Reading {
+            angle_radians: 0.90,
+            speech_detected: true,
+            read_unix_s: 101.2,
+        });
+        let b = acc.take_finished().expect("bearing available");
+        assert_eq!(b.samples, 2);
+        assert!(b.front_back_ambiguous);
+        assert!((b.angle_radians - 0.80).abs() < 1e-3, "got {}", b.angle_radians);
+        assert!(b.yaw_radians > 0.0, "angle < PI/2 must be positive left yaw");
+        assert!(b.format_short().contains("left"), "{}", b.format_short());
+        assert!(acc.finish().is_none(), "take_finished must reset accumulator");
+    }
+
+    struct CountingMockBackend {
+        calls: usize,
+        observed_rms: Vec<f32>,
+    }
+
+    impl RoomHearBackend for CountingMockBackend {
+        fn process_utterance(&mut self, pcm_16k: &[f32]) -> Result<RoomUtteranceAnalysis> {
+            self.calls += 1;
+            self.observed_rms.push(frame_rms(pcm_16k));
+            Ok(RoomUtteranceAnalysis {
+                text: format!("utterance-{}", self.calls),
+                speaker: RoomSpeakerLabel::Guest {
+                    guest_id: self.calls as u32,
+                    score: 0.5,
+                    is_new_guest: true,
+                },
+                sub_turns: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn room_listener_captures_far_field_minus_48_dbfs_over_loopback_soma_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let base = format!("http://{addr}");
+
+        // Build 24 kHz framed PCM stream:
+        // 1) 1.0 s ambient noise (-68 dBFS)
+        // 2) 0.96 s far-field speech (-48 dBFS, amp ~0.0056 -> RMS ~0.0040)
+        // 3) 1.2 s ambient noise
+        // 4) 0.96 s loud speech (-18 dBFS, amp ~0.18 -> RMS ~0.127)
+        // 5) 1.2 s ambient noise
+        let mut pcm_24k = Vec::<f32>::new();
+        fn push_noise(out: &mut Vec<f32>, secs: f32) {
+            let n = (secs * 24_000.0) as usize;
+            for i in 0..n {
+                let s = ((i as f32 * 0.37).sin() + (i as f32 * 1.13).cos()) * 0.00028;
+                out.push(s);
+            }
+        }
+        fn push_speech(out: &mut Vec<f32>, secs: f32, amp: f32) {
+            let n = (secs * 24_000.0) as usize;
+            for i in 0..n {
+                let s = (2.0 * PI * 320.0 * (i as f32) / 24_000.0).sin() * amp;
+                out.push(s);
+            }
+        }
+        push_noise(&mut pcm_24k, 1.0);
+        push_speech(&mut pcm_24k, 0.96, 0.0056);
+        push_noise(&mut pcm_24k, 1.2);
+        push_speech(&mut pcm_24k, 0.96, 0.18);
+        push_noise(&mut pcm_24k, 1.2);
+
+        let frames: Vec<Vec<u8>> = pcm_24k
+            .chunks_exact(soma_client::FRAME_SAMPLES)
+            .enumerate()
+            .map(|(idx, chunk)| {
+                let i16s: Vec<i16> = chunk
+                    .iter()
+                    .map(|&v| (v.clamp(-1.0, 1.0) * 32_767.0) as i16)
+                    .collect();
+                soma_client::encode_record(
+                    idx as u64,
+                    (idx * soma_client::FRAME_SAMPLES) as u64,
+                    &i16s,
+                )
+            })
+            .collect();
+        let current_frame = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+
+        let server_frame = Arc::clone(&current_frame);
+        let server_stop = Arc::clone(&stop_server);
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut handlers = Vec::new();
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let frames_clone = frames.clone();
+                        let frame_counter = Arc::clone(&server_frame);
+                        handlers.push(thread::spawn(move || {
+                            let mut buf = [0u8; 1024];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if req.starts_with(&format!("GET {} ", soma_client::capture_path())) {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{}: {}\r\n{}: {}\r\n{}: 0,0\r\nConnection: close\r\n\r\n",
+                                    soma_client::CONTENT_TYPE,
+                                    soma_client::FRAME_HEADER_HEADER,
+                                    soma_client::FRAME_HEADER_LAYOUT,
+                                    soma_client::FRAME_SAMPLES_HEADER,
+                                    soma_client::FRAME_SAMPLES,
+                                    soma_client::FRAME_START_HEADER,
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                for (idx, rec) in frames_clone.iter().enumerate() {
+                                    frame_counter.store(idx, Ordering::Relaxed);
+                                    if stream.write_all(rec).is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush();
+                                }
+                            } else if req.starts_with(&format!(
+                                "GET {} ",
+                                soma_client::audio_direction::PATH
+                            )) {
+                                let idx = frame_counter.load(Ordering::Relaxed);
+                                let reading = if (12..=25).contains(&idx) {
+                                    soma_client::audio_direction::Reading {
+                                        angle_radians: 0.85,
+                                        speech_detected: true,
+                                        read_unix_s: 1_700_000_000.0 + idx as f64 * 0.08,
+                                    }
+                                } else if (39..=52).contains(&idx) {
+                                    soma_client::audio_direction::Reading {
+                                        angle_radians: 2.30,
+                                        speech_detected: true,
+                                        read_unix_s: 1_700_000_000.0 + idx as f64 * 0.08,
+                                    }
+                                } else {
+                                    soma_client::audio_direction::Reading {
+                                        angle_radians: 2.95,
+                                        speech_detected: false,
+                                        read_unix_s: 1_700_000_000.0 + idx as f64 * 0.08,
+                                    }
+                                };
+                                let body = serde_json::to_string(&Some(reading)).unwrap();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let backend = CountingMockBackend {
+            calls: 0,
+            observed_rms: Vec::new(),
+        };
+        let cfg = RoomHearConfig {
+            direction_poll_frames: 1,
+            ..RoomHearConfig::default()
+        };
+        let mut room = RoomListener::new(cfg, backend).expect("create room listener");
+        let stop = AtomicBool::new(false);
+        let mut received = Vec::new();
+        let count = room
+            .run_soma_stream(&base, None, &stop, |utt| {
+                received.push(utt);
+                Ok(())
+            })
+            .expect("run soma room stream");
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        assert_eq!(count, 2, "must capture both -48 dBFS far-field and -18 dBFS speech");
+        assert_eq!(received.len(), 2);
+        // Far-field burst was boosted into Voxtral's sweet spot without clipping.
+        assert!(received[0].input_rms < 0.008, "first burst must be quiet far-field");
+        assert!(
+            received[0].normalized_rms > 0.04 && received[0].normalized_rms < 0.12,
+            "far-field normalized RMS out of range: {}",
+            received[0].normalized_rms
+        );
+        // Loud burst stayed unclipped and unattenuated.
+        assert!(
+            received[1].pcm_16k.iter().all(|&s| s.abs() <= 0.96),
+            "normalized speech must never clip"
+        );
+        // Check DoA bearings: stale speech_detected=false angle must never leak.
+        for utt in &received {
+            if let Some(b) = utt.bearing {
+                assert!(
+                    (b.angle_radians - 2.95).abs() > 0.2,
+                    "stale speech_detected=false angle 2.95 must never leak into bearing"
+                );
+            }
+        }
+        assert!(received[0].format_line().contains("Guest 1"));
+    }
+
+    #[cfg(feature = "discord-hearing")]
+    mod voxtral_room_tests {
+        use super::super::voxtral_room::*;
+        use super::*;
+        use crate::relations::{ProfileInput, Relations};
+        use crate::storage::{initialize_signer, Storage};
+        use crate::voice::{LoadedSpeakerBank, Voice, VOICEPRINT_FORMAT_VP03};
+        use mary::hear::ProsodyFrames;
+        use mary::models::voxtral::voiceprint::{
+            fit_discriminative_voiceprint, AttributionConfig, DiarizerConfig,
+            DEFAULT_LDA_CG_ITERS, DEFAULT_LDA_SHRINK_FRAC,
+        };
+
+        fn synth_speaker_frames(dim: usize, n_frames: usize, speaker_idx: usize) -> Vec<f32> {
+            let mut out = Vec::with_capacity(n_frames * dim);
+            for t in 0..n_frames {
+                for d in 0..dim {
+                    let bg = 2.0 + 0.1 * ((d % 5) as f32);
+                    let spk = if d % 4 == speaker_idx % 4 { 1.4 } else { -0.35 };
+                    let ripple = 0.04 * (((t * 13 + d * 7) % 11) as f32 - 5.0) / 5.0;
+                    out.push(bg + spk + ripple);
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn voxtral_room_diarizer_engine_known_first_guest_clustering_subturns_and_live_promotion() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pile = dir.path().join("room.pile");
+            let key = dir.path().join("room.key");
+            std::fs::File::create(&pile).unwrap();
+            initialize_signer(&pile, Some(&key)).unwrap();
+            let storage = Storage::new(pile, Some(key));
+
+            let rel = Relations::with_storage(storage.clone());
+            let alpha = rel
+                .add(
+                    ProfileInput {
+                        label: "Alpha".to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                    &[],
+                )
+                .expect("add Alpha")
+                .person;
+            let beta = rel
+                .add(
+                    ProfileInput {
+                        label: "Beta".to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                    &[],
+                )
+                .expect("add Beta")
+                .person;
+
+            let dim = 16usize;
+            let a_train = synth_speaker_frames(dim, 24, 0);
+            let b_bg = synth_speaker_frames(dim, 24, 1);
+            let c_bg = synth_speaker_frames(dim, 24, 2);
+            let vp_alpha = fit_discriminative_voiceprint(
+                &[(a_train.as_slice(), 24, None)],
+                &[
+                    (b_bg.as_slice(), 24, None),
+                    (c_bg.as_slice(), 24, None),
+                ],
+                dim,
+                DEFAULT_LDA_SHRINK_FRAC,
+                DEFAULT_LDA_CG_ITERS,
+            )
+            .expect("fit Alpha VP03");
+
+            Voice::with_storage(storage.clone())
+                .enroll_voiceprint(alpha, vp_alpha.to_le_bytes(), 0.25, VOICEPRINT_FORMAT_VP03)
+                .expect("enroll Alpha");
+
+            let mut dcfg = DiarizerConfig::default();
+            dcfg.min_promote_frames = 20;
+            dcfg.window_frames = 10;
+            dcfg.hop_frames = 5;
+            dcfg.min_turn_frames = 5;
+
+            let mut engine = VoxtralRoomDiarizerEngine::new(
+                storage.clone(),
+                dcfg,
+                AttributionConfig::default(),
+            )
+            .with_min_subturn_frames(20);
+
+            // 1. Enrolled Alpha -> Known(Alpha)
+            let pf_a = ProsodyFrames {
+                frames: synth_speaker_frames(dim, 12, 0),
+                count: 12,
+                dim,
+            };
+            let rms12 = vec![0.08f32; 12];
+            let (spk_a, _) = engine.attribute_and_diarize(&pf_a, &rms12).unwrap();
+            assert!(
+                matches!(spk_a, RoomSpeakerLabel::Known { person, ref label, .. } if person == alpha && label == "Alpha"),
+                "expected Known(Alpha), got {spk_a:?}"
+            );
+
+            // 2. Unenrolled Beta (2 utterances of 12 frames = 24 active frames) -> consistent Guest(1)
+            let pf_b1 = ProsodyFrames {
+                frames: synth_speaker_frames(dim, 12, 1),
+                count: 12,
+                dim,
+            };
+            let (spk_b1, _) = engine.attribute_and_diarize(&pf_b1, &rms12).unwrap();
+            assert!(
+                matches!(spk_b1, RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: true, .. }),
+                "expected new Guest 1, got {spk_b1:?}"
+            );
+            let (spk_b2, _) = engine.attribute_and_diarize(&pf_b1, &rms12).unwrap();
+            assert!(
+                matches!(spk_b2, RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: false, .. }),
+                "expected repeat Guest 1, got {spk_b2:?}"
+            );
+
+            // 3. Unenrolled Gamma -> distinct Guest(2)
+            let pf_c = ProsodyFrames {
+                frames: synth_speaker_frames(dim, 12, 2),
+                count: 12,
+                dim,
+            };
+            let (spk_c, _) = engine.attribute_and_diarize(&pf_c, &rms12).unwrap();
+            assert!(
+                matches!(spk_c, RoomSpeakerLabel::Guest { guest_id: 2, is_new_guest: true, .. }),
+                "expected new Guest 2, got {spk_c:?}"
+            );
+
+            // 4. Back-to-back 30-frame continuous segment: Alpha (15) then Beta (15) -> 2 sub-turns!
+            let mut combined = synth_speaker_frames(dim, 15, 0);
+            combined.extend_from_slice(&synth_speaker_frames(dim, 15, 1));
+            let pf_combo = ProsodyFrames {
+                frames: combined,
+                count: 30,
+                dim,
+            };
+            let rms30 = vec![0.08f32; 30];
+            let (_primary, sub_turns) = engine.attribute_and_diarize(&pf_combo, &rms30).unwrap();
+            assert_eq!(
+                sub_turns.len(),
+                2,
+                "expected 2 sub-turns on back-to-back Alpha -> Beta, got {sub_turns:?}"
+            );
+            assert!(
+                matches!(sub_turns[0].speaker, RoomSpeakerLabel::Known { person, .. } if person == alpha),
+                "first sub-turn must be Alpha: {:?}",
+                sub_turns[0]
+            );
+            assert!(
+                matches!(sub_turns[1].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }),
+                "second sub-turn must be Guest 1: {:?}",
+                sub_turns[1]
+            );
+
+            // 5. Promote Guest 1 -> Beta in Voice collection -> retires Guest 1 -> next utterance is Known(Beta)!
+            let stats = engine.guest_stats();
+            assert!(stats.iter().any(|s| s.guest_id == 1 && s.promotable));
+            let enrolled_id = engine
+                .promote_guest_to_person(1, beta, 0.20, &[(a_train.as_slice(), 24, None)])
+                .expect("promote Guest 1 to Beta");
+            assert_ne!(enrolled_id, beta);
+            assert!(
+                !engine.guest_stats().iter().any(|s| s.guest_id == 1),
+                "Guest 1 must be retired after promotion"
+            );
+
+            let (spk_b_after, _) = engine.attribute_and_diarize(&pf_b1, &rms12).unwrap();
+            assert!(
+                matches!(spk_b_after, RoomSpeakerLabel::Known { person, ref label, .. } if person == beta && label == "Beta"),
+                "expected live hot-reloaded Known(Beta) immediately after promotion, got {spk_b_after:?}"
+            );
+        }
+
+        #[test]
+        fn voxtral_room_diarizer_engine_handles_open_world_concurrent_voiceprints() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pile = dir.path().join("room-conflict.pile");
+            let key = dir.path().join("room-conflict.key");
+            std::fs::File::create(&pile).unwrap();
+            initialize_signer(&pile, Some(&key)).unwrap();
+            let storage = Storage::new(pile, Some(key));
+
+            let rel = Relations::with_storage(storage.clone());
+            let alpha = rel
+                .add(
+                    ProfileInput {
+                        label: "Alpha".to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                    &[],
+                )
+                .expect("add Alpha")
+                .person;
+
+            let dim = 16usize;
+            let a1 = synth_speaker_frames(dim, 20, 0);
+            let b1 = synth_speaker_frames(dim, 20, 1);
+            let c1 = synth_speaker_frames(dim, 20, 2);
+            let d1 = synth_speaker_frames(dim, 20, 3);
+            let vp1 = fit_discriminative_voiceprint(
+                &[(a1.as_slice(), 20, None)],
+                &[(b1.as_slice(), 20, None), (c1.as_slice(), 20, None)],
+                dim,
+                DEFAULT_LDA_SHRINK_FRAC,
+                DEFAULT_LDA_CG_ITERS,
+            )
+            .unwrap();
+            let vp2 = fit_discriminative_voiceprint(
+                &[(a1.as_slice(), 20, None)],
+                &[(b1.as_slice(), 20, None), (d1.as_slice(), 20, None)],
+                dim,
+                DEFAULT_LDA_SHRINK_FRAC,
+                DEFAULT_LDA_CG_ITERS,
+            )
+            .unwrap();
+
+            // Simulate two concurrent maximal heads for Alpha from a distributed merge.
+            let bank = LoadedSpeakerBank::from_enrolled(vec![
+                (alpha, "Alpha".to_owned(), vp1, 0.25),
+                (alpha, "Alpha".to_owned(), vp2, 0.25),
+            ])
+            .unwrap();
+            assert!(
+                bank.settled_bank().is_none(),
+                "concurrent heads must exercise the open-world conflict path"
+            );
+            assert!(
+                bank.reference_bg_mean().is_some(),
+                "reference_bg_mean must work even with concurrent heads"
+            );
+
+            let mut dcfg = DiarizerConfig::default();
+            dcfg.window_frames = 10;
+            dcfg.hop_frames = 5;
+            dcfg.min_turn_frames = 5;
+            let mut engine = VoxtralRoomDiarizerEngine::new(
+                storage,
+                dcfg,
+                AttributionConfig::default(),
+            )
+            .with_min_subturn_frames(20);
+
+            let pf_a = ProsodyFrames {
+                frames: synth_speaker_frames(dim, 12, 0),
+                count: 12,
+                dim,
+            };
+            let pf_b = ProsodyFrames {
+                frames: synth_speaker_frames(dim, 12, 1),
+                count: 12,
+                dim,
+            };
+            let rms12 = vec![0.08f32; 12];
+            let (spk_a, _) = engine
+                .attribute_and_diarize_with_bank(&pf_a, &rms12, Some(&bank))
+                .unwrap();
+            assert!(
+                matches!(spk_a, RoomSpeakerLabel::Known { person, .. } if person == alpha),
+                "open-world concurrent Alpha heads must still identify Alpha, got {spk_a:?}"
+            );
+            let (spk_b, _) = engine
+                .attribute_and_diarize_with_bank(&pf_b, &rms12, Some(&bank))
+                .unwrap();
+            assert!(
+                matches!(spk_b, RoomSpeakerLabel::Guest { guest_id: 1, .. }),
+                "unenrolled Beta must cluster as Guest 1, got {spk_b:?}"
+            );
+
+            // Also verify sliding sub-turn splitting under the open-world conflict path!
+            let mut combo = synth_speaker_frames(dim, 15, 0);
+            combo.extend_from_slice(&synth_speaker_frames(dim, 15, 1));
+            let pf_combo = ProsodyFrames {
+                frames: combo,
+                count: 30,
+                dim,
+            };
+            let rms30 = vec![0.08f32; 30];
+            let (_dom, turns) = engine
+                .attribute_and_diarize_with_bank(&pf_combo, &rms30, Some(&bank))
+                .unwrap();
+            assert_eq!(turns.len(), 2, "expected 2 sub-turns under concurrent heads, got {turns:?}");
+            assert!(matches!(turns[0].speaker, RoomSpeakerLabel::Known { person, .. } if person == alpha));
+            assert!(matches!(turns[1].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        }
+    }
+}

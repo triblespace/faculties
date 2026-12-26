@@ -10,6 +10,7 @@
 pub mod mcp;
 mod operations;
 pub mod prosody;
+pub mod room;
 pub(crate) mod segmenter;
 pub mod timbre;
 pub use operations::{

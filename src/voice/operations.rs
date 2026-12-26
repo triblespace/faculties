@@ -191,6 +191,48 @@ impl LoadedSpeakerBank {
         self.distinct_people
     }
 
+    /// Embedding dimension of the enrolled voiceprints, if any.
+    pub fn dim(&self) -> Option<usize> {
+        self.entries.first().map(|entry| entry.voiceprint.dim())
+    }
+
+    /// Underlying conflict-free [`mary::models::voxtral::voiceprint::SpeakerBank`]
+    /// when every enrolled person has a single active head.
+    pub fn settled_bank(&self) -> Option<&mary::models::voxtral::voiceprint::SpeakerBank> {
+        self.settled_bank.as_ref()
+    }
+
+    /// Resolve a bank speaker key (`{:X}` person ID) back to `(person_id, label)`.
+    pub fn resolve_person(&self, speaker_key: &str) -> Option<(Id, String)> {
+        self.labels.get(speaker_key).cloned()
+    }
+
+    /// Mean background frame vector across active enrolled voiceprints, used to
+    /// center unknown-speaker cosine clustering in room diarization even when
+    /// open-world concurrent heads exist for some people.
+    pub fn reference_bg_mean(&self) -> Option<Vec<f32>> {
+        if let Some(bank) = &self.settled_bank {
+            return bank.reference_bg_mean();
+        }
+        let dim = self.dim()?;
+        let mut sum = vec![0.0f64; dim];
+        let mut count = 0usize;
+        for entry in &self.entries {
+            let bg = entry.voiceprint.frame_bg_mean();
+            if bg.len() == dim {
+                for (acc, &v) in sum.iter_mut().zip(bg.iter()) {
+                    *acc += f64::from(v);
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let inv = 1.0 / (count as f64);
+        Some(sum.into_iter().map(|v| (v * inv) as f32).collect())
+    }
+
     /// Attribute captured `Vox_L16` frames against the enrolled speaker bank.
     pub fn attribute_frames(
         &self,
