@@ -616,3 +616,149 @@ fn typed_calendar_and_decisions_stay_on_the_selected_roots() -> Result<()> {
     })?;
     storage.close()
 }
+
+
+#[test]
+fn host_models_collection_survives_workspace_pin_without_breaking_validation() -> Result<()> {
+    use crate::schemas::config::config;
+    use crate::schemas::workspace as attrs;
+    use crate::schemas::{compass, models};
+    use crate::workspace::Workspace;
+    use triblespace::core::id::genid;
+    use triblespace::core::metadata;
+
+    let fixture = Fixture::new();
+    let signer_vk = fixture.signer.verifying_key();
+    let (goals_root, direct_root, models_root) = fixture.storage.with_pile(|store, signer| {
+        let policy = crate::collection_names::private_policy(signer.verifying_key());
+        let goals = store.collection("goals", policy.clone())?.handle();
+        let direct = store.collection("direct private", policy.clone())?.handle();
+        let models_col = store.collection("host models", policy)?.handle();
+        Ok((goals, direct, models_col))
+    })?;
+
+    // 1. Explicit-role workspace WITHOUT a `models` role in Config.
+    let explicit_rev = genid();
+    let explicit_anchor = genid().id;
+    let explicit_routes = CollectionRoutes::from([(compass::DEFAULT_SCOPE_ID, goals_root)]);
+    let mut route_facts = Fragment::empty();
+    for (role, root) in &explicit_routes {
+        route_facts += entity! { config::anchor: *role, config::selects: *root };
+    }
+    fixture.storage.with_pile(|store, signer| {
+        let cfg = store.collection(
+            crate::config::COLLECTION_NAME,
+            crate::collection_names::private_policy(signer.verifying_key()),
+        )?;
+        store.commit(
+            cfg,
+            signer,
+            entity! { &explicit_rev @
+                metadata::tag: attrs::WORKSPACE,
+                config::anchor: explicit_anchor,
+                attrs::enrolled: true,
+                metadata::name: "NoModels",
+                attrs::workspace_route*: route_facts,
+            },
+        )?;
+        Ok(())
+    })?;
+
+    let host_base = fixture
+        .storage
+        .clone()
+        .with_host_models_collection(models_root);
+    let pinned_explicit = host_base.clone().with_workspace(
+        Workspace {
+            id: explicit_rev.id,
+            anchor: explicit_anchor,
+            label: "NoModels".to_owned(),
+            routes: explicit_routes.clone(),
+        },
+        signer_vk,
+    );
+    assert_eq!(pinned_explicit.host_models_collection(), Some(models_root));
+    assert_eq!(pinned_explicit.models_collection(), Some(models_root));
+    assert_eq!(
+        pinned_explicit.collection_handle(models::COLLECTION_SCOPE_ID)?,
+        Some(models_root)
+    );
+    assert_eq!(
+        pinned_explicit.collection_handle(compass::DEFAULT_SCOPE_ID)?,
+        Some(goals_root)
+    );
+    assert!(!pinned_explicit
+        .selected_workspace()
+        .unwrap()
+        .routes
+        .contains_key(&models::COLLECTION_SCOPE_ID));
+    pinned_explicit.with_pile(|store, _| pinned_explicit.validate_workspace_at(store))?;
+
+    // 2. Direct-destination workspace (`D_private`): Workspace.routes maps every
+    // role (including `models`) to `direct_root`, while host_models_collection
+    // overrides `models` resolution without breaking `matches_revision`.
+    let direct_rev = genid();
+    let direct_anchor = genid().id;
+    fixture.storage.with_pile(|store, signer| {
+        let cfg = store.collection(
+            crate::config::COLLECTION_NAME,
+            crate::collection_names::private_policy(signer.verifying_key()),
+        )?;
+        let dest_route = entity! {
+            metadata::tag: attrs::PROJECT_DESTINATION,
+            config::selects: direct_root,
+        };
+        store.commit(
+            cfg,
+            signer,
+            entity! { &direct_rev @
+                metadata::tag: attrs::WORKSPACE,
+                config::anchor: direct_anchor,
+                attrs::enrolled: true,
+                metadata::name: "DirectPrivate",
+                attrs::workspace_route*: dest_route,
+            },
+        )?;
+        Ok(())
+    })?;
+    let direct_routes = CollectionRoutes::from([
+        (compass::DEFAULT_SCOPE_ID, direct_root),
+        (models::COLLECTION_SCOPE_ID, direct_root),
+    ]);
+    let pinned_direct = host_base.retained().with_workspace(
+        Workspace {
+            id: direct_rev.id,
+            anchor: direct_anchor,
+            label: "DirectPrivate".to_owned(),
+            routes: direct_routes,
+        },
+        signer_vk,
+    );
+    assert_eq!(pinned_direct.models_collection(), Some(models_root));
+    assert_eq!(
+        pinned_direct.collection_handle(models::COLLECTION_SCOPE_ID)?,
+        Some(models_root)
+    );
+    assert_eq!(
+        pinned_direct.collection_handle(compass::DEFAULT_SCOPE_ID)?,
+        Some(direct_root)
+    );
+    pinned_direct.with_pile(|store, _| pinned_direct.validate_workspace_at(store))?;
+
+    // Without host_models_collection, the explicit workspace still sees no models role.
+    let plain_explicit = fixture.storage.clone().with_workspace(
+        Workspace {
+            id: explicit_rev.id,
+            anchor: explicit_anchor,
+            label: "NoModels".to_owned(),
+            routes: explicit_routes,
+        },
+        signer_vk,
+    );
+    assert_eq!(plain_explicit.models_collection(), None);
+    assert!(plain_explicit
+        .collection_handle(models::COLLECTION_SCOPE_ID)
+        .is_err());
+
+    Ok(())
+}

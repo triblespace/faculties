@@ -524,26 +524,24 @@ fn identity_in(model_collection: CollectionHandle) -> Result<WemmIdentity> {
 
 fn identity_for_storage(storage: &crate::storage::Storage) -> Result<WemmIdentity> {
     use crate::schemas::models::COLLECTION_SCOPE_ID;
-    match storage.collection_routes() {
-        Some(routes) => {
-            let models = *routes
-                .get(&COLLECTION_SCOPE_ID)
-                .context("the selected workspace has no models role")?;
-            let identity = identity_in(models)?;
-            storage.with_authored(|writer, runtime| {
-                let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-                storage.read_selected_in(
-                    &reader,
-                    &writer.key().id(),
-                    COLLECTION_SCOPE_ID,
-                    models,
-                )?;
-                Ok(())
-            })?;
-            Ok(identity)
-        }
-        None => identity_from_env(),
+    if let Some(models) = storage.models_collection() {
+        let identity = identity_in(models)?;
+        storage.with_authored(|writer, runtime| {
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            storage.read_selected_in(
+                &reader,
+                &writer.key().id(),
+                COLLECTION_SCOPE_ID,
+                models,
+            )?;
+            Ok(())
+        })?;
+        return Ok(identity);
     }
+    if storage.collection_routes().is_some() {
+        anyhow::bail!("the selected workspace has no models role");
+    }
+    identity_from_env()
 }
 
 /// A text or content query embedded by the resident maintainer
@@ -1447,10 +1445,11 @@ pub(crate) fn score_wake(
     if std::env::var_os("WEMM_ROOT").is_none() {
         anyhow::bail!("WEMM_ROOT is unset");
     }
-    let models = match routing.collection_routes() {
-        Some(routes) => *routes
-            .get(&models::COLLECTION_SCOPE_ID)
-            .context("the selected workspace has no models role")?,
+    let models = match routing.models_collection() {
+        Some(models) => models,
+        None if routing.collection_routes().is_some() => {
+            anyhow::bail!("the selected workspace has no models role");
+        }
         None => crate::model_storage::models_handle()?,
     };
     let identity = identity_in(models)?;

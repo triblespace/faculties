@@ -181,6 +181,10 @@ pub struct Storage {
     owner_socket: Option<PathBuf>,
     shared: Option<Arc<Mutex<SharedState>>>,
     protected_access: Option<Arc<ProtectedResolver>>,
+    /// Host-local `models` collection handle supplied outside workspace Config.
+    /// Survives `with_workspace` / `with_collections` without mutating
+    /// `Workspace.routes`, so workspace revision validation stays exact.
+    host_models_collection: Option<CollectionHandle>,
 }
 
 /// An application-owned local prompt. Called only outside a store lease by
@@ -294,6 +298,7 @@ impl std::fmt::Debug for Storage {
             .field("expected_node", &self.expected_node)
             .field("local_only", &self.local_only)
             .field("shared", &self.shared.is_some())
+            .field("host_models_collection", &self.host_models_collection)
             .finish()
     }
 }
@@ -381,6 +386,7 @@ impl Storage {
             shared: None,
             run_scope: None,
             protected_access: None,
+            host_models_collection: None,
         }
     }
 
@@ -398,6 +404,7 @@ impl Storage {
             shared: Some(SharedState::owned()),
             run_scope: None,
             protected_access: None,
+            host_models_collection: None,
         }
     }
 
@@ -423,6 +430,7 @@ impl Storage {
             shared: Some(SharedState::borrowed(shared_pile, host.into())),
             run_scope: None,
             protected_access: None,
+            host_models_collection: None,
         }
     }
 
@@ -628,6 +636,31 @@ impl Storage {
             Selection::Explicit(routes) => Some(routes),
             Selection::Pinned(workspace) => Some(&workspace.routes),
         }
+    }
+
+    /// Attach a host-local `models` collection handle to this storage and its
+    /// clones without mutating any pinned `Workspace.routes`. Takes precedence
+    /// over workspace/collection `models` bindings while leaving workspace
+    /// revision validation faithful to Config.
+    pub fn with_host_models_collection(mut self, root: CollectionHandle) -> Self {
+        self.host_models_collection = Some(root);
+        self
+    }
+
+    /// Host-local `models` collection handle configured on this storage, if any.
+    pub fn host_models_collection(&self) -> Option<CollectionHandle> {
+        self.host_models_collection
+    }
+
+    /// Effective `models` collection handle for this storage: an explicit
+    /// host-local override first, then an explicit `models` workspace/collection
+    /// route, or `None` when neither is configured.
+    pub fn models_collection(&self) -> Option<CollectionHandle> {
+        if let Some(host) = self.host_models_collection {
+            return Some(host);
+        }
+        self.collection_routes()
+            .and_then(|routes| routes.get(&crate::schemas::models::COLLECTION_SCOPE_ID).copied())
     }
 
     /// Model-asset routing is not part of workspace collection bindings yet.
@@ -949,6 +982,11 @@ impl Storage {
     /// Exact configured handle, or `None` for the standalone CLI default.
     /// Missing explicit roles are errors before any descriptor can be written.
     pub fn collection_handle(&self, scope: Id) -> Result<Option<CollectionHandle>> {
+        if scope == crate::schemas::models::COLLECTION_SCOPE_ID {
+            if let Some(host) = self.host_models_collection {
+                return Ok(Some(host));
+            }
+        }
         match self.collection_routes() {
             Some(routes) => routes.get(&scope).copied().map(Some).ok_or_else(|| {
                 let label = crate::collection_names::name_for(scope)
@@ -975,7 +1013,7 @@ impl Storage {
         scope: Id,
         handle: CollectionHandle,
     ) -> Result<Collection<SimpleArchive>> {
-        if self.collection_routes().is_none() {
+        if self.collection_routes().is_none() && self.host_models_collection != Some(handle) {
             crate::collection_names::open_exact_in(snapshot, scope, handle)?;
         }
         crate::collection_names::open_workspace_read_as(snapshot, node, handle)
@@ -989,7 +1027,7 @@ impl Storage {
         scope: Id,
         handle: CollectionHandle,
     ) -> Result<Collection<SimpleArchive>> {
-        if self.collection_routes().is_none() {
+        if self.collection_routes().is_none() && self.host_models_collection != Some(handle) {
             crate::collection_names::open_exact_in(snapshot, scope, handle)?;
         }
         crate::collection_names::open_workspace_read_in(snapshot, subject, handle)

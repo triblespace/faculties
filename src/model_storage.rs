@@ -122,12 +122,12 @@ pub(crate) fn models_in_legacy_snapshot<S: triblespace::core::repo::StoreRead>(
 pub(crate) fn models_from_storage(
     storage: &crate::storage::Storage,
 ) -> Result<mary::model_collection::ModelSnapshot<crate::storage::FacultySnapshot>> {
-    use crate::schemas::models::COLLECTION_SCOPE_ID;
     use triblespace::core::repo::SnapshotSource;
-    let handle = match storage.collection_routes() {
-        Some(routes) => *routes
-            .get(&COLLECTION_SCOPE_ID)
-            .context("the selected workspace has no models role")?,
+    let handle = match storage.models_collection() {
+        Some(handle) => handle,
+        None if storage.collection_routes().is_some() => {
+            anyhow::bail!("the selected workspace has no models role");
+        }
         None => models_handle()?,
     };
     storage.with_authored(|writer, _| {

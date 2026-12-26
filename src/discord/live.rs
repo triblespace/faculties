@@ -165,9 +165,9 @@ pub fn prepare(
     }
     if voice.is_some() || hear {
         if let Some(storage) = &storage {
-            if let Some(routes) = storage.collection_routes() {
+            if storage.collection_routes().is_some() {
                 anyhow::ensure!(
-                    routes.contains_key(&crate::schemas::models::COLLECTION_SCOPE_ID),
+                    storage.models_collection().is_some(),
                     "discord live voice/hearing: the selected workspace has no models role"
                 );
             }
@@ -1082,7 +1082,7 @@ mod tests {
                     id: revision.id,
                     anchor,
                     label: "Synthetic".to_owned(),
-                    routes: routes_no_models,
+                    routes: routes_no_models.clone(),
                 },
                 signer_vk,
             );
@@ -1099,6 +1099,58 @@ mod tests {
             .err()
             .expect("missing models role must fail");
             assert!(format!("{err:#}").contains("no models role"), "{err:#}");
+
+            // Host-local models collection satisfies voice/hearing without mutating
+            // Workspace.routes, even when the Config revision omits the models role.
+            let rev_no_models = genid();
+            let anchor_no_models = genid().id;
+            let mut routes_no_models_facts = Fragment::empty();
+            for (role, root) in &routes_no_models {
+                routes_no_models_facts += entity! { config::anchor: *role, config::selects: *root };
+            }
+            base.with_pile(|store, signer| {
+                let cfg = store.collection(
+                    crate::config::COLLECTION_NAME,
+                    crate::collection_names::private_policy(signer.verifying_key()),
+                )?;
+                store.commit(
+                    cfg,
+                    signer,
+                    entity! { &rev_no_models @
+                        metadata::tag: attrs::WORKSPACE,
+                        config::anchor: anchor_no_models,
+                        attrs::enrolled: true,
+                        metadata::name: "SyntheticNoModels",
+                        attrs::workspace_route*: routes_no_models_facts,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let pinned_host_models = shared
+                .clone()
+                .with_host_models_collection(routes[&models::COLLECTION_SCOPE_ID])
+                .with_workspace(
+                    crate::workspace::Workspace {
+                        id: rev_no_models.id,
+                        anchor: anchor_no_models,
+                        label: "SyntheticNoModels".to_owned(),
+                        routes: routes_no_models,
+                    },
+                    signer_vk,
+                );
+            let prepared_voice = prepare(
+                Some(pinned_host_models),
+                None,
+                LiveOptions {
+                    state_dir: Some(dir.path().join("discord-state")),
+                    guild: Some(NonZeroU64::new(100000000000000002).unwrap()),
+                    voice_channel: Some(NonZeroU64::new(100000000000000003).unwrap()),
+                    ..LiveOptions::default()
+                },
+            )
+            .expect("host_models_collection must satisfy voice/hearing and pass workspace validation");
+            assert!(prepared_voice.voice.is_some());
         }
 
         // Unpaired guild/voice_channel must fail cleanly in every feature set.
