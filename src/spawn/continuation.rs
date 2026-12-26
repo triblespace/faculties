@@ -20,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, Result};
 use triblespace::core::query::intersectionconstraint::and;
 use triblespace::core::query::sortedsliceconstraint::SortedSlice;
-use triblespace::core::query::temp;
 use triblespace::prelude::blobencodings::UTF8String;
 use triblespace::prelude::*;
 
@@ -46,45 +45,127 @@ pub fn zooid_tail_past<P: TriblePattern>(
 ) -> Result<Option<Id>> {
     let handle: Inline<triblespace::prelude::inlineencodings::Handle<UTF8String>> =
         name.to_owned().to_blob().get_handle();
-    let contexts: BTreeSet<Id> = find!(
+    let contexts = sorted_ids(find!(
         context: Id,
         pattern!(facts, [{ ?context @ context::zooid: handle }])
-    )
-    .collect();
+    ));
     if contexts.is_empty() {
         return Ok(None);
+    }
+
+    // Resumed native contexts re-present the same content-addressed witnesses
+    // and nodes across every restart. Batch each hop once across all contexts
+    // so shared witnesses and nodes are probed once instead of once per restart,
+    // while still checking every context individually for emptiness or forks.
+    let ctx_slice = SortedSlice::new_unchecked(&contexts);
+    let ctx_occs: Vec<(Id, Id)> = find!(
+        (ctx: Id, occ: Id),
+        and!(
+            ctx_slice.has(ctx),
+            pattern!(facts, [{ ?occ @ context::in_context: ?ctx }])
+        )
+    )
+    .collect();
+    let all_occs = sorted_ids(ctx_occs.iter().map(|&(_, occ)| occ));
+    let occ_wits: Vec<(Id, Id)> = if all_occs.is_empty() {
+        Vec::new()
+    } else {
+        let occ_slice = SortedSlice::new_unchecked(&all_occs);
+        find!(
+            (occ: Id, wit: Id),
+            and!(
+                occ_slice.has(occ),
+                pattern!(facts, [{ ?occ @ occurrence::of: ?wit }])
+            )
+        )
+        .collect()
+    };
+    let all_wits = sorted_ids(occ_wits.iter().map(|&(_, wit)| wit));
+    let wit_nodes: Vec<(Id, Id)> = if all_wits.is_empty() {
+        Vec::new()
+    } else {
+        let wit_slice = SortedSlice::new_unchecked(&all_wits);
+        find!(
+            (wit: Id, node: Id),
+            and!(
+                wit_slice.has(wit),
+                pattern!(facts, [{ ?wit @ witness::projects_to: ?node }])
+            )
+        )
+        .collect()
+    };
+    let all_nodes = sorted_ids(wit_nodes.iter().map(|&(_, node)| node));
+    let (node_cont, node_prev): (Vec<(Id, Id)>, Vec<(Id, Id)>) = if all_nodes.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let node_slice = SortedSlice::new_unchecked(&all_nodes);
+        let cont = find!(
+            (later: Id, tail: Id),
+            and!(
+                node_slice.has(later),
+                pattern!(facts, [{ ?later @ node::continues: ?tail }])
+            )
+        )
+        .collect();
+        let prev = find!(
+            (later: Id, earlier: Id),
+            and!(
+                node_slice.has(later),
+                pattern!(facts, [{ ?later @ node::previous: ?earlier }])
+            )
+        )
+        .collect();
+        (cont, prev)
+    };
+
+    // Ephemeral scratch adjacency maps for this one lookup.
+    let mut ctx_to_occs: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for (ctx, occ) in ctx_occs {
+        ctx_to_occs.entry(ctx).or_default().push(occ);
+    }
+    let mut occ_to_wits: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for (occ, wit) in occ_wits {
+        occ_to_wits.entry(occ).or_default().push(wit);
+    }
+    let mut wit_to_nodes: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for (wit, node) in wit_nodes {
+        wit_to_nodes.entry(wit).or_default().push(node);
+    }
+    let mut node_to_prev: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for (later, earlier) in node_prev {
+        node_to_prev.entry(later).or_default().push(earlier);
     }
 
     // Each context's one tail, and the tails its nodes say they continue (a
     // replacement window's opening node carries `node::continues`).
     let mut tails: BTreeMap<Id, Id> = BTreeMap::new();
-    let mut continued: BTreeSet<Id> = BTreeSet::new();
+    let mut continued: BTreeSet<Id> = node_cont.into_iter().map(|(_, tail)| tail).collect();
     let mut empty = Vec::new();
     let mut forked = Vec::new();
     for &ctx in &contexts {
-        let held = context_nodes(facts, ctx);
+        let mut held = BTreeSet::new();
+        if let Some(occs) = ctx_to_occs.get(&ctx) {
+            for occ in occs {
+                if let Some(wits) = occ_to_wits.get(occ) {
+                    for wit in wits {
+                        if let Some(nodes) = wit_to_nodes.get(wit) {
+                            held.extend(nodes.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
         if held.is_empty() {
             empty.push(ctx);
             continue;
         }
-        // A successor outside this context must not hide its tail. Bind the
-        // held nodes once per relation, rather than opening two queries per node.
-        let members = SortedSlice::new_unchecked(&held);
-        continued.extend(find!(
-            tail: Id,
-            temp!((later), and!(
-                members.has(later),
-                pattern!(facts, [{ ?later @ node::continues: ?tail }])
-            ))
-        ));
-        let followed: BTreeSet<Id> = find!(
-            earlier: Id,
-            temp!((later), and!(
-                members.has(later),
-                pattern!(facts, [{ ?later @ node::previous: ?earlier }])
-            ))
-        )
-        .collect();
+        // A successor outside this context must not hide its tail.
+        let mut followed = BTreeSet::new();
+        for &later in &held {
+            if let Some(earliers) = node_to_prev.get(&later) {
+                followed.extend(earliers.iter().copied());
+            }
+        }
         let ends: Vec<_> = held
             .into_iter()
             .filter(|id| !followed.contains(id))
@@ -111,18 +192,19 @@ pub fn zooid_tail_past<P: TriblePattern>(
     // `node::continues` on its opening node), or ends at a node descending
     // from it. Contexts that share a tail are one history.
     let distinct: BTreeSet<Id> = tails.values().copied().collect();
-    for &ctx in &contexts {
-        // A resumed context whose content-addressed opening re-presents the
-        // exact chain ending at `tail` before its first new turn has not moved
-        // past `tail` yet; its own `context::continues` must not hide `tail`.
-        let own_tail = tails.get(&ctx).copied();
-        continued.extend(
-            find!(
-                tail: Id,
-                pattern!(facts, [{ ctx @ context::continues: ?tail }])
-            )
-            .filter(|tail| Some(*tail) != own_tail),
-        );
+    // A resumed context whose content-addressed opening re-presents the exact
+    // chain ending at `tail` before its first new turn has not moved past
+    // `tail` yet; its own `context::continues` must not hide `tail`.
+    for (ctx, tail) in find!(
+        (ctx: Id, tail: Id),
+        and!(
+            ctx_slice.has(ctx),
+            pattern!(facts, [{ ?ctx @ context::continues: ?tail }])
+        )
+    ) {
+        if tails.get(&ctx).copied() != Some(tail) {
+            continued.insert(tail);
+        }
     }
     let newest: Vec<Id> = distinct
         .iter()
@@ -173,36 +255,11 @@ pub fn zooid_tail_past<P: TriblePattern>(
     }
 }
 
-/// Only membership matters at each hop. Project each set once so a
-/// multi-segment archive need not keep probing all three relations for
-/// every binding. Links may be in different segments, or many-to-many.
-fn context_nodes<P: TriblePattern>(facts: &P, ctx: Id) -> Vec<Id> {
-    fn ids(values: impl Iterator<Item = Id>) -> Vec<Id> {
-        let mut ids: Vec<_> = values.collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
-    let occurrences = ids(find!(
-        id: Id, pattern!(facts, [{ ?id @ context::in_context: ctx }])
-    ));
-    let occurrences = SortedSlice::new_unchecked(&occurrences);
-    let witnesses = ids(find!(
-        id: Id,
-        temp!((o), and!(
-            occurrences.has(o),
-            pattern!(facts, [{ ?o @ occurrence::of: ?id }])
-        ))
-    ));
-    let witnesses = SortedSlice::new_unchecked(&witnesses);
-    ids(find!(
-        id: Id,
-        temp!((w), and!(
-            witnesses.has(w),
-            pattern!(facts, [{ ?w @ witness::projects_to: ?id }])
-        ))
-    ))
+fn sorted_ids(values: impl Iterator<Item = Id>) -> Vec<Id> {
+    let mut ids: Vec<_> = values.collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// A tip is behind iff a different tip can be reached by following
@@ -574,6 +631,63 @@ pub(crate) mod tests {
         assert!(
             error.contains("is continued by another of its contexts"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn batched_multi_context_re_presentation_preserves_tail_empty_and_fork_checks() {
+        use crate::storage::FactArchive;
+        use triblespace::core::blob::encodings::succinctarchive::{
+            OrderedUniverse, SuccinctArchive,
+        };
+
+        let mut archive = Archive::default();
+        let (c1, c2, c3) = (ctx(), ctx(), ctx());
+        archive.named(c1, "zooid-batch");
+        let n1 = archive.node(None, c1);
+        let n2 = archive.node(Some(n1), c1);
+
+        // c2 continues n2, re-presents n1 and n2, and appends n3.
+        archive.named(c2, "zooid-batch");
+        archive.continues(c2, n2);
+        archive.observe(n1, c2);
+        archive.observe(n2, c2);
+        let n3 = archive.node(Some(n2), c2);
+
+        // c3 continues n3, re-presents n1..n3, and appends n4.
+        archive.named(c3, "zooid-batch");
+        archive.continues(c3, n3);
+        archive.observe(n1, c3);
+        archive.observe(n2, c3);
+        archive.observe(n3, c3);
+        let n4 = archive.node(Some(n3), c3);
+
+        // Stripe facts across 4 SuccinctArchive segments to exercise multi-shard batching.
+        let mut shards = vec![TribleSet::new(); 4];
+        for (idx, trible) in archive.facts.iter().enumerate() {
+            shards[idx % 4].insert(trible);
+        }
+        let multi = FactArchive::new(
+            shards
+                .iter()
+                .map(SuccinctArchive::<OrderedUniverse>::from)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(zooid_tail(&multi, "zooid-batch").unwrap(), Some(n4));
+
+        // Adding an empty fourth context must still refuse loudly.
+        let c4 = ctx();
+        archive.named(c4, "zooid-batch");
+        let err = format!("{:#}", archive.tail("zooid-batch").unwrap_err());
+        assert!(err.contains("hold no archived node"), "{err}");
+
+        // Giving c4 two unlinked nodes must refuse as a forked context.
+        let f1 = archive.node(None, c4);
+        let f2 = archive.node(None, c4);
+        let err = format!("{:#}", archive.tail("zooid-batch").unwrap_err());
+        assert!(
+            err.contains(&format!("{f1:x}")) && err.contains(&format!("{f2:x}")),
+            "{err}"
         );
     }
 }

@@ -759,6 +759,19 @@ fn placed_here<R: BlobStoreGet + ?Sized>(
     })
 }
 
+/// Native/local placements continue an Archive `context::zooid` history and
+/// need `Placement.tip` plus fork detection. Hosted harness providers without
+/// a bound local model never read `Placement.tip` or write native Archive
+/// contexts, so skipping `Archive` keeps hosted-only watches free of colony-wide
+/// Archive invalidation churn.
+fn needs_archive_tip(placement: &Placement) -> bool {
+    placement.model_spec.is_some()
+        || matches!(
+            placement.launch.provider,
+            None | Some(super::Provider::Local)
+        )
+}
+
 fn is_settled_in<R: BlobStoreGet + ?Sized>(
     facts: &FactArchive,
     reader: &R,
@@ -881,10 +894,10 @@ pub fn placed_observed(
             },
         )?;
     let mut archive = None;
-    if zooids
-        .iter()
-        .any(|zooid| matches!(zooid.standing, Standing::Here(_)) && !settled.contains(&zooid.zooid))
-    {
+    if zooids.iter().any(|zooid| {
+        matches!(&zooid.standing, Standing::Here(placement) if needs_archive_tip(placement))
+            && !settled.contains(&zooid.zooid)
+    }) {
         let (archive_handle, _sampled_archive, _archive_host, archive_deps) =
             super::operations::observe_scope_watched(
                 storage,
@@ -898,6 +911,9 @@ pub fn placed_observed(
                         let Standing::Here(placement) = &mut zooid.standing else {
                             continue;
                         };
+                        if !needs_archive_tip(placement) {
+                            continue;
+                        }
                         let ended = ended.get(&zooid.zooid).map(Vec::as_slice).unwrap_or(&[]);
                         match super::continuation::zooid_tail_past(facts, &placement.name, ended) {
                             Ok(tip) => placement.tip = tip,
@@ -1911,7 +1927,11 @@ impl Spawn {
             },
         };
         if let Some(view) = &existing {
-            self.declaration_rights(request.declare.launch.rights.clone(), &view.declared.heads, place)?;
+            self.declaration_rights(
+                request.declare.launch.rights.clone(),
+                &view.declared.heads,
+                place,
+            )?;
         }
         let briefing = match (&existing, &request.brief) {
             (Some(view), Some(_)) if super::text_handle(&brief) != view.briefed.current => {
@@ -2083,13 +2103,13 @@ impl Spawn {
             [] => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(
                     "it declares nothing".to_owned(),
-                )))
+                )));
             }
             several => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
                     "{} declarations stand and none follows the others",
                     several.len()
-                ))))
+                ))));
             }
         };
         match head.single_place() {
@@ -2097,19 +2117,19 @@ impl Spawn {
             Ok(Place::Rest) => {
                 return Ok(Realised::Refused(Refusal::AtRest {
                     despawn: head.despawn,
-                }))
+                }));
             }
             Ok(_) => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
                     "it declares {} (declaration {:x})",
                     head.describe_place(),
                     head.id
-                ))))
+                ))));
             }
             Err(why) => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
                     "{why:#}"
-                ))))
+                ))));
             }
         }
         match head.model_spec.as_slice() {
@@ -2120,7 +2140,7 @@ impl Spawn {
                     "declaration {:x} binds {} models",
                     head.id,
                     several.len()
-                ))))
+                ))));
             }
         }
         let launch = match head.launch() {
@@ -2128,7 +2148,7 @@ impl Spawn {
             Err(why) => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
                     "{why:#}"
-                ))))
+                ))));
             }
         };
         // The standalone local command has no per-run tool dispatcher.
@@ -2141,7 +2161,9 @@ impl Spawn {
                 bail!("scoped declaration requires a node-owned tool transport");
             }
             let placed = self.placed(host)?;
-            let placement = placed.here().find(|p| p.declaration == head.id && p.zooid == view.id)
+            let placement = placed
+                .here()
+                .find(|p| p.declaration == head.id && p.zooid == view.id)
                 .ok_or_else(|| anyhow!("placement changed before local launch"))?;
             let primary = Rights::primary(self.storage())?;
             if launch.rights.as_ref().is_some_and(|r| r != &primary)
@@ -2188,7 +2210,7 @@ impl Spawn {
             Err(why) => {
                 return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
                     "{why:#}"
-                ))))
+                ))));
             }
         };
         let brief = view.briefed.current_text.clone().ok_or_else(|| {
@@ -2357,13 +2379,13 @@ pub(super) fn occurrence_refusal(occurrence: &Occurrence, host: HostKey) -> Opti
             return Some(Refusal::OccurrenceStarted {
                 occurrence: occurrence.id,
                 runs: runs.clone(),
-            })
+            });
         }
         Disposition::Superseded { by } => {
             return Some(Refusal::Superseded {
                 occurrence: occurrence.id,
                 by: *by,
-            })
+            });
         }
         Disposition::Pending => {}
     }
@@ -3495,9 +3517,8 @@ mod tests {
     }
 
     #[test]
-    fn trusted_node_replaces_same_place_ceiling_on_routed_storage_but_run_and_move_cannot()
-        -> Result<()>
-    {
+    fn trusted_node_replaces_same_place_ceiling_on_routed_storage_but_run_and_move_cannot(
+    ) -> Result<()> {
         let f = fixture();
         let (zooid, name) = f.zooid("routed ceiling test");
         let primary = observe_scope(&f.storage, DEFAULT_SCOPE_ID, "Spawn", |_, _, handle| {
@@ -3511,7 +3532,10 @@ mod tests {
             .with_collections([(DEFAULT_SCOPE_ID, primary)].into());
         assert!(routed.selected_workspace().is_none());
         assert!(routed.run_scope().is_none());
-        let routed_spawn = Spawn::new(routed.clone(), LaunchConfig::under_home(f._directory.path()));
+        let routed_spawn = Spawn::new(
+            routed.clone(),
+            LaunchConfig::under_home(f._directory.path()),
+        );
         let author = byte_id(4);
 
         // Start with an explicit empty ceiling at this host (the Step A cross-host move shape).
@@ -3571,6 +3595,135 @@ mod tests {
             Rights::primary(&routed)?
         );
         Ok(())
+    }
+
+    #[test]
+    fn hosted_only_placed_observed_skips_archive_and_ignores_archive_commits() {
+        let f = fixture();
+        // Pre-seed Archive so the later unrelated Archive commit does not also
+        // create a brand-new collection/capability proof (which ScopeWatch
+        // deliberately watches).
+        f.archive(Archive::default());
+        let (hosted_id, hosted_name) = f.zooid("Hosted zooid on agy.");
+        f.spawn
+            .spawn(&SpawnRequest {
+                name: Some(hosted_name.clone()),
+                brief: None,
+                place: PlaceWish::Here,
+                spawner: "agent-cc".to_owned(),
+                occurrence: None,
+                declare: DeclareWish {
+                    launch: LaunchWish {
+                        provider: Some(super::Provider::Agy),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // ScopeWatch compares snapshots from the same retained store handle
+        // (as an Erlkönig owner runs), not separate one-shot PileFile opens.
+        let retained = f.storage.retained();
+        let retained_spawn = Spawn::new(
+            retained.clone(),
+            LaunchConfig::under_home(f._directory.path()),
+        );
+        let commit_archive = |archive: Archive| {
+            retained
+                .with_store(|pile, signer, runtime| {
+                    let collection = retained.open_collection_write(
+                        pile,
+                        crate::schemas::blockdag::DEFAULT_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    pile.commit(collection, signer, archive.facts)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        let (placed, snap1, host_id, deps) = retained_spawn.placed_observed(f.host).unwrap();
+        assert_eq!(
+            placed.here().map(|p| p.zooid).collect::<Vec<_>>(),
+            [hosted_id]
+        );
+        assert!(
+            placed.archive.is_none(),
+            "hosted-only placement must not open Archive"
+        );
+        assert!(
+            !deps.all_records && !deps.all_blobs,
+            "hosted-only placement watch must stay scope-local"
+        );
+        let mut watch = crate::storage::ScopeWatch::default();
+        watch.record_dependencies(snap1, host_id, deps);
+
+        // Committing a new Archive node must NOT invalidate a hosted-only watch.
+        let mut archive = Archive::default();
+        let c = ctx();
+        archive.named(c, "other-resident");
+        archive.chain(None, c, 2);
+        commit_archive(archive);
+        let snap2 = retained
+            .with_authored(|authored, _| Ok(authored.store().snapshot()?))
+            .unwrap();
+        assert!(
+            watch.is_unchanged(&snap2, host_id),
+            "unrelated Archive commit must not invalidate hosted-only placement watch"
+        );
+
+        // Positive control: adding a model-bound (or local) zooid opens Archive,
+        // populates its tip, and invalidates the watch on subsequent Archive writes.
+        let (local_id, local_name) = {
+            let (facts, id, _, name) = super::super::spawn_fragment("Local resident.").unwrap();
+            retained_spawn.publish(facts).unwrap();
+            (id, name)
+        };
+        let mut local_arch = Archive::default();
+        let lc = ctx();
+        local_arch.named(lc, &local_name);
+        let tip = local_arch.chain(None, lc, 2);
+        commit_archive(local_arch);
+        retained_spawn
+            .spawn(&SpawnRequest {
+                name: Some(local_name.clone()),
+                brief: None,
+                place: PlaceWish::Here,
+                spawner: "agent-cc".to_owned(),
+                occurrence: None,
+                declare: DeclareWish {
+                    model_spec: Some(byte_id(42)),
+                    launch: LaunchWish {
+                        provider: Some(super::Provider::Local),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let (placed2, snap3, host_id2, deps2) = retained_spawn.placed_observed(f.host).unwrap();
+        assert!(placed2.archive.is_some());
+        let local_p = placed2.here().find(|p| p.zooid == local_id).unwrap();
+        assert_eq!(local_p.tip, Some(tip));
+        let mut watch2 = crate::storage::ScopeWatch::default();
+        watch2.record_dependencies(snap3, host_id2, deps2);
+
+        let mut next_arch = Archive::default();
+        let nc = ctx();
+        next_arch.named(nc, "another-writer");
+        next_arch.chain(None, nc, 1);
+        commit_archive(next_arch);
+        let snap4 = retained
+            .with_authored(|authored, _| Ok(authored.store().snapshot()?))
+            .unwrap();
+        assert!(
+            !watch2.is_unchanged(&snap4, host_id2),
+            "Archive commit must invalidate watch when a local/model-bound zooid is placed"
+        );
+        retained.close().unwrap();
     }
 }
 
