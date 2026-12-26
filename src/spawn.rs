@@ -21,7 +21,6 @@ pub mod colony;
 pub mod continuation;
 pub mod cover;
 pub mod declaration;
-mod rights;
 pub(crate) mod demand;
 pub mod drive_task;
 pub mod handoff;
@@ -31,6 +30,7 @@ pub mod mcp;
 pub mod occurrence;
 pub mod operations;
 pub mod rebrief;
+mod rights;
 pub mod wake_files;
 
 pub use colony::{
@@ -767,9 +767,9 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
                  already have read them. `message_ack` (by {name}) marks one handled. They are: ",
                 messages.len()
             ));
-            let shown: Vec<String> = messages
+            let omitted = messages.len().saturating_sub(WAITING_SHOWN);
+            let shown: Vec<String> = messages[omitted..]
                 .iter()
-                .take(WAITING_SHOWN)
                 .map(|message| {
                     format!(
                         "{:x} from {}: \"{}\"",
@@ -778,10 +778,9 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
                 })
                 .collect();
             text.push_str(&shown.join("; "));
-            if messages.len() > WAITING_SHOWN {
+            if omitted > 0 {
                 text.push_str(&format!(
-                    "; and {} more (`orient_poll`, persona {name}, peek true)",
-                    messages.len() - WAITING_SHOWN
+                    "; and {omitted} older (`orient_poll`, persona {name}, peek true)"
                 ));
             }
             text.push_str(
@@ -1680,16 +1679,28 @@ mod tests {
             text.contains(&format!("`zooid show fapoh --run {worker:x}` reads it.")),
             "the excerpt keeps the run a finished zooid names: {text}"
         );
-        for shown in &messages[..WAITING_SHOWN] {
+        let omitted = messages.len() - WAITING_SHOWN;
+        // Show the newest WAITING_SHOWN unread messages (still in chronological
+        // order) so recent messages from the previous context are never buried
+        // behind older unacknowledged backlog.
+        for shown in &messages[omitted..] {
             assert!(
                 text.contains(&format!("{:x} from agent-cc", shown.id)),
                 "{text}"
             );
         }
-        for unshown in &messages[WAITING_SHOWN..] {
+        let newest_positions: Vec<usize> = messages[omitted..]
+            .iter()
+            .map(|shown| text.find(&format!("{:x} from agent-cc", shown.id)).unwrap())
+            .collect();
+        assert!(
+            newest_positions.windows(2).all(|w| w[0] < w[1]),
+            "shown messages must remain in chronological order: {newest_positions:?}"
+        );
+        for unshown in &messages[..omitted] {
             assert!(!text.contains(&format!("{:x}", unshown.id)), "{text}");
         }
-        assert!(text.contains("and 2 more"), "{text}");
+        assert!(text.contains("and 2 older"), "{text}");
         // A bounded excerpt on one line, not the whole message.
         assert!(!text.contains("detail\n"), "{text}");
         assert!(text.len() < 12 * 1_000, "{} bytes", text.len());

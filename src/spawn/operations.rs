@@ -7068,6 +7068,7 @@ impl Spawn {
         let mut init = (handoff.is_some() && observe.is_some())
             .then(|| InitReader::new(self.launch.file(&request.name, "report"), request.provider));
         let mut started = None;
+        let mut unread_cutoff = None;
         let mut despawn_watch = crate::storage::ScopeWatch::default();
         let mut round = 0u64;
         loop {
@@ -7081,7 +7082,21 @@ impl Spawn {
             }
             if started.is_none() {
                 match self.run_started(request.run) {
-                    Ok(found) => started = found,
+                    Ok(found) => {
+                        if let Some((run_start, _, _)) = &found {
+                            unread_cutoff = match self.unread_cutoff(request.run, *run_start) {
+                                Ok(cutoff) => Some(cutoff),
+                                Err(error) => {
+                                    eprintln!(
+                                        "zooid feed {}: reading unread cutoff failed: {error:#}",
+                                        request.name
+                                    );
+                                    Some(*run_start)
+                                }
+                            };
+                        }
+                        started = found;
+                    }
                     Err(error) => eprintln!(
                         "zooid feed {}: reading the run's start failed: {error:#}",
                         request.name
@@ -7090,6 +7105,7 @@ impl Spawn {
             }
             if let Some((started, continued, from)) = &started {
                 let started = *started;
+                let unread_cutoff = unread_cutoff.unwrap_or(started);
                 if let (Some(handoff), false) = (&handoff, in_custody) {
                     match handoff.open(request.run, *from) {
                         Ok(()) => {
@@ -7193,14 +7209,21 @@ impl Spawn {
                         return Ok(FeedEnd::AgentGone);
                     }
                 } else if let Some(claude) = claude.as_mut() {
-                    if let Some(end) = self.feed_claude(request, started, claude, out)? {
+                    if let Some(end) =
+                        self.feed_claude(request, started, unread_cutoff, claude, out)?
+                    {
                         return Ok(end);
                     }
                 } else {
                     match self.news.news(&self.storage, &request.name) {
                         Ok(items) => {
-                            let new =
-                                self.undelivered(&request.name, request.run, started, items)?;
+                            let new = self.undelivered(
+                                &request.name,
+                                request.run,
+                                started,
+                                unread_cutoff,
+                                items,
+                            )?;
                             if !new.is_empty() {
                                 let (text, held) = feed_text(&request.name, &new);
                                 let new = &new[..held];
@@ -7349,6 +7372,7 @@ impl Spawn {
         &self,
         request: &FeedRequest,
         started: Epoch,
+        unread_cutoff: Epoch,
         claude: &mut ClaudeFeed,
         out: &mut dyn std::io::Write,
     ) -> Result<Option<FeedEnd>> {
@@ -7481,7 +7505,7 @@ impl Spawn {
                 return Ok(None);
             }
         };
-        let new = self.undelivered(name, run, started, items)?;
+        let new = self.undelivered(name, run, started, unread_cutoff, items)?;
         if new.is_empty() {
             return Ok(None);
         }
@@ -7872,16 +7896,64 @@ impl Spawn {
         Ok(value)
     }
 
+    /// Oldest timestamp an unread message must have to be delivered on `run`'s
+    /// first feeder read instead of treated as historical backlog:
+    /// - When `run` follows a `previous_life` with a recorded `finished_at`,
+    ///   the earliest such end time clamped to `started` (messages from the
+    ///   rollover gap `[prev_end, started]` still arrive live, clock skew
+    ///   cannot hide messages arriving at or after `started`, and earlier
+    ///   unacknowledged backlog is already surfaced in `previous_context_text`
+    ///   without flooding the feeder).
+    /// - Otherwise, the earliest recorded `started_at` across all runs of `run`'s
+    ///   persona (for a resident's first life, `started` itself), so pre-life
+    ///   unread messages from weeks or months earlier never flood a fresh resident.
+    fn unread_cutoff(&self, run: Id, started: Epoch) -> Result<Epoch> {
+        self.observe(|facts, _| {
+            let prev_end = find!(
+                at: IntervalValue,
+                pattern!(facts, [
+                    { run @ attrs::previous_life: _?prev },
+                    { _?prev @ metadata::finished_at: ?at }
+                ])
+            )
+            .filter_map(|at| at.try_from_inline::<(Epoch, Epoch)>().ok())
+            .map(|(from, _)| from)
+            .min();
+            if let Some(prev_end) = prev_end {
+                return Ok(prev_end.min(started));
+            }
+            let first_started = find!(
+                at: IntervalValue,
+                pattern!(facts, [
+                    { run @ attrs::persona: _?persona },
+                    { _?other @
+                        metadata::tag: KIND_RUN,
+                        attrs::persona: _?persona,
+                        metadata::started_at: ?at
+                    }
+                ])
+            )
+            .filter_map(|at| at.try_from_inline::<(Epoch, Epoch)>().ok())
+            .map(|(from, _)| from)
+            .min()
+            .map_or(started, |earliest| earliest.min(started));
+            Ok(first_started)
+        })
+    }
+
     /// The items not yet delivered to `name` in `run`, not recorded as
     /// delivered yet ([`Self::delivered`] does that once they are sent).
-    /// The run's first feeder read records what is the context's past (not an
-    /// unread message, and not after `started`) as delivered; a feeder
-    /// started again in the same run does not take a past again.
+    /// The run's first feeder read records what is the context's past as
+    /// delivered: non-message news not after `started`, and unread messages
+    /// strictly older than `unread_cutoff` (the previous life's end, or the
+    /// resident's first life's start). Undated unread messages stay deliverable.
+    /// A feeder started again in the same run does not take a past again.
     fn undelivered(
         &self,
         name: &str,
         run: Id,
         started: Epoch,
+        unread_cutoff: Epoch,
         items: Vec<NewsItem>,
     ) -> Result<Vec<NewsItem>> {
         self.with_inbox_state(name, run, |state| {
@@ -7892,7 +7964,11 @@ impl Spawn {
                 if state.shown.contains(&item.id) {
                     continue;
                 }
-                let past = !item.unread_message && item.at.is_none_or(|at| at < started);
+                let past = if item.unread_message {
+                    item.at.is_some_and(|at| at < unread_cutoff)
+                } else {
+                    item.at.is_none_or(|at| at < started)
+                };
                 if first && past {
                     state.shown.push(item.id);
                     continue;
@@ -10646,13 +10722,11 @@ mod tests {
         assert!(shown.notes.is_empty(), "{:?}", shown.notes);
         let strict = shared_spawn.show(&launched.name).unwrap();
         assert_eq!(strict.name, launched.name);
-        let (_, sampled, host, deps) = observe_scope_watched(
-            &shared,
-            DEFAULT_SCOPE_ID,
-            "Spawn",
-            |facts, reader, _| show_in(facts, reader, &launched.name),
-        )
-        .unwrap();
+        let (_, sampled, host, deps) =
+            observe_scope_watched(&shared, DEFAULT_SCOPE_ID, "Spawn", |facts, reader, _| {
+                show_in(facts, reader, &launched.name)
+            })
+            .unwrap();
         assert!(
             !deps.all_records && !deps.all_blobs,
             "observe_scope_watched must stay scope-local (all_records == false, all_blobs == false)"
@@ -17582,6 +17656,179 @@ mod tests {
             )
             .unwrap();
         (end, fed_texts(&out))
+    }
+
+    fn dated_item(id: Id, text: &str, unread_message: bool, at: Epoch) -> NewsItem {
+        NewsItem {
+            id,
+            text: text.to_owned(),
+            unread_message,
+            at: Some(at),
+        }
+    }
+
+    #[test]
+    fn the_feeder_treats_pre_life_unread_messages_as_past_without_dropping_live_ones() {
+        let f = fixture();
+        let mut request = named(&f, "Fresh resident.", "backlog-first", true);
+        request.provider = Provider::Agy;
+        let launched = f.spawn.run(&request).unwrap();
+        let (started, _, _) = f.spawn.run_started(launched.run).unwrap().unwrap();
+        assert_eq!(
+            f.spawn.unread_cutoff(launched.run, started).unwrap(),
+            started
+        );
+
+        let ancient = dated_item(
+            byte_id(101),
+            "News: 30-day-old unread backlog",
+            true,
+            started - hifitime::Duration::from_seconds(30.0 * 86_400.0),
+        );
+        let at_start = dated_item(byte_id(102), "News: message right at start", true, started);
+        let live = dated_item(
+            byte_id(103),
+            "News: live message after start",
+            true,
+            started + hifitime::Duration::from_seconds(10.0),
+        );
+        let undated = item(byte_id(104), "News: undated scripted message", true);
+
+        let news = ScriptedNews::default();
+        *news.reads.lock().unwrap() = vec![vec![
+            ancient.clone(),
+            at_start.clone(),
+            live.clone(),
+            undated.clone(),
+        ]];
+        let spawn = f.spawn.clone().with_news(Arc::new(news));
+        let (end, texts) = feed_once(&spawn, "backlog-first", launched.run, 1);
+        assert_eq!(end, FeedEnd::Rounds);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            !texts[1].contains("30-day-old unread backlog"),
+            "{}",
+            texts[1]
+        );
+        assert!(texts[1].contains("message right at start"), "{}", texts[1]);
+        assert!(
+            texts[1].contains("live message after start"),
+            "{}",
+            texts[1]
+        );
+        assert!(
+            texts[1].contains("undated scripted message"),
+            "{}",
+            texts[1]
+        );
+
+        // A restarted feeder in the same run must not re-deliver the ancient backlog.
+        let news = ScriptedNews::default();
+        *news.reads.lock().unwrap() = vec![vec![ancient]];
+        let spawn = f.spawn.clone().with_news(Arc::new(news));
+        let (_, texts) = feed_once(&spawn, "backlog-first", launched.run, 1);
+        assert_eq!(
+            texts.len(),
+            1,
+            "ancient backlog must stay suppressed: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_feeder_uses_previous_life_end_as_unread_cutoff_across_rollover() {
+        let f = fixture();
+        let mut req1 = named(&f, "Resident life.", "backlog-roll", true);
+        req1.provider = Provider::Agy;
+        let run1 = f.spawn.run(&req1).unwrap();
+        let (start1, _, _) = f.spawn.run_started(run1.run).unwrap().unwrap();
+        let end1 = start1 - hifitime::Duration::from_seconds(10.0);
+        // Record Run 1's finished_at explicitly in the past relative to start2
+        // so Run 2 starts after a known gap [end1, start2].
+        let run1_id = ExclusiveId::force(run1.run);
+        let end1_val = crate::clock::point(end1).unwrap();
+        f.spawn
+            .publish(entity! {
+                &run1_id @
+                metadata::finished_at: end1_val,
+                attrs::archive_imported: 0u64,
+            })
+            .unwrap();
+        *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+
+        let mut req2 = named(&f, "Resident life.", "backlog-roll", true);
+        req2.provider = Provider::Agy;
+        req2.zooid.previous_context = Some(run1.run);
+        let run2 = f.spawn.run(&req2).unwrap();
+        let (start2, _, _) = f.spawn.run_started(run2.run).unwrap().unwrap();
+        assert!(end1 < start2, "end1={end1} start2={start2}");
+        assert_eq!(f.spawn.unread_cutoff(run2.run, start2).unwrap(), end1);
+        // Clock skew where previous_life finished_at is after started must clamp to started.
+        let skewed_start = end1 - hifitime::Duration::from_seconds(2.0);
+        assert_eq!(
+            f.spawn.unread_cutoff(run2.run, skewed_start).unwrap(),
+            skewed_start
+        );
+
+        let before_end1 = dated_item(
+            byte_id(111),
+            "News: left unacked in life 1",
+            true,
+            end1 - hifitime::Duration::from_seconds(30.0),
+        );
+        let in_gap = dated_item(
+            byte_id(112),
+            "News: arrived during rollover gap",
+            true,
+            end1 + hifitime::Duration::from_seconds(5.0),
+        );
+        assert!(in_gap.at.unwrap() < start2);
+        let after_start2 = dated_item(
+            byte_id(113),
+            "News: arrived live in life 2",
+            true,
+            start2 + hifitime::Duration::from_seconds(5.0),
+        );
+
+        let news = ScriptedNews::default();
+        *news.reads.lock().unwrap() = vec![vec![before_end1, in_gap, after_start2]];
+        let spawn = f.spawn.clone().with_news(Arc::new(news));
+        let (_, texts) = feed_once(&spawn, "backlog-roll", run2.run, 1);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(!texts[1].contains("left unacked in life 1"), "{}", texts[1]);
+        assert!(
+            texts[1].contains("arrived during rollover gap"),
+            "{}",
+            texts[1]
+        );
+        assert!(texts[1].contains("arrived live in life 2"), "{}", texts[1]);
+
+        // Fallback when a fresh run of an existing persona has no previous_life
+        // (e.g. re-declared after despawn / started by hand) or when
+        // previous_life has no synced finished_at yet: cutoff falls back to the
+        // persona's earliest recorded life start (start1), filtering pre-life
+        // backlog while keeping live work.
+        let run2_id = ExclusiveId::force(run2.run);
+        let end2_val = crate::clock::point(start2 + hifitime::Duration::from_seconds(1.0)).unwrap();
+        f.spawn
+            .publish(entity! {
+                &run2_id @
+                metadata::finished_at: end2_val,
+                attrs::archive_imported: 0u64,
+            })
+            .unwrap();
+        *f.launcher.state.lock().unwrap() = "inactive".to_owned();
+        let mut req3 = named(&f, "Resident life.", "backlog-roll", true);
+        req3.provider = Provider::Agy;
+        let run3 = f.spawn.run(&req3).unwrap();
+        let (start3, _, _) = f.spawn.run_started(run3.run).unwrap().unwrap();
+        assert_eq!(f.spawn.unread_cutoff(run3.run, start3).unwrap(), start1);
+        // Even with an explicit previous_life link whose finished_at has not arrived yet:
+        let run3_id = ExclusiveId::force(run3.run);
+        let unsettled_prev = byte_id(119);
+        f.spawn
+            .publish(entity! { &run3_id @ attrs::previous_life: unsettled_prev })
+            .unwrap();
+        assert_eq!(f.spawn.unread_cutoff(run3.run, start3).unwrap(), start1);
     }
 
     #[test]
