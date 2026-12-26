@@ -1526,17 +1526,115 @@ pub mod voxtral_room {
         sub_turns[best_idx].speaker.clone()
     }
 
+    /// Pluggable speech-overlap gate evaluated over Voxtral Layer-16 frames
+    /// (`[n_frames, 1280]`) collected during the single transcription pass.
+    /// Implemented natively for `mary::models::voxtral::overlap::VoxtralOverlapDetector<B>`.
+    pub trait RoomOverlapGate {
+        fn check_l16(&self, frames: &[f32], n_frames: usize) -> Result<(bool, f32)>;
+    }
+
+    impl<B: mary::models::campplus::Backend> RoomOverlapGate
+        for mary::models::voxtral::overlap::VoxtralOverlapDetector<B>
+    {
+        fn check_l16(&self, frames: &[f32], n_frames: usize) -> Result<(bool, f32)> {
+            self.is_overlap(frames, n_frames)
+        }
+    }
+
+    pub(super) fn transcribe_with_prosody(
+        ears: &mary::hear::Ears,
+        pcm_16k: &[f32],
+    ) -> (String, mary::hear::ProsodyFrames) {
+        let mut listening = Some(ears.listen_with_prosody(DELAY_MS));
+        let mut text = String::new();
+        let mut prosody_frames: Vec<f32> = Vec::new();
+        let mut prosody_count = 0usize;
+        let mut prosody_dim = 0usize;
+        let mut append_pf = |pf: mary::hear::ProsodyFrames| {
+            if pf.count > 0 && pf.dim > 0 {
+                if prosody_dim == 0 {
+                    prosody_dim = pf.dim;
+                }
+                if pf.dim == prosody_dim {
+                    prosody_frames.extend_from_slice(&pf.frames);
+                    prosody_count += pf.count;
+                }
+            }
+        };
+
+        let mut remaining = pcm_16k;
+        while !remaining.is_empty() {
+            let active = listening.as_mut().expect("active stream");
+            if active.is_finished() {
+                break;
+            }
+            if active.is_full() {
+                let full = listening.take().expect("active stream");
+                let (tail, pf) = full.finish_with_prosody();
+                text.push_str(&tail);
+                append_pf(pf);
+                listening = Some(ears.listen_with_prosody(DELAY_MS));
+                continue;
+            }
+            let room = active.room();
+            let (now, later) = remaining.split_at(remaining.len().min(room));
+            text.push_str(&active.push(now));
+            let (pf, _) = active.drain_prosody_with_rms();
+            append_pf(pf);
+            remaining = later;
+        }
+        if let Some(active) = listening.take() {
+            let (tail, pf) = active.finish_with_prosody();
+            text.push_str(&tail);
+            append_pf(pf);
+        }
+
+        (
+            text.trim().to_owned(),
+            mary::hear::ProsodyFrames {
+                frames: prosody_frames,
+                count: prosody_count,
+                dim: prosody_dim,
+            },
+        )
+    }
+
+    pub(super) fn evaluate_overlap_gate(
+        gate: &dyn RoomOverlapGate,
+        pf: &mary::hear::ProsodyFrames,
+    ) -> Result<Option<f32>> {
+        if pf.count == 0 || pf.dim != mary::models::voxtral::overlap::OVERLAP_DIM {
+            return Ok(None);
+        }
+        let (is_ovl, score) = gate.check_l16(&pf.frames, pf.count)?;
+        Ok(is_ovl.then_some(score))
+    }
+
     /// Live Voxtral Realtime NVFP4 room backend reusing any owned or borrowed
     /// `mary::hear::Ears` (zero second GPU weight copy) alongside
-    /// [`VoxtralRoomDiarizerEngine`].
+    /// [`VoxtralRoomDiarizerEngine`] and an optional [`RoomOverlapGate`].
     pub struct VoxtralRoomBackend<E> {
         ears: E,
         engine: VoxtralRoomDiarizerEngine,
+        overlap: Option<Box<dyn RoomOverlapGate>>,
     }
 
     impl<E: Borrow<mary::hear::Ears>> VoxtralRoomBackend<E> {
         pub fn new(ears: E, engine: VoxtralRoomDiarizerEngine) -> Self {
-            Self { ears, engine }
+            Self {
+                ears,
+                engine,
+                overlap: None,
+            }
+        }
+
+        /// Attach a native Voxtral L16 overlap gate (for example the strict
+        /// room-wise 1% `VoxtralOverlapDetector`) so overlapping turns emit
+        /// [`RoomSpeakerLabel::Overlap`] without creating phantom guests or
+        /// mutating speaker prototypes.
+        pub fn with_overlap_detector(mut self, detector: impl RoomOverlapGate + 'static) -> Self {
+            self.overlap = Some(Box::new(detector));
+            self
         }
 
         pub fn engine(&self) -> &VoxtralRoomDiarizerEngine {
@@ -1558,60 +1656,21 @@ pub mod voxtral_room {
                 bail!("room utterance PCM cannot be empty");
             }
             let frame_rms = per_frame_rms_16k(pcm_16k);
-            let mut listening = Some(self.ears.borrow().listen_with_prosody(DELAY_MS));
-            let mut text = String::new();
-            let mut prosody_frames: Vec<f32> = Vec::new();
-            let mut prosody_count = 0usize;
-            let mut prosody_dim = 0usize;
-            let mut append_pf = |pf: mary::hear::ProsodyFrames| {
-                if pf.count > 0 && pf.dim > 0 {
-                    if prosody_dim == 0 {
-                        prosody_dim = pf.dim;
-                    }
-                    if pf.dim == prosody_dim {
-                        prosody_frames.extend_from_slice(&pf.frames);
-                        prosody_count += pf.count;
-                    }
+            let (text, pf) = transcribe_with_prosody(self.ears.borrow(), pcm_16k);
+            if let Some(gate) = &self.overlap {
+                if let Some(score) = evaluate_overlap_gate(gate.as_ref(), &pf)? {
+                    return Ok(RoomUtteranceAnalysis {
+                        text,
+                        speaker: RoomSpeakerLabel::Overlap { score },
+                        sub_turns: Vec::new(),
+                    });
                 }
-            };
-
-            let mut remaining = pcm_16k;
-            while !remaining.is_empty() {
-                let active = listening.as_mut().expect("active stream");
-                if active.is_finished() {
-                    break;
-                }
-                if active.is_full() {
-                    let full = listening.take().expect("active stream");
-                    let (tail, pf) = full.finish_with_prosody();
-                    text.push_str(&tail);
-                    append_pf(pf);
-                    listening = Some(self.ears.borrow().listen_with_prosody(DELAY_MS));
-                    continue;
-                }
-                let room = active.room();
-                let (now, later) = remaining.split_at(remaining.len().min(room));
-                text.push_str(&active.push(now));
-                let (pf, _) = active.drain_prosody_with_rms();
-                append_pf(pf);
-                remaining = later;
             }
-            if let Some(active) = listening.take() {
-                let (tail, pf) = active.finish_with_prosody();
-                text.push_str(&tail);
-                append_pf(pf);
-            }
-
-            let pf = mary::hear::ProsodyFrames {
-                frames: prosody_frames,
-                count: prosody_count,
-                dim: prosody_dim,
-            };
             let (speaker, sub_turns) =
                 self.engine
                     .attribute_and_diarize_with_bearing(&pf, &frame_rms, bearing)?;
             Ok(RoomUtteranceAnalysis {
-                text: text.trim().to_owned(),
+                text,
                 speaker,
                 sub_turns,
             })
@@ -1708,10 +1767,14 @@ pub mod campplus_room {
     }
 
     /// Supply an existing Ears instance or omit transcription entirely.
+    /// When both `ears` and an optional [`super::RoomOverlapGate`] are attached,
+    /// `process_utterance` transcribes via `listen_with_prosody` first and skips
+    /// CAM++ encoding and guest mutation whenever overlap is detected.
     pub struct CampPlusRoomBackend<E, C> {
         ears: Option<E>,
         encoder: C,
         engine: CampPlusRoomDiarizerEngine,
+        overlap: Option<Box<dyn super::RoomOverlapGate>>,
     }
 
     impl<E, C> CampPlusRoomBackend<E, C> {
@@ -1720,7 +1783,17 @@ pub mod campplus_room {
                 ears,
                 encoder,
                 engine,
+                overlap: None,
             }
+        }
+
+        /// Attach a Voxtral L16 overlap gate used when `ears` is present.
+        pub fn with_overlap_detector(
+            mut self,
+            detector: impl super::RoomOverlapGate + 'static,
+        ) -> Self {
+            self.overlap = Some(Box::new(detector));
+            self
         }
 
         pub fn engine_mut(&mut self) -> &mut CampPlusRoomDiarizerEngine {
@@ -1737,6 +1810,27 @@ pub mod campplus_room {
             bearing: Option<AudioBearing>,
         ) -> Result<RoomUtteranceAnalysis> {
             ensure!(!pcm_16k.is_empty(), "room utterance PCM cannot be empty");
+            if let (Some(ears), Some(gate)) = (&self.ears, &self.overlap) {
+                let (text, pf) =
+                    super::voxtral_room::transcribe_with_prosody(ears.borrow(), pcm_16k);
+                if let Some(score) =
+                    super::voxtral_room::evaluate_overlap_gate(gate.as_ref(), &pf)?
+                {
+                    return Ok(RoomUtteranceAnalysis {
+                        text,
+                        speaker: RoomSpeakerLabel::Overlap { score },
+                        sub_turns: Vec::new(),
+                    });
+                }
+                let clip = self.encoder.encode_pcm(pcm_16k)?;
+                let speaker = self.engine.assign(&clip, bearing)?;
+                return Ok(RoomUtteranceAnalysis {
+                    text,
+                    speaker,
+                    sub_turns: Vec::new(),
+                });
+            }
+
             let clip = self.encoder.encode_pcm(pcm_16k)?;
             let speaker = self.engine.assign(&clip, bearing)?;
             let mut text = String::new();
@@ -1762,6 +1856,8 @@ pub mod campplus_room {
 
 #[cfg(feature = "discord-hearing")]
 pub use campplus_room::{CampPlusRoomBackend, CampPlusRoomDiarizerEngine};
+#[cfg(feature = "discord-hearing")]
+pub use voxtral_room::RoomOverlapGate;
 
 #[cfg(test)]
 mod tests {
@@ -2698,6 +2794,58 @@ mod tests {
             assert_eq!(turns.len(), 2, "expected 2 sub-turns under concurrent heads, got {turns:?}");
             assert!(matches!(turns[0].speaker, RoomSpeakerLabel::Known { person, .. } if person == alpha));
             assert!(matches!(turns[1].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        }
+
+        #[test]
+        fn room_overlap_gate_flags_l16_overlap_and_fails_soft_on_empty_or_wrong_dim() {
+            struct ThresholdFirstFeatureGate(f32);
+            impl RoomOverlapGate for ThresholdFirstFeatureGate {
+                fn check_l16(&self, frames: &[f32], n_frames: usize) -> Result<(bool, f32)> {
+                    let dim = mary::models::voxtral::overlap::OVERLAP_DIM;
+                    anyhow::ensure!(frames.len() == n_frames * dim);
+                    let score = frames[0] * 2.0;
+                    Ok((score >= self.0, score))
+                }
+            }
+
+            let gate = ThresholdFirstFeatureGate(
+                mary::models::voxtral::overlap::STRICT_ARRAY_CUTOFF,
+            );
+            let dim = mary::models::voxtral::overlap::OVERLAP_DIM;
+
+            let mut solo = vec![0.0f32; 4 * dim];
+            solo[0] = 0.5;
+            let solo_pf = ProsodyFrames {
+                frames: solo,
+                count: 4,
+                dim,
+            };
+            assert!(evaluate_overlap_gate(&gate, &solo_pf).unwrap().is_none());
+
+            let mut ovl = vec![0.0f32; 4 * dim];
+            ovl[0] = 2.5;
+            let ovl_pf = ProsodyFrames {
+                frames: ovl,
+                count: 4,
+                dim,
+            };
+            let score = evaluate_overlap_gate(&gate, &ovl_pf)
+                .unwrap()
+                .expect("overlap must fire");
+            assert!((score - 5.0).abs() < 1e-6);
+
+            let wrong_dim_pf = ProsodyFrames {
+                frames: vec![1.0; 16],
+                count: 4,
+                dim: 4,
+            };
+            assert!(evaluate_overlap_gate(&gate, &wrong_dim_pf).unwrap().is_none());
+            let empty_pf = ProsodyFrames {
+                frames: Vec::new(),
+                count: 0,
+                dim,
+            };
+            assert!(evaluate_overlap_gate(&gate, &empty_pf).unwrap().is_none());
         }
     }
 }
