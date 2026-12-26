@@ -142,6 +142,8 @@ pub(crate) struct Segment {
     pub(crate) rate: usize,
     pub(crate) start_s: f64,
     pub(crate) end_s: f64,
+    /// True only when the hard `max_utt_s` cap forced the split instead of silence.
+    pub(crate) forced_split: bool,
 }
 
 impl Segment {
@@ -316,7 +318,7 @@ impl Segmenter {
             }
             if self.in_speech && self.current.len() as f32 >= self.cfg.max_utt_s * self.rate as f32
             {
-                self.close(emit);
+                self.close_with_reason(emit, true);
             }
         }
         self.samples_seen += frame.len() as u64;
@@ -333,6 +335,10 @@ impl Segmenter {
     }
 
     fn close(&mut self, emit: &mut impl FnMut(Segment)) {
+        self.close_with_reason(emit, false);
+    }
+
+    fn close_with_reason(&mut self, emit: &mut impl FnMut(Segment), forced_split: bool) {
         let samples = std::mem::take(&mut self.current);
         self.in_speech = false;
         self.speech_run = 0;
@@ -347,6 +353,7 @@ impl Segmenter {
                 rate: self.rate,
                 start_s,
                 end_s,
+                forced_split,
             });
         }
     }

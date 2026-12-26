@@ -174,7 +174,7 @@ discord-voice = ["voice", "dep:songbird", "dep:symphonia", "dep:async-trait"]
 # turns each into text, stored with its audio as a message in the voice
 # channel under the user who said it. Off by default, like discord-voice,
 # which it builds on.
-discord-hearing = ["discord-voice", "songbird/receive", "mary/voxtral-cuda"]
+discord-hearing = ["discord-voice", "songbird/receive", "mary/voxtral-cuda", "mary/silero-vad"]
 
 [[example]]
 name = "branch_timeline"

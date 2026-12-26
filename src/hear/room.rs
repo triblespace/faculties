@@ -271,6 +271,7 @@ pub struct RoomUtterance {
     pub start_s: f64,
     pub end_s: f64,
     pub dur_s: f64,
+    pub forced_split: bool,
     pub text: String,
     pub speaker: RoomSpeakerLabel,
     pub sub_turns: Vec<RoomSubTurn>,
@@ -282,7 +283,8 @@ pub struct RoomUtterance {
 
 impl RoomUtterance {
     /// Compact human- and resident-readable transcript line with speaker,
-    /// multi-speaker sub-turn switch cue (if any), and acoustic bearing.
+    /// multi-speaker sub-turn switch cue (if any), acoustic bearing, and
+    /// explicit `[cont]` suffix when a hard max-duration cap forced the split.
     pub fn format_line(&self) -> String {
         let who = if self.sub_turns.len() > 1 {
             self.sub_turns
@@ -293,9 +295,10 @@ impl RoomUtterance {
         } else {
             self.speaker.display_name()
         };
+        let suffix = if self.forced_split { " [cont]" } else { "" };
         match self.bearing {
-            Some(b) => format!("[{who} | {}] {}", b.format_short(), self.text.trim()),
-            None => format!("[{who}] {}", self.text.trim()),
+            Some(b) => format!("[{who} | {}] {}{suffix}", b.format_short(), self.text.trim()),
+            None => format!("[{who}] {}{suffix}", self.text.trim()),
         }
     }
 }
@@ -359,10 +362,86 @@ pub trait RoomHearBackend {
     ) -> Result<RoomUtteranceAnalysis>;
 }
 
+/// Completed speech segment emitted by a [`RoomSegmenter`], carrying explicit
+/// `forced_split` provenance when a hard max-duration ceiling closed the segment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomVadSegment {
+    pub samples: Vec<f32>,
+    pub rate: usize,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub forced_split: bool,
+}
+
+impl RoomVadSegment {
+    pub fn dur_s(&self) -> f64 {
+        self.end_s - self.start_s
+    }
+}
+
+/// Pluggable streaming speech segmenter for [`RoomListener`].
+///
+/// Defaults to [`EnergyRoomSegmenter`] (`VadConfig::room_far_field`), and under
+/// `discord-hearing` accepts native Burn [`SileroRoomSegmenter`] for far-field
+/// rooms where broadband RMS energy cannot separate speech from stationary noise.
+pub trait RoomSegmenter {
+    fn in_speech(&self) -> bool;
+    fn push_24k(
+        &mut self,
+        samples_24k: &[f32],
+        on_segment: &mut dyn FnMut(RoomVadSegment),
+    ) -> Result<()>;
+    fn flush(&mut self, on_segment: &mut dyn FnMut(RoomVadSegment)) -> Result<()>;
+}
+
+/// Default broadband RMS energy room segmenter wrapping [`Segmenter`].
+pub struct EnergyRoomSegmenter {
+    inner: Segmenter,
+}
+
+impl EnergyRoomSegmenter {
+    pub fn new(cfg: RoomHearConfig) -> Self {
+        Self {
+            inner: Segmenter::new(CAPTURE_RATE, cfg.vad_config()),
+        }
+    }
+
+    fn map_seg(seg: Segment) -> RoomVadSegment {
+        RoomVadSegment {
+            samples: seg.samples,
+            rate: seg.rate,
+            start_s: seg.start_s,
+            end_s: seg.end_s,
+            forced_split: seg.forced_split,
+        }
+    }
+}
+
+impl RoomSegmenter for EnergyRoomSegmenter {
+    fn in_speech(&self) -> bool {
+        self.inner.captured().is_some()
+    }
+
+    fn push_24k(
+        &mut self,
+        samples_24k: &[f32],
+        on_segment: &mut dyn FnMut(RoomVadSegment),
+    ) -> Result<()> {
+        self.inner
+            .push(samples_24k, &mut |seg| on_segment(Self::map_seg(seg)));
+        Ok(())
+    }
+
+    fn flush(&mut self, on_segment: &mut dyn FnMut(RoomVadSegment)) -> Result<()> {
+        self.inner.flush(&mut |seg| on_segment(Self::map_seg(seg)));
+        Ok(())
+    }
+}
+
 /// Stateful single-microphone room listener over 24 kHz Soma frames.
 pub struct RoomListener<B> {
     cfg: RoomHearConfig,
-    segmenter: Segmenter,
+    segmenter: Box<dyn RoomSegmenter>,
     bearing: BearingAccumulator,
     active_frames_in_burst: usize,
     backend: B,
@@ -370,6 +449,17 @@ pub struct RoomListener<B> {
 
 impl<B: RoomHearBackend> RoomListener<B> {
     pub fn new(cfg: RoomHearConfig, backend: B) -> Result<Self> {
+        let segmenter = EnergyRoomSegmenter::new(cfg);
+        Self::with_segmenter(cfg, segmenter, backend)
+    }
+
+    /// Construct a [`RoomListener`] with an explicit speech-content [`RoomSegmenter`]
+    /// (for example [`SileroRoomSegmenter`] on far-field reverberant room mics).
+    pub fn with_segmenter(
+        cfg: RoomHearConfig,
+        segmenter: impl RoomSegmenter + 'static,
+        backend: B,
+    ) -> Result<Self> {
         ensure!(
             cfg.min_dur_s.is_finite() && cfg.min_dur_s >= 0.0,
             "min_dur_s must be finite and nonnegative"
@@ -382,10 +472,9 @@ impl<B: RoomHearBackend> RoomListener<B> {
             cfg.normalize_max_gain_db.is_finite() && cfg.normalize_max_gain_db >= 0.0,
             "normalize_max_gain_db must be finite and nonnegative"
         );
-        let segmenter = Segmenter::new(CAPTURE_RATE, cfg.vad_config());
         Ok(Self {
             cfg,
-            segmenter,
+            segmenter: Box::new(segmenter),
             bearing: BearingAccumulator::default(),
             active_frames_in_burst: 0,
             backend,
@@ -400,9 +489,9 @@ impl<B: RoomHearBackend> RoomListener<B> {
         &mut self.backend
     }
 
-    /// True while the far-field segmenter is currently inside an open speech segment.
+    /// True while the active room segmenter is currently inside an open speech segment.
     pub fn in_speech(&self) -> bool {
-        self.segmenter.captured().is_some()
+        self.segmenter.in_speech()
     }
 
     /// Feed one 24 kHz mono PCM frame (and optional concurrent direction reading)
@@ -412,15 +501,15 @@ impl<B: RoomHearBackend> RoomListener<B> {
         samples_24k: &[f32],
         direction: Option<soma_client::audio_direction::Reading>,
     ) -> Result<Vec<RoomUtterance>> {
-        let mut completed: Vec<(Segment, Option<AudioBearing>)> = Vec::new();
+        let mut completed: Vec<(RoomVadSegment, Option<AudioBearing>)> = Vec::new();
         let bearing = &mut self.bearing;
         let active_frames = &mut self.active_frames_in_burst;
-        self.segmenter.push(samples_24k, &mut |seg| {
+        self.segmenter.push_24k(samples_24k, &mut |seg| {
             completed.push((seg, bearing.take_finished()));
             *active_frames = 0;
-        });
+        })?;
 
-        if self.segmenter.captured().is_some() {
+        if self.segmenter.in_speech() {
             if let Some(reading) = direction {
                 self.bearing.observe(reading);
             }
@@ -441,13 +530,13 @@ impl<B: RoomHearBackend> RoomListener<B> {
 
     /// Flush any trailing open speech segment when the stream ends.
     pub fn flush(&mut self) -> Result<Vec<RoomUtterance>> {
-        let mut completed: Vec<(Segment, Option<AudioBearing>)> = Vec::new();
+        let mut completed: Vec<(RoomVadSegment, Option<AudioBearing>)> = Vec::new();
         let bearing = &mut self.bearing;
         let active_frames = &mut self.active_frames_in_burst;
         self.segmenter.flush(&mut |seg| {
             completed.push((seg, bearing.take_finished()));
             *active_frames = 0;
-        });
+        })?;
         self.bearing.reset();
         self.active_frames_in_burst = 0;
 
@@ -540,7 +629,7 @@ impl<B: RoomHearBackend> RoomListener<B> {
 
     fn finalize_segment(
         &mut self,
-        seg: Segment,
+        seg: RoomVadSegment,
         bearing: Option<AudioBearing>,
     ) -> Result<Option<RoomUtterance>> {
         let dur_s = seg.dur_s();
@@ -548,16 +637,16 @@ impl<B: RoomHearBackend> RoomListener<B> {
             return Ok(None);
         }
         let input_rms = frame_rms(&seg.samples);
-        let normalized_24k = normalize_room_segment_rms(
+        let normalized = normalize_room_segment_rms(
             &seg.samples,
             self.cfg.normalize_target_rms,
             self.cfg.normalize_max_gain_db,
         );
-        let normalized_rms = frame_rms(&normalized_24k);
+        let normalized_rms = frame_rms(&normalized);
         let pcm_16k = if seg.rate == HEAR_RATE {
-            normalized_24k
+            normalized
         } else if seg.rate == CAPTURE_RATE {
-            resample_24k_to_16k(&normalized_24k)
+            resample_24k_to_16k(&normalized)
         } else {
             anyhow::bail!("unsupported room capture sample rate {}", seg.rate);
         };
@@ -571,6 +660,7 @@ impl<B: RoomHearBackend> RoomListener<B> {
             start_s: seg.start_s,
             end_s: seg.end_s,
             dur_s,
+            forced_split: seg.forced_split,
             text: analysis.text,
             speaker: analysis.speaker,
             sub_turns: analysis.sub_turns,
@@ -1859,6 +1949,166 @@ pub use campplus_room::{CampPlusRoomBackend, CampPlusRoomDiarizerEngine};
 #[cfg(feature = "discord-hearing")]
 pub use voxtral_room::RoomOverlapGate;
 
+/// Native Burn Silero VAD v5 streaming room segmenter over 16 kHz resampled
+/// audio, emitting exact padded [`RoomVadSegment`] slices with `forced_split`
+/// provenance and zero ONNX runtime dependency.
+#[cfg(feature = "discord-hearing")]
+pub mod silero_room {
+    use super::{resample_24k_to_16k, RoomSegmenter, RoomVadSegment, HEAR_RATE};
+    use anyhow::Result;
+    use mary::models::silero_vad::{
+        SileroSegment, SileroSegmenter, SileroSegmenterConfig, SileroVad, SileroVadState,
+        CHUNK_SAMPLES, SAMPLE_RATE,
+    };
+    use std::collections::VecDeque;
+
+    pub struct SileroRoomSegmenter<B: mary::models::campplus::Backend> {
+        vad: SileroVad<B>,
+        state: SileroVadState<B>,
+        segmenter: SileroSegmenter,
+        pending_16k: VecDeque<f32>,
+        ring_16k: VecDeque<f32>,
+        ring_start_sample: u64,
+        ring_cap_samples: usize,
+        in_speech: bool,
+    }
+
+    impl<B: mary::models::campplus::Backend> SileroRoomSegmenter<B> {
+        pub fn new(vad: SileroVad<B>, config: SileroSegmenterConfig) -> Result<Self> {
+            let segmenter = SileroSegmenter::new(config)?;
+            let state = vad.state();
+            let cfg = segmenter.config();
+            // Keep enough 16 kHz history to slice any active utterance plus
+            // pre/post speech padding and hangover silence cleanly.
+            let max_ms = u64::from(cfg.max_speech_ms)
+                + u64::from(cfg.min_silence_ms)
+                + 4 * u64::from(cfg.speech_pad_ms)
+                + 2_000;
+            let ring_cap_samples = ((max_ms * SAMPLE_RATE as u64) / 1_000) as usize;
+            Ok(Self {
+                vad,
+                state,
+                segmenter,
+                pending_16k: VecDeque::with_capacity(CHUNK_SAMPLES * 2),
+                ring_16k: VecDeque::with_capacity(ring_cap_samples.min(64_000)),
+                ring_start_sample: 0,
+                ring_cap_samples: ring_cap_samples.max(CHUNK_SAMPLES * 4),
+                in_speech: false,
+            })
+        }
+
+        pub fn reset(&mut self) {
+            self.vad.reset(&mut self.state);
+            self.segmenter.reset();
+            self.pending_16k.clear();
+            self.ring_16k.clear();
+            self.ring_start_sample = 0;
+            self.in_speech = false;
+        }
+
+        /// Feed 16 kHz mono PCM directly (used both internally after 24k->16k
+        /// resampling and by callers with native 16 kHz streams).
+        pub fn push_16k(
+            &mut self,
+            samples_16k: &[f32],
+            on_segment: &mut dyn FnMut(RoomVadSegment),
+        ) -> Result<()> {
+            self.pending_16k.extend(samples_16k.iter().copied());
+            let mut chunk = [0.0f32; CHUNK_SAMPLES];
+            while self.pending_16k.len() >= CHUNK_SAMPLES {
+                for slot in &mut chunk {
+                    *slot = self.pending_16k.pop_front().expect("chunk len checked");
+                }
+                self.push_ring(&chunk);
+                let prob = self.vad.step_512(&mut self.state, &chunk)?;
+                if prob >= self.segmenter.config().prob_on {
+                    self.in_speech = true;
+                }
+                if let Some(seg) = self.segmenter.step(prob)? {
+                    self.in_speech = false;
+                    if let Some(emitted) = self.slice_segment(seg) {
+                        on_segment(emitted);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn push_ring(&mut self, chunk: &[f32]) {
+            self.ring_16k.extend(chunk.iter().copied());
+            while self.ring_16k.len() > self.ring_cap_samples {
+                self.ring_16k.pop_front();
+                self.ring_start_sample += 1;
+            }
+        }
+
+        fn slice_segment(&self, seg: SileroSegment) -> Option<RoomVadSegment> {
+            let start = seg.start_sample.max(self.ring_start_sample);
+            let ring_end = self.ring_start_sample + self.ring_16k.len() as u64;
+            let end = seg.end_sample.min(ring_end);
+            if end <= start {
+                return None;
+            }
+            let rel_start = (start - self.ring_start_sample) as usize;
+            let rel_end = (end - self.ring_start_sample) as usize;
+            let mut samples = Vec::with_capacity(rel_end - rel_start);
+            for idx in rel_start..rel_end {
+                samples.push(self.ring_16k[idx]);
+            }
+            Some(RoomVadSegment {
+                samples,
+                rate: HEAR_RATE,
+                start_s: start as f64 / HEAR_RATE as f64,
+                end_s: end as f64 / HEAR_RATE as f64,
+                forced_split: seg.forced_split,
+            })
+        }
+    }
+
+    impl<B: mary::models::campplus::Backend> RoomSegmenter for SileroRoomSegmenter<B> {
+        fn in_speech(&self) -> bool {
+            self.in_speech
+        }
+
+        fn push_24k(
+            &mut self,
+            samples_24k: &[f32],
+            on_segment: &mut dyn FnMut(RoomVadSegment),
+        ) -> Result<()> {
+            let pcm_16k = resample_24k_to_16k(samples_24k);
+            self.push_16k(&pcm_16k, on_segment)
+        }
+
+        fn flush(&mut self, on_segment: &mut dyn FnMut(RoomVadSegment)) -> Result<()> {
+            if !self.pending_16k.is_empty() {
+                let rem = self.pending_16k.len();
+                let mut padded = [0.0f32; CHUNK_SAMPLES];
+                for slot in padded.iter_mut().take(rem) {
+                    *slot = self.pending_16k.pop_front().expect("pending len checked");
+                }
+                self.push_ring(&padded[..rem]);
+                let prob = self.vad.step_512(&mut self.state, &padded)?;
+                if let Some(seg) = self.segmenter.step(prob)? {
+                    self.in_speech = false;
+                    if let Some(emitted) = self.slice_segment(seg) {
+                        on_segment(emitted);
+                    }
+                }
+            }
+            self.in_speech = false;
+            if let Some(seg) = self.segmenter.finish() {
+                if let Some(emitted) = self.slice_segment(seg) {
+                    on_segment(emitted);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "discord-hearing")]
+pub use silero_room::SileroRoomSegmenter;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2160,6 +2410,7 @@ mod tests {
             start_s: (utc_ms as f64) / 1000.0,
             end_s: (utc_ms as f64) / 1000.0 + 1.2,
             dur_s: 1.2,
+            forced_split: false,
             text: text.to_owned(),
             speaker,
             sub_turns: Vec::new(),
@@ -2473,6 +2724,54 @@ mod tests {
         assert_eq!(drained.utterances.len(), 1);
         assert_eq!(drained.omitted_earlier, 0);
         assert_eq!(collector.buffered_len(), 0);
+    }
+
+    #[test]
+    fn room_listener_propagates_forced_split_and_accepts_custom_segmenter() {
+        struct SingleForcedSegmenter {
+            emitted: bool,
+        }
+        impl RoomSegmenter for SingleForcedSegmenter {
+            fn in_speech(&self) -> bool {
+                !self.emitted
+            }
+            fn push_24k(
+                &mut self,
+                _samples_24k: &[f32],
+                on_segment: &mut dyn FnMut(RoomVadSegment),
+            ) -> Result<()> {
+                if !self.emitted {
+                    self.emitted = true;
+                    on_segment(RoomVadSegment {
+                        samples: vec![0.05; HEAR_RATE],
+                        rate: HEAR_RATE,
+                        start_s: 0.0,
+                        end_s: 1.0,
+                        forced_split: true,
+                    });
+                }
+                Ok(())
+            }
+            fn flush(&mut self, _on_segment: &mut dyn FnMut(RoomVadSegment)) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let backend = CountingMockBackend {
+            calls: 0,
+            observed_rms: Vec::new(),
+            received_bearings: Vec::new(),
+        };
+        let mut listener = RoomListener::with_segmenter(
+            RoomHearConfig::default(),
+            SingleForcedSegmenter { emitted: false },
+            backend,
+        )
+        .expect("listener with custom segmenter");
+        let utts = listener.push_frame(&[0.0; 1_920], None).expect("push");
+        assert_eq!(utts.len(), 1);
+        assert!(utts[0].forced_split);
+        assert!(utts[0].format_line().ends_with("[cont]"));
     }
 
     #[cfg(feature = "discord-hearing")]
