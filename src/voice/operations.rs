@@ -74,6 +74,118 @@ pub struct RouteReceipt {
     pub ignored_private_patterns: Vec<String>,
 }
 
+/// CP01 is a headerless unit vector of 192 little-endian f32 values.
+pub const VOICEPRINT_FORMAT_CP01: &str = "cp01";
+
+pub(super) fn cp01_values(data: &[u8], min_score: f64) -> Result<[f32; 192]> {
+    ensure!(
+        (-1.0..=1.0).contains(&min_score),
+        "invalid CP01 cosine cutoff"
+    );
+    ensure!(data.len() == 768, "expected 768 CP01 bytes");
+    let values =
+        std::array::from_fn(|i| f32::from_le_bytes(data[i * 4..][..4].try_into().unwrap()));
+    let squared_norm = values.iter().map(|x| x * x).sum::<f32>();
+    ensure!(
+        (squared_norm - 1.0).abs() <= 1e-5,
+        "expected unit CP01 vector"
+    );
+    Ok(values)
+}
+
+#[cfg(feature = "discord-hearing")]
+use mary::models::campplus::diarize::Embedding;
+
+/// All readable, active CAM++ prototypes grouped by Relations identity.
+#[cfg(feature = "discord-hearing")]
+#[derive(Default)]
+pub struct LoadedCampPlusBank {
+    people: std::collections::BTreeMap<Id, Vec<(Embedding, f64)>>,
+}
+
+#[cfg(feature = "discord-hearing")]
+impl LoadedCampPlusBank {
+    /// Number of distinct people with a usable prototype.
+    pub fn len(&self) -> usize {
+        self.people.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.people.is_empty()
+    }
+
+    /// Each head has its own cutoff. Only the strongest passing head per
+    /// person competes for first and second place. Abstain on a tied identity.
+    pub fn identify(&self, clip: &Embedding) -> Option<(Id, f32, Option<f32>)> {
+        let mut best = None;
+        let mut runner_up = None;
+        for (&person, heads) in &self.people {
+            let Some(score) = heads
+                .iter()
+                .filter_map(|(center, cutoff)| {
+                    let score = center.cosine(clip);
+                    (f64::from(score) >= *cutoff).then_some(score)
+                })
+                .max_by(f32::total_cmp)
+            else {
+                continue;
+            };
+            if best.is_none_or(|(_, top)| score > top) {
+                runner_up = best.map(|(_, top)| top);
+                best = Some((person, score));
+            } else if runner_up.is_none_or(|second| score > second) {
+                runner_up = Some(score);
+            }
+        }
+        let (person, score) = best?;
+        (runner_up != Some(score)).then_some((person, score, runner_up.map(|s| score - s)))
+    }
+}
+
+#[cfg(feature = "discord-hearing")]
+impl Voice {
+    /// Read stored Rank9 and its unindexed residual in one snapshot. Do not
+    /// fetch Voxtral payloads or build attachments on the audio path.
+    pub fn load_campplus_bank(&self) -> Result<Noted<LoadedCampPlusBank>> {
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = self.storage.open_collection_read_as(
+                writer.store(),
+                COLLECTION_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            let (facts, unread) = crate::storage::stored_facts_with_residual_read(&reader, source)?;
+            let mut notes: Vec<_> = crate::storage::unread_foundations_note("Voice", &unread)
+                .into_iter()
+                .collect();
+            let mut bank = LoadedCampPlusBank::default();
+            let format = voice_model::text_handle(VOICEPRINT_FORMAT_CP01);
+            for row in voice_model::active_voiceprint_rows(&facts) {
+                if row.format != format {
+                    continue;
+                }
+                let decode = || -> Result<Embedding> {
+                    let bytes: anybytes::Bytes = reader.get(row.data)?;
+                    Embedding::new(&cp01_values(bytes.as_ref(), row.min_score)?)
+                };
+                match decode() {
+                    Ok(center) => bank
+                        .people
+                        .entry(row.person)
+                        .or_default()
+                        .push((center, row.min_score)),
+                    Err(err) => {
+                        notes.push(format!("CP01 voiceprint {:X} skipped: {err:#}", row.id))
+                    }
+                }
+            }
+            Ok(Noted { value: bank, notes })
+        })
+    }
+}
+
 /// One active enrolled speaker voiceprint stored in the Voice collection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnrolledVoiceprint {
@@ -493,8 +605,8 @@ impl Voice {
         })
     }
     /// Enroll or update a Relations person's speaker voiceprint in the Voice
-    /// collection, monotonically superseding any prior maximal heads for that
-    /// person. Reads with `complete = true` so a missing foundation never
+    /// collection, superseding prior heads of the same format for that person.
+    /// Reads with `complete = true` so a missing foundation never
     /// silently forks the person's chain.
     pub fn enroll_voiceprint(
         &self,
@@ -513,7 +625,18 @@ impl Voice {
         }
         let format_owned = format.to_owned();
         self.storage().with_session(true, move |session| {
-            let heads = voice_model::voiceprint_head_ids(&session.facts, person);
+            // Keep other encoders' prototypes. Retirement records have no
+            // format and remain predecessors of any subsequent enrollment.
+            let mut heads = voice_model::voiceprint_head_ids(&session.facts, person);
+            let format_handle = voice_model::text_handle(&format_owned);
+            heads.retain(|&head| {
+                use crate::schemas::voice::voiceprint;
+                !find!(
+                    other: voice_model::TextHandle,
+                    pattern!(&session.facts, [{ head @ voiceprint::format: ?other }])
+                )
+                .any(|other| other != format_handle)
+            });
             let fragment = voice_model::voiceprint_fragment(
                 person,
                 data,
@@ -1850,6 +1973,45 @@ mod residual_tests {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn cp01_validation_and_independent_vp03_enrollment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("cp.pile");
+        let key = dir.path().join("cp.key");
+        std::fs::File::create(&pile)?;
+        crate::storage::initialize_signer(&pile, Some(&key))?;
+        let voice = Voice::new(pile, Some(key));
+        let person = Id::new([7; 16]).unwrap();
+        let mut cp = vec![0; 768];
+        let enroll = |data| voice.enroll_voiceprint(person, data, 0.6, VOICEPRINT_FORMAT_CP01);
+        assert!(enroll(vec![0; 767]).is_err());
+        for x in [0.0, 2.0, f32::NAN, f32::INFINITY] {
+            cp[..4].copy_from_slice(&x.to_le_bytes());
+            assert!(enroll(cp.clone()).is_err());
+        }
+        cp[..4].copy_from_slice(&1f32.to_le_bytes());
+        let vp = || {
+            voice.enroll_voiceprint(
+                person,
+                synthetic_vp03(2, &[1., 0.]),
+                0.1,
+                voice_model::VOICEPRINT_FORMAT_VP03,
+            )
+        };
+        vp()?;
+        enroll(cp.clone())?;
+        assert_eq!(voice.voiceprints()?.value.len(), 2);
+        let vp_id = vp()?;
+        let cp_id = enroll(cp)?;
+        let rows = voice.voiceprints()?.value;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.id == vp_id));
+        assert!(rows.iter().any(|r| r.id == cp_id));
+        voice.retire_voiceprint(person)?;
+        assert!(voice.voiceprints()?.value.is_empty());
+        Ok(())
     }
 
     #[test]

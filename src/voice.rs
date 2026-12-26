@@ -22,11 +22,11 @@ pub use mary::models::voxtral::voiceprint::{
 pub use operations::{
     decode_wav_16k_mono, fit_and_calibrate_voiceprint_from_clips,
     fit_and_calibrate_voiceprint_with_ears, fit_voiceprint_from_clips,
-    CalibratedVoiceprintEnrollment, LoadedSpeakerBank, VoiceprintEnrollmentSummary,
+    CalibratedVoiceprintEnrollment, LoadedCampPlusBank, LoadedSpeakerBank, VoiceprintEnrollmentSummary,
     VoiceprintFitStats, VOICEPRINT_ACTIVE_RMS_THRESHOLD, VOICEPRINT_DEFAULT_CG_ITERS,
     VOICEPRINT_DEFAULT_SHRINK_FRAC, VOICEPRINT_SAMPLE_RATE, VOICEPRINT_SAMPLES_PER_FRAME,
 };
-pub use operations::{Channel, EnrolledVoiceprint, RoutePolicy, RouteReceipt, Voice};
+pub use operations::{Channel, EnrolledVoiceprint, RoutePolicy, RouteReceipt, Voice, VOICEPRINT_FORMAT_CP01};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{BTreeSet, HashSet};
@@ -240,6 +240,8 @@ pub fn voiceprint_fragment(
     );
     if format == VOICEPRINT_FORMAT_VP03 {
         validate_vp03_bytes(&data)?;
+    } else if format == VOICEPRINT_FORMAT_CP01 {
+        operations::cp01_values(&data, min_score)?;
     }
     let (lower, upper): (i128, i128) = created_at
         .try_from_inline()

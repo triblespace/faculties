@@ -8,7 +8,9 @@
 //! and (under `discord-hearing`) single-pass Voxtral transcription with live
 //! enrolled-speaker attribution (`LoadedSpeakerBank`), zero-enrollment guest
 //! diarization (`OnlineRoomDiarizer`), back-to-back sub-turn splitting, and
-//! live guest-to-voiceprint promotion.
+//! live guest-to-voiceprint promotion. Alternatively, CampPlusRoomBackend
+//! assigns one speaker per utterance with a dedicated CAM++ model and
+//! optionally borrows the same Voxtral ears for transcription.
 
 use super::operations::{now_ms, CAPTURE_RATE, HEAR_RATE};
 use super::segmenter::{
@@ -1200,6 +1202,150 @@ pub mod voxtral_room {
     }
 }
 
+/// Whole-utterance CAM++ attribution with optional Voxtral transcription.
+/// A bearing can help group anonymous clips but never supplies a name.
+#[cfg(feature = "discord-hearing")]
+pub mod campplus_room {
+    use super::*;
+    use crate::voice::{Voice, VOICEPRINT_FORMAT_CP01};
+    use mary::models::campplus::{
+        diarize::{Embedding, Speaker, SpeakerEmbedDiarizer},
+        CampPlus,
+    };
+    use std::borrow::Borrow;
+
+    pub struct CampPlusRoomDiarizerEngine {
+        voice: Voice,
+        guests: SpeakerEmbedDiarizer,
+    }
+
+    impl CampPlusRoomDiarizerEngine {
+        pub fn new(storage: crate::storage::Storage) -> Self {
+            Self {
+                voice: Voice::with_storage(storage),
+                // Frozen on AMI ES2004a and IS1009a.
+                guests: SpeakerEmbedDiarizer::new(0.63).expect("valid CAM++ cutoff"),
+            }
+        }
+
+        pub fn assign(
+            &mut self,
+            clip: &Embedding,
+            bearing: Option<AudioBearing>,
+        ) -> Result<RoomSpeakerLabel> {
+            let bank = self.voice.load_campplus_bank()?;
+            for note in bank.notes {
+                eprintln!("[hear::room] {note}");
+            }
+            if let Some((person, score, margin)) = bank.value.identify(clip) {
+                let label =
+                    crate::relations::Relations::with_storage(self.voice.storage_handle().clone())
+                        .label(person)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("{person:x}")[..8].to_owned());
+                return Ok(RoomSpeakerLabel::Known {
+                    person,
+                    label,
+                    score: score.into(),
+                    margin: margin.map(f64::from),
+                });
+            }
+            let assignment = self.guests.assign(clip, bearing.map(|b| b.angle_radians))?;
+            let Speaker::Guest(guest_id) = assignment.speaker else {
+                anyhow::bail!("unexpected named speaker in anonymous CAM++ clusters");
+            };
+            Ok(RoomSpeakerLabel::Guest {
+                guest_id,
+                score: assignment.score.unwrap_or_default(),
+                is_new_guest: assignment.created_guest,
+            })
+        }
+
+        /// Publish the exact cluster center before dropping the anonymous label.
+        /// Only Voice owns known identities, so retirement takes effect immediately.
+        pub fn promote_guest_to_person(
+            &mut self,
+            guest_id: u32,
+            person: Id,
+            min_score: f32,
+        ) -> Result<Id> {
+            let center = self
+                .guests
+                .guest_center(guest_id)
+                .context("unknown CAM++ guest")?;
+            let bytes = center
+                .as_array()
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            let id = self.voice.enroll_voiceprint(
+                person,
+                bytes,
+                min_score.into(),
+                VOICEPRINT_FORMAT_CP01,
+            )?;
+            self.guests.retire_guest(guest_id);
+            Ok(id)
+        }
+    }
+
+    /// Supply an existing Ears instance or omit transcription entirely.
+    pub struct CampPlusRoomBackend<E, C> {
+        ears: Option<E>,
+        encoder: C,
+        engine: CampPlusRoomDiarizerEngine,
+    }
+
+    impl<E, C> CampPlusRoomBackend<E, C> {
+        pub fn new(ears: Option<E>, encoder: C, engine: CampPlusRoomDiarizerEngine) -> Self {
+            Self {
+                ears,
+                encoder,
+                engine,
+            }
+        }
+
+        pub fn engine_mut(&mut self) -> &mut CampPlusRoomDiarizerEngine {
+            &mut self.engine
+        }
+    }
+
+    impl<E: Borrow<mary::hear::Ears>, B: mary::models::campplus::Backend> RoomHearBackend
+        for CampPlusRoomBackend<E, CampPlus<B>>
+    {
+        fn process_utterance(
+            &mut self,
+            pcm_16k: &[f32],
+            bearing: Option<AudioBearing>,
+        ) -> Result<RoomUtteranceAnalysis> {
+            ensure!(!pcm_16k.is_empty(), "room utterance PCM cannot be empty");
+            let clip = self.encoder.encode_pcm(pcm_16k)?;
+            let speaker = self.engine.assign(&clip, bearing)?;
+            let mut text = String::new();
+            if let Some(ears) = &self.ears {
+                let mut remaining = pcm_16k;
+                while !remaining.is_empty() {
+                    let mut stream = ears.borrow().listen(480);
+                    let count = stream.room().min(remaining.len());
+                    ensure!(count > 0, "empty Voxtral stream capacity");
+                    text.push_str(&stream.push(&remaining[..count]));
+                    text.push_str(&stream.finish());
+                    remaining = &remaining[count..];
+                }
+            }
+            Ok(RoomUtteranceAnalysis {
+                text: text.trim().to_owned(),
+                speaker,
+                sub_turns: Vec::new(),
+            })
+        }
+    }
+}
+
+#[cfg(feature = "discord-hearing")]
+pub use campplus_room::{CampPlusRoomBackend, CampPlusRoomDiarizerEngine};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1810,5 +1956,152 @@ mod tests {
             assert!(matches!(turns[0].speaker, RoomSpeakerLabel::Known { person, .. } if person == alpha));
             assert!(matches!(turns[1].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
         }
+    }
+}
+
+#[cfg(all(test, feature = "discord-hearing"))]
+mod campplus_tests {
+    use super::*;
+    use crate::storage::{initialize_signer, Storage};
+    use crate::voice::{Voice, VOICEPRINT_FORMAT_CP01};
+    use mary::models::campplus::diarize::Embedding;
+
+    fn clip(x: f32) -> Embedding {
+        let mut v = [0.; 192];
+        v[0] = x;
+        v[1] = (1. - x * x).sqrt();
+        Embedding::new(&v).unwrap()
+    }
+
+    fn bytes(clip: &Embedding) -> Vec<u8> {
+        clip.as_array()
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect()
+    }
+
+    fn scratch(dir: &tempfile::TempDir) -> Result<Storage> {
+        let pile = dir.path().join("room.pile");
+        let key = dir.path().join("room.key");
+        std::fs::File::create(&pile)?;
+        initialize_signer(&pile, Some(&key))?;
+        Ok(Storage::new(pile, Some(key)))
+    }
+
+    #[test]
+    fn seat_bonus_and_promotion_survive_bank_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = scratch(&dir)?;
+        let voice = Voice::with_storage(storage.clone());
+        let person = crate::relations::Relations::with_storage(storage.clone())
+            .add(
+                crate::relations::ProfileInput {
+                    label: "Ada".into(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?
+            .person;
+        let mut room = CampPlusRoomDiarizerEngine::new(storage.clone());
+        let seat = Some(AudioBearing {
+            angle_radians: 0.9,
+            yaw_radians: FRAC_PI_2 - 0.9,
+            front_back_ambiguous: true,
+            samples: 1,
+            read_unix_s: 0.0,
+        });
+        let a = clip(1.);
+        let b = clip(0.55);
+        let mut control = CampPlusRoomDiarizerEngine::new(storage);
+        control.assign(&a, None)?;
+        assert!(matches!(
+            control.assign(&b, None)?,
+            RoomSpeakerLabel::Guest { guest_id: 2, .. }
+        ));
+        assert!(matches!(
+            room.assign(&a, seat)?,
+            RoomSpeakerLabel::Guest {
+                guest_id: 1,
+                is_new_guest: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            room.assign(&b, seat)?,
+            RoomSpeakerLabel::Guest {
+                guest_id: 1,
+                is_new_guest: false,
+                ..
+            }
+        ));
+        assert!(room.promote_guest_to_person(1, person, 1.1).is_err());
+        let id = room.promote_guest_to_person(1, person, 0.8)?;
+        assert!(room.promote_guest_to_person(1, person, 0.8).is_err());
+        let rows = voice.voiceprints()?.value;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].format, "cp01");
+        assert_eq!(rows[0].data, bytes(&Embedding::prototype(&[a.clone(), b])?));
+        assert!(
+            matches!(room.assign(&a, None)?, RoomSpeakerLabel::Known { person: p, label, .. } if p == person && label == "Ada")
+        );
+        voice.retire_voiceprint(person)?;
+        assert!(matches!(
+            room.assign(&a, seat)?,
+            RoomSpeakerLabel::Guest {
+                guest_id: 2,
+                is_new_guest: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_cp01_heads_compete_only_across_people() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = scratch(&dir)?;
+        let voice = Voice::with_storage(storage.clone());
+        let p = Id::new([1; 16]).unwrap();
+        let q = Id::new([2; 16]).unwrap();
+        let mut room = CampPlusRoomDiarizerEngine::new(storage.clone());
+        voice.enroll_voiceprint(p, bytes(&clip(0.8)), 0.7, VOICEPRINT_FORMAT_CP01)?;
+        voice.enroll_voiceprint(q, bytes(&clip(0.7)), 0.6, VOICEPRINT_FORMAT_CP01)?;
+        // No supersedes edges and no downstream maintenance. Both heads
+        // below must reach this same listener through the Rank9 residual.
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let source = storage.open_collection_read_as(
+                writer.store(),
+                crate::schemas::voice::COLLECTION_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            for (x, threshold) in [(0.8, 0.75), (0.95, 0.99)] {
+                writer.commit(
+                    source,
+                    crate::voice::voiceprint_fragment(
+                        p,
+                        bytes(&clip(x)),
+                        threshold,
+                        VOICEPRINT_FORMAT_CP01,
+                        &[],
+                        crate::clock::point_now()?,
+                    )?,
+                )?;
+            }
+            Ok(())
+        })?;
+        let bank = voice.load_campplus_bank()?;
+        assert!(bank.notes.is_empty(), "{:?}", bank.notes);
+        assert_eq!(bank.value.len(), 2);
+        let (person, score, margin) = bank.value.identify(&clip(1.)).unwrap();
+        assert_eq!(person, p);
+        assert!((score - 0.8).abs() < 1e-5 && (margin.unwrap() - 0.1).abs() < 1e-5);
+        assert!(
+            matches!(room.assign(&clip(0.95), None)?, RoomSpeakerLabel::Known { person, score, .. } if person == p && score > 0.999)
+        );
+        Ok(())
     }
 }
