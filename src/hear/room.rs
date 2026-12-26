@@ -17,6 +17,7 @@ use super::segmenter::{
     normalize_room_segment_rms, Segment, Segmenter, VadConfig, ROOM_MAX_GAIN_DB, ROOM_TARGET_RMS,
 };
 use anyhow::{ensure, Context, Result};
+use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -213,6 +214,9 @@ pub enum RoomSpeakerLabel {
         score: f32,
         is_new_guest: bool,
     },
+    Overlap {
+        score: f32,
+    },
     Unattributed {
         reason: String,
     },
@@ -223,8 +227,13 @@ impl RoomSpeakerLabel {
         match self {
             Self::Known { label, .. } => label.clone(),
             Self::Guest { guest_id, .. } => format!("Guest {guest_id}"),
+            Self::Overlap { .. } => "Overlap".to_owned(),
             Self::Unattributed { .. } => "Unknown".to_owned(),
         }
+    }
+
+    pub fn is_overlap(&self) -> bool {
+        matches!(self, Self::Overlap { .. })
     }
 
     pub fn same_speaker_as(&self, other: &Self) -> bool {
@@ -583,6 +592,414 @@ fn frame_rms(samples: &[f32]) -> f32 {
         .sum::<f64>()
         / samples.len() as f64;
     mean_sq.sqrt() as f32
+}
+
+// ---------------------------------------------------------------------------
+// Open-world room addressing & conversation-notes collector
+// ---------------------------------------------------------------------------
+
+/// Caller-supplied addressing policy for [`RoomTableCollector`].
+///
+/// Nothing is hardcoded to a particular persona, speaker, or game: callers pass
+/// the names/aliases and optional turn-handover cues appropriate for the room.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomAddressingConfig {
+    /// Names or aliases that directly address this listener (e.g. own name
+    /// and/or active character name). Empty by default.
+    pub wake_names: Vec<String>,
+    /// Optional turn-handover cues (e.g. tabletop cues). Empty by default.
+    pub turn_cues: Vec<String>,
+    /// Seconds after `note_self_spoke` (or after the last wake) during which a
+    /// reply from the active interlocutor wakes without repeating a wake name.
+    /// Set to `0.0` to disable follow-up wakes.
+    pub follow_up_window_s: f64,
+    /// Angular tolerance (radians) for matching an anonymous `Guest` follow-up
+    /// at the same chair when both utterances carry an [`AudioBearing`].
+    pub follow_up_bearing_rad: f32,
+    /// When true, any non-overlap speaker within `follow_up_window_s` wakes
+    /// (useful for 1-on-1 rooms). Default `false` keeps group rooms quiet when
+    /// bystanders talk across the table.
+    pub follow_up_any_speaker: bool,
+    /// Allow an explicit `wake_names` call inside an `Overlap` utterance to
+    /// wake the listener. `turn_cues` and `FollowUp` stay suppressed on overlap.
+    pub allow_overlap_name_wake: bool,
+    /// Rolling capacity of buffered utterances kept between wakes. Excess older
+    /// utterances are dropped and counted explicitly in `omitted_earlier`.
+    pub max_buffered_notes: usize,
+}
+
+impl Default for RoomAddressingConfig {
+    fn default() -> Self {
+        Self {
+            wake_names: Vec::new(),
+            turn_cues: Vec::new(),
+            follow_up_window_s: 12.0,
+            follow_up_bearing_rad: 0.45,
+            follow_up_any_speaker: false,
+            allow_overlap_name_wake: true,
+            max_buffered_notes: 64,
+        }
+    }
+}
+
+impl RoomAddressingConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.follow_up_window_s.is_finite() && self.follow_up_window_s >= 0.0,
+            "follow_up_window_s must be finite and nonnegative"
+        );
+        ensure!(
+            self.follow_up_bearing_rad.is_finite() && self.follow_up_bearing_rad >= 0.0,
+            "follow_up_bearing_rad must be finite and nonnegative"
+        );
+        ensure!(
+            self.max_buffered_notes >= 1,
+            "max_buffered_notes must be at least 1"
+        );
+        Ok(())
+    }
+}
+
+/// Reason [`RoomTableCollector::observe`] escalated accumulated room notes into
+/// an active wake.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomWakeTrigger {
+    DirectName { matched: String },
+    TurnCue { matched: String },
+    FollowUp { elapsed_s: f64 },
+}
+
+/// Accumulated room utterances delivered on a wake, with explicit omission scope.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomWakeBatch {
+    pub trigger: RoomWakeTrigger,
+    pub utterances: Vec<RoomUtterance>,
+    pub omitted_earlier: usize,
+}
+
+impl RoomWakeBatch {
+    pub fn format_transcript(&self) -> String {
+        format_room_batch(&self.utterances, self.omitted_earlier)
+    }
+}
+
+/// Accumulated room utterances drained for note-keeping without waking a reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomNotesBatch {
+    pub utterances: Vec<RoomUtterance>,
+    pub omitted_earlier: usize,
+}
+
+impl RoomNotesBatch {
+    pub fn format_transcript(&self) -> String {
+        format_room_batch(&self.utterances, self.omitted_earlier)
+    }
+}
+
+/// Outcome of observing one [`RoomUtterance`] at a group table.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomTableAction {
+    /// Utterance had no non-whitespace transcript text; ignored cleanly.
+    IgnoredEmpty,
+    /// Buffered into rolling room notes without waking a turn.
+    NoteOnly,
+    /// Addressed or active follow-up detected; drains rolling notes into one wake.
+    Wake(RoomWakeBatch),
+}
+
+#[derive(Clone, Debug)]
+struct ActiveFloor {
+    utc_ms: u64,
+    speaker: Option<RoomSpeakerLabel>,
+    bearing: Option<AudioBearing>,
+}
+
+/// Buffers single-stream room utterances into rolling notes and wakes only when
+/// addressed by configured name, optional turn cue, or active interlocutor
+/// follow-up within `follow_up_window_s`.
+pub struct RoomTableCollector {
+    cfg: RoomAddressingConfig,
+    wake_tokens: Vec<(String, Vec<String>)>,
+    cue_tokens: Vec<(String, Vec<String>)>,
+    notes: VecDeque<RoomUtterance>,
+    omitted_earlier: usize,
+    active_floor: Option<ActiveFloor>,
+}
+
+impl RoomTableCollector {
+    pub fn new(cfg: RoomAddressingConfig) -> Result<Self> {
+        cfg.validate()?;
+        let wake_tokens = compile_phrase_patterns(&cfg.wake_names);
+        let cue_tokens = compile_phrase_patterns(&cfg.turn_cues);
+        Ok(Self {
+            cfg,
+            wake_tokens,
+            cue_tokens,
+            notes: VecDeque::new(),
+            omitted_earlier: 0,
+            active_floor: None,
+        })
+    }
+
+    pub fn config(&self) -> &RoomAddressingConfig {
+        &self.cfg
+    }
+
+    /// Update addressing configuration live (e.g. changing character name or
+    /// follow-up window) while preserving already-buffered room notes.
+    pub fn set_config(&mut self, cfg: RoomAddressingConfig) -> Result<()> {
+        cfg.validate()?;
+        self.wake_tokens = compile_phrase_patterns(&cfg.wake_names);
+        self.cue_tokens = compile_phrase_patterns(&cfg.turn_cues);
+        self.cfg = cfg;
+        self.enforce_capacity();
+        Ok(())
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.notes.len()
+    }
+
+    pub fn omitted_earlier(&self) -> usize {
+        self.omitted_earlier
+    }
+
+    /// Record that the listener just spoke at `utc_ms`, arming or refreshing
+    /// the follow-up window for the active interlocutor (or opening the floor
+    /// to the first non-overlap responder if the listener initiated the turn).
+    pub fn note_self_spoke(&mut self, utc_ms: u64) {
+        if self.cfg.follow_up_window_s <= 0.0 {
+            self.active_floor = None;
+            return;
+        }
+        match &mut self.active_floor {
+            Some(floor) => {
+                floor.utc_ms = floor.utc_ms.max(utc_ms);
+            }
+            None => {
+                self.active_floor = Some(ActiveFloor {
+                    utc_ms,
+                    speaker: None,
+                    bearing: None,
+                });
+            }
+        }
+    }
+
+    /// Explicitly yield the conversational floor so subsequent table speech
+    /// returns immediately to silent note-keeping until directly addressed.
+    pub fn yield_floor(&mut self) {
+        self.active_floor = None;
+    }
+
+    /// Drain accumulated room notes (for periodic journaling/summarization)
+    /// without waking a spoken turn.
+    pub fn drain_notes(&mut self) -> RoomNotesBatch {
+        let utterances = self.notes.drain(..).collect();
+        let omitted_earlier = std::mem::take(&mut self.omitted_earlier);
+        RoomNotesBatch {
+            utterances,
+            omitted_earlier,
+        }
+    }
+
+    /// Observe one completed [`RoomUtterance`], buffering it into rolling notes
+    /// and returning [`RoomTableAction::Wake`] only when an addressing rule fires.
+    pub fn observe(&mut self, utt: RoomUtterance) -> RoomTableAction {
+        if utt.text.trim().is_empty() {
+            return RoomTableAction::IgnoredEmpty;
+        }
+
+        let is_overlap = utt.speaker.is_overlap();
+        let words = tokenize_words(&utt.text);
+
+        let trigger = if (!is_overlap || self.cfg.allow_overlap_name_wake)
+            && !self.wake_tokens.is_empty()
+        {
+            match_phrase_tokens(&words, &self.wake_tokens)
+                .map(|matched| RoomWakeTrigger::DirectName { matched })
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !is_overlap && !self.cue_tokens.is_empty() {
+                match_phrase_tokens(&words, &self.cue_tokens)
+                    .map(|matched| RoomWakeTrigger::TurnCue { matched })
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if is_overlap {
+                None
+            } else {
+                self.check_follow_up(&utt)
+            }
+        });
+
+        // Expire stale floor state even when this utterance stays NoteOnly.
+        if let Some(floor) = &self.active_floor {
+            if let Some(delta_ms) = utt.utc_ms.checked_sub(floor.utc_ms) {
+                if (delta_ms as f64) / 1000.0 > self.cfg.follow_up_window_s {
+                    self.active_floor = None;
+                }
+            }
+        }
+
+        self.notes.push_back(utt);
+        self.enforce_capacity();
+
+        let Some(trigger) = trigger else {
+            return RoomTableAction::NoteOnly;
+        };
+
+        let last_ref = self.notes.back().expect("just pushed utterance");
+        if self.cfg.follow_up_window_s > 0.0 && !last_ref.speaker.is_overlap() {
+            self.active_floor = Some(ActiveFloor {
+                utc_ms: last_ref.utc_ms,
+                speaker: Some(last_ref.speaker.clone()),
+                bearing: last_ref.bearing,
+            });
+        } else if self.cfg.follow_up_window_s <= 0.0 {
+            self.active_floor = None;
+        }
+
+        let utterances = self.notes.drain(..).collect();
+        let omitted_earlier = std::mem::take(&mut self.omitted_earlier);
+        RoomTableAction::Wake(RoomWakeBatch {
+            trigger,
+            utterances,
+            omitted_earlier,
+        })
+    }
+
+    fn enforce_capacity(&mut self) {
+        while self.notes.len() > self.cfg.max_buffered_notes {
+            self.notes.pop_front();
+            self.omitted_earlier += 1;
+        }
+    }
+
+    fn check_follow_up(&self, utt: &RoomUtterance) -> Option<RoomWakeTrigger> {
+        if self.cfg.follow_up_window_s <= 0.0 {
+            return None;
+        }
+        let floor = self.active_floor.as_ref()?;
+        let delta_ms = utt.utc_ms.checked_sub(floor.utc_ms)?;
+        let elapsed_s = (delta_ms as f64) / 1000.0;
+        if elapsed_s > self.cfg.follow_up_window_s {
+            return None;
+        }
+        if self.cfg.follow_up_any_speaker {
+            return Some(RoomWakeTrigger::FollowUp { elapsed_s });
+        }
+        let Some(target) = &floor.speaker else {
+            // Listener initiated the floor; first non-overlap responder wakes.
+            return Some(RoomWakeTrigger::FollowUp { elapsed_s });
+        };
+        if speaker_matches_floor(target, floor.bearing, utt, self.cfg.follow_up_bearing_rad) {
+            Some(RoomWakeTrigger::FollowUp { elapsed_s })
+        } else {
+            None
+        }
+    }
+}
+
+fn speaker_matches_floor(
+    target: &RoomSpeakerLabel,
+    target_bearing: Option<AudioBearing>,
+    utt: &RoomUtterance,
+    bearing_tol_rad: f32,
+) -> bool {
+    let label_matches = |cand: &RoomSpeakerLabel| -> bool {
+        if cand.is_overlap() || target.is_overlap() {
+            return false;
+        }
+        if target.same_speaker_as(cand) {
+            return true;
+        }
+        // Only anonymous Guest clusters may fall back to seat-bearing matching
+        // across split guest IDs; distinct Known people never match by angle.
+        if matches!(target, RoomSpeakerLabel::Guest { .. })
+            && matches!(cand, RoomSpeakerLabel::Guest { .. })
+        {
+            if let (Some(tb), Some(cb)) = (target_bearing, utt.bearing) {
+                return (tb.angle_radians - cb.angle_radians).abs() <= bearing_tol_rad;
+            }
+        }
+        false
+    };
+
+    if label_matches(&utt.speaker) {
+        return true;
+    }
+    utt.sub_turns.iter().any(|st| label_matches(&st.speaker))
+}
+
+fn format_room_batch(utterances: &[RoomUtterance], omitted_earlier: usize) -> String {
+    let mut lines = Vec::with_capacity(utterances.len() + usize::from(omitted_earlier > 0));
+    if omitted_earlier > 0 {
+        lines.push(format!(
+            "[... {omitted_earlier} earlier room utterance(s) omitted ...]"
+        ));
+    }
+    for utt in utterances {
+        lines.push(utt.format_line());
+    }
+    lines.join("\n")
+}
+
+/// Split text into lowercased Unicode alphanumeric word tokens.
+/// Splitting on non-alphanumeric boundaries makes punctuation, extra whitespace,
+/// and possessive `'s` / `’s` forms (`"Klara's"` -> `["klara", "s"]`) match
+/// cleanly while rejecting inside-word substrings (`"klarabella"`).
+fn tokenize_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn compile_phrase_patterns(phrases: &[String]) -> Vec<(String, Vec<String>)> {
+    phrases
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            let toks = tokenize_words(trimmed);
+            if toks.is_empty() {
+                None
+            } else {
+                Some((trimmed.to_owned(), toks))
+            }
+        })
+        .collect()
+}
+
+fn match_phrase_tokens(words: &[String], patterns: &[(String, Vec<String>)]) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+    for (label, pat) in patterns {
+        let n = pat.len();
+        if n == 0 || n > words.len() {
+            continue;
+        }
+        if words.windows(n).any(|win| win == pat.as_slice()) {
+            return Some(label.clone());
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1634,6 +2051,332 @@ mod tests {
             }
         }
         assert!(received[0].format_line().contains("Guest 1"));
+    }
+
+    fn make_test_utterance(
+        utc_ms: u64,
+        speaker: RoomSpeakerLabel,
+        text: &str,
+        bearing_rad: Option<f32>,
+    ) -> RoomUtterance {
+        RoomUtterance {
+            utc_ms,
+            start_s: (utc_ms as f64) / 1000.0,
+            end_s: (utc_ms as f64) / 1000.0 + 1.2,
+            dur_s: 1.2,
+            text: text.to_owned(),
+            speaker,
+            sub_turns: Vec::new(),
+            bearing: bearing_rad.map(|angle_radians| AudioBearing {
+                angle_radians,
+                yaw_radians: FRAC_PI_2 - angle_radians,
+                front_back_ambiguous: true,
+                samples: 3,
+                read_unix_s: (utc_ms as f64) / 1000.0,
+            }),
+            input_rms: 0.01,
+            normalized_rms: 0.06,
+            pcm_16k: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn room_table_collector_buffers_table_chatter_and_wakes_on_configured_names() {
+        let sam = RoomSpeakerLabel::Known {
+            person: Id::new([0x11; 16]).unwrap(),
+            label: "Sam".to_owned(),
+            score: 0.85,
+            margin: Some(0.25),
+        };
+        let guest1 = RoomSpeakerLabel::Guest {
+            guest_id: 1,
+            score: 0.72,
+            is_new_guest: true,
+        };
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".to_owned(), "Klara".to_owned(), "Müller".to_owned()];
+        cfg.turn_cues = vec!["your turn".to_owned()];
+        let mut collector = RoomTableCollector::new(cfg).expect("valid config");
+
+        // Ordinary table chatter stays NoteOnly, including inside-word substring traps.
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                1_000,
+                sam.clone(),
+                "Okay, I check the lock on the shed door.",
+                Some(0.6),
+            )),
+            RoomTableAction::NoteOnly
+        );
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                3_000,
+                guest1.clone(),
+                "Did Klarabella leave the crowbar in the barn?",
+                Some(2.2),
+            )),
+            RoomTableAction::NoteOnly
+        );
+        assert_eq!(collector.buffered_len(), 2);
+
+        // Possessive character mention wakes once with the full accumulated transcript.
+        let action = collector.observe(make_test_utterance(
+            6_000,
+            sam.clone(),
+            "Alright, it's Klara's turn — what do your sensors pick up?",
+            Some(0.6),
+        ));
+        let RoomTableAction::Wake(batch) = action else {
+            panic!("expected Wake, got {action:?}");
+        };
+        assert_eq!(
+            batch.trigger,
+            RoomWakeTrigger::DirectName {
+                matched: "Klara".to_owned()
+            }
+        );
+        assert_eq!(batch.utterances.len(), 3);
+        assert_eq!(batch.omitted_earlier, 0);
+        let transcript = batch.format_transcript();
+        assert!(transcript.contains("[Sam |"));
+        assert!(transcript.contains("Klarabella"));
+        assert!(transcript.contains("Klara's turn"));
+        assert_eq!(collector.buffered_len(), 0);
+
+        // Yield floor, then test Unicode wake name and multi-word turn cue.
+        collector.yield_floor();
+        let RoomTableAction::Wake(umlaut) = collector.observe(make_test_utterance(
+            20_000,
+            guest1.clone(),
+            "Entschuldigung, Müller!",
+            None,
+        )) else {
+            panic!("expected Unicode wake");
+        };
+        assert_eq!(
+            umlaut.trigger,
+            RoomWakeTrigger::DirectName {
+                matched: "Müller".to_owned()
+            }
+        );
+
+        collector.yield_floor();
+        let RoomTableAction::Wake(cue) = collector.observe(make_test_utterance(
+            40_000,
+            guest1,
+            "Okay — your   turn, go ahead!",
+            None,
+        )) else {
+            panic!("expected turn cue wake");
+        };
+        assert_eq!(
+            cue.trigger,
+            RoomWakeTrigger::TurnCue {
+                matched: "your turn".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn room_table_collector_follow_up_tracks_interlocutor_bearing_and_expiry() {
+        let sam = RoomSpeakerLabel::Known {
+            person: Id::new([0x22; 16]).unwrap(),
+            label: "Sam".to_owned(),
+            score: 0.9,
+            margin: Some(0.3),
+        };
+        let friend = RoomSpeakerLabel::Known {
+            person: Id::new([0x33; 16]).unwrap(),
+            label: "Alex".to_owned(),
+            score: 0.88,
+            margin: Some(0.2),
+        };
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".to_owned()];
+        cfg.follow_up_window_s = 10.0;
+        let mut collector = RoomTableCollector::new(cfg).expect("valid config");
+
+        // Sam addresses Ada at t=10s; Ada answers at t=14s.
+        assert!(matches!(
+            collector.observe(make_test_utterance(
+                10_000,
+                sam.clone(),
+                "Hey Ada, how loud is the fan?",
+                Some(0.7),
+            )),
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::DirectName { .. },
+                ..
+            })
+        ));
+        collector.note_self_spoke(14_000);
+
+        // Distinct Known person sitting right beside Sam does NOT hijack follow-up.
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                16_000,
+                friend.clone(),
+                "Pass the salt please.",
+                Some(0.72),
+            )),
+            RoomTableAction::NoteOnly
+        );
+
+        // Sam replies 5s after Ada spoke -> FollowUp wake, carrying Alex's intervening note.
+        let RoomTableAction::Wake(follow) = collector.observe(make_test_utterance(
+            19_000,
+            sam.clone(),
+            "And what about on the other side?",
+            Some(2.1), // Known speaker still matches even after walking across the room.
+        )) else {
+            panic!("expected FollowUp wake for Sam");
+        };
+        assert!(matches!(
+            follow.trigger,
+            RoomWakeTrigger::FollowUp { elapsed_s } if (elapsed_s - 5.0).abs() < 1e-6
+        ));
+        assert_eq!(follow.utterances.len(), 2);
+
+        // Past follow_up_window_s (19s + 11s = 30s), Sam returns to NoteOnly.
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                30_500,
+                sam,
+                "Back to talking with everyone.",
+                Some(2.1),
+            )),
+            RoomTableAction::NoteOnly
+        );
+
+        // Anonymous Guest bearing follow-up: split guest ID at same chair wakes,
+        // while a guest at the opposite side of the table stays NoteOnly.
+        let g1 = RoomSpeakerLabel::Guest {
+            guest_id: 1,
+            score: 0.7,
+            is_new_guest: true,
+        };
+        let g2 = RoomSpeakerLabel::Guest {
+            guest_id: 2,
+            score: 0.65,
+            is_new_guest: true,
+        };
+        assert!(matches!(
+            collector.observe(make_test_utterance(
+                50_000,
+                g1,
+                "Ada, can you hear me?",
+                Some(0.5),
+            )),
+            RoomTableAction::Wake(_)
+        ));
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                53_000,
+                g2.clone(),
+                "Opposite chair chatter.",
+                Some(2.6),
+            )),
+            RoomTableAction::NoteOnly
+        );
+        assert!(matches!(
+            collector.observe(make_test_utterance(
+                55_000,
+                g2,
+                "Same chair follow-up.",
+                Some(0.65),
+            )),
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::FollowUp { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn room_table_collector_handles_overlap_empty_text_omission_and_config_update() {
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".to_owned()];
+        cfg.turn_cues = vec!["your turn".to_owned()];
+        cfg.max_buffered_notes = 2;
+        cfg.allow_overlap_name_wake = false;
+        let mut collector = RoomTableCollector::new(cfg.clone()).expect("valid config");
+
+        // Empty/whitespace utterances are ignored cleanly.
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                1_000,
+                RoomSpeakerLabel::Unattributed {
+                    reason: "silence".to_owned()
+                },
+                "   ",
+                None,
+            )),
+            RoomTableAction::IgnoredEmpty
+        );
+        assert_eq!(collector.buffered_len(), 0);
+
+        // Overlap never triggers turn_cues or follow-up, and respects allow_overlap_name_wake=false.
+        let ovl = RoomSpeakerLabel::Overlap { score: 0.91 };
+        assert_eq!(ovl.display_name(), "Overlap");
+        assert!(ovl.is_overlap());
+        assert!(!ovl.same_speaker_as(&ovl));
+        assert_eq!(
+            collector.observe(make_test_utterance(
+                2_000,
+                ovl.clone(),
+                "Ada your turn!",
+                Some(1.0),
+            )),
+            RoomTableAction::NoteOnly
+        );
+
+        // Rolling capacity drops oldest and tracks omitted_earlier honestly.
+        let g1 = RoomSpeakerLabel::Guest {
+            guest_id: 1,
+            score: 0.7,
+            is_new_guest: true,
+        };
+        assert_eq!(
+            collector.observe(make_test_utterance(3_000, g1.clone(), "Line two.", None)),
+            RoomTableAction::NoteOnly
+        );
+        assert_eq!(
+            collector.observe(make_test_utterance(4_000, g1.clone(), "Line three.", None)),
+            RoomTableAction::NoteOnly
+        );
+        assert_eq!(collector.buffered_len(), 2);
+        assert_eq!(collector.omitted_earlier(), 1);
+
+        // Live config update preserves buffered notes and flips allow_overlap_name_wake.
+        cfg.wake_names.push("Klara".to_owned());
+        cfg.allow_overlap_name_wake = true;
+        collector.set_config(cfg).expect("update config");
+        assert_eq!(collector.buffered_len(), 2);
+        assert_eq!(collector.omitted_earlier(), 1);
+
+        let RoomTableAction::Wake(batch) = collector.observe(make_test_utterance(
+            5_000,
+            ovl,
+            "Hey Klara, over here!",
+            Some(1.2),
+        )) else {
+            panic!("expected overlap direct-name wake when enabled");
+        };
+        assert_eq!(batch.utterances.len(), 2);
+        assert_eq!(batch.omitted_earlier, 2);
+        let text = batch.format_transcript();
+        assert!(text.starts_with("[... 2 earlier room utterance(s) omitted ...]"));
+        assert!(text.contains("[Overlap |"));
+
+        // drain_notes drains cleanly and resets omission count.
+        assert_eq!(
+            collector.observe(make_test_utterance(6_000, g1, "Quiet note.", None)),
+            RoomTableAction::NoteOnly
+        );
+        let drained = collector.drain_notes();
+        assert_eq!(drained.utterances.len(), 1);
+        assert_eq!(drained.omitted_earlier, 0);
+        assert_eq!(collector.buffered_len(), 0);
     }
 
     #[cfg(feature = "discord-hearing")]
