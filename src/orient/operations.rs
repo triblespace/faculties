@@ -5787,7 +5787,7 @@ fn require_presentation_write(
         NodeKey::Keyed(node) => {
             return pile.with_local(|local| {
                 Authored::new(local, signer).check_keyed_write(collection, node)
-            })
+            });
         }
     };
     if !collection
@@ -6521,40 +6521,343 @@ fn prepare_news_once_cached(
 // existing scope. The next observation subtracts exactly the settled events.
 const CLAIMED_NEWS_BYTES: usize = 40_000;
 
+/// Messages strictly older than one delivery window (1 hour) fold into a
+/// single per-source backlog summary whenever a source has more than
+/// [`BACKLOG_VERBATIM_LIMIT`] older messages pending at once. Small older
+/// batches (e.g., a few lines missed overnight) and undated messages stay
+/// verbatim, and direct colony `Message`s are never summarized.
+const BACKLOG_WINDOW_NS: i128 = 3_600 * 1_000_000_000;
+const BACKLOG_VERBATIM_LIMIT: usize = 5;
+const BACKLOG_MAX_PLACES_LISTED: usize = 5;
+
+enum NewsUnit {
+    Single(AttentionEvent),
+    BacklogSummary {
+        report_line: String,
+        stream_line: String,
+        events: Vec<Id>,
+    },
+}
+
+fn format_backlog_places(places: &[String], noun: &str) -> String {
+    if places.is_empty() {
+        format!("0 named {noun}(s)")
+    } else if places.len() <= BACKLOG_MAX_PLACES_LISTED {
+        format!("{} {noun}(s) ({})", places.len(), places.join(", "))
+    } else {
+        let shown = places[..BACKLOG_MAX_PLACES_LISTED].join(", ");
+        let more = places.len() - BACKLOG_MAX_PLACES_LISTED;
+        format!("{} {noun}(s) ({shown}, +{more} more)", places.len())
+    }
+}
+
+fn teams_activity_key(query: &OrientQuery<'_>, message: Id) -> Option<i128> {
+    let present_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        "present".to_owned().to_blob().get_handle();
+    let modified = find!(
+        at: IntervalValue,
+        pattern!(query.teams, [{
+            _?observation @
+            metadata::tag: teams::kind_message_observation,
+            teams::message: message,
+            teams::modified_at: ?at,
+            teams::message_state: &present_state,
+        }])
+    )
+    .filter_map(interval_key)
+    .max();
+    if modified.is_some() {
+        return modified;
+    }
+    find!(
+        at: IntervalValue,
+        pattern!(query.teams, [{
+            _?observation @
+            metadata::tag: teams::kind_message_observation,
+            teams::message: message,
+            metadata::created_at: ?at,
+            teams::message_state: &present_state,
+        }])
+    )
+    .filter_map(interval_key)
+    .max()
+}
+
+fn teams_chat_labels(query: &OrientQuery<'_>, messages: &[Id]) -> Vec<String> {
+    let mut chats = BTreeSet::new();
+    for &message in messages {
+        for chat in find!(
+            chat: Id,
+            pattern!(query.teams, [{ message @ teams::chat: ?chat }])
+        ) {
+            chats.insert(chat);
+        }
+    }
+    let mut labels = BTreeSet::new();
+    for chat in chats {
+        let label = find!(
+            handle: teams_model::TextHandle,
+            pattern!(query.teams, [{ chat @ teams::chat_id: ?handle }])
+        )
+        .next()
+        .and_then(|handle| read_utf8(&query.payloads, handle, "Teams chat id").ok())
+        .unwrap_or_else(|| fmt_short_id(chat));
+        labels.insert(label);
+    }
+    labels.into_iter().collect()
+}
+
+fn discord_activity_key(query: &OrientQuery<'_>, anchor: Id) -> Option<i128> {
+    let mut latest = discord_line_created(query, anchor)
+        .into_iter()
+        .filter_map(interval_key)
+        .max();
+    for tag in [archive::kind_message, discord::kind_exclusive_message] {
+        for edited in find!(
+            edited: IntervalValue,
+            pattern!(query.discord, [{
+                _?observation @
+                metadata::tag: &tag,
+                discord::message: anchor,
+                archive::edited_at: ?edited,
+            }])
+        ) {
+            if let Some(key) = interval_key(edited) {
+                latest = Some(latest.map_or(key, |prev| prev.max(key)));
+            }
+        }
+    }
+    latest
+}
+
+fn discord_channel_labels(query: &OrientQuery<'_>, anchors: &[Id]) -> Vec<String> {
+    let mut channels = BTreeSet::new();
+    for &anchor in anchors {
+        for channel in find!(
+            channel: Id,
+            pattern!(query.discord, [{
+                _?observation @
+                discord::message: anchor,
+                discord::channel: ?channel,
+            }])
+        ) {
+            channels.insert(channel);
+        }
+        for channel in find!(
+            channel: Id,
+            pattern!(query.discord, [{ anchor @ discord::channel: ?channel }])
+        ) {
+            channels.insert(channel);
+        }
+    }
+    let mut labels = BTreeSet::new();
+    for channel in channels {
+        let label = find!(
+            handle: discord_model::TextHandle,
+            pattern!(query.discord, [{ channel @ discord::channel_id: ?handle }])
+        )
+        .next()
+        .and_then(|handle| read_utf8(&query.payloads, handle, "Discord channel id").ok())
+        .unwrap_or_else(|| fmt_short_id(channel));
+        labels.insert(label);
+    }
+    labels.into_iter().collect()
+}
+
 fn prepare_news_batch(
     query: &OrientQuery<'_>,
     persona_id: Id,
     cache: &mut Option<CachedAttention>,
     budget: usize,
 ) -> Result<News> {
+    prepare_news_batch_at(query, persona_id, cache, budget, now_key()?)
+}
+
+fn prepare_news_batch_at(
+    query: &OrientQuery<'_>,
+    persona_id: Id,
+    cache: &mut Option<CachedAttention>,
+    budget: usize,
+    now: i128,
+) -> Result<News> {
     let candidates = load_attention_view_cached(query, persona_id, cache)?;
-    let mut pending = candidates.pending(query.presentations, persona_id);
+    let pending = candidates.pending(query.presentations, persona_id);
     if pending.is_empty() {
         return Ok(News::Quiet);
     }
-    // Discord's news comes after the rest, in the order it happened: the
-    // other events are by id, which says nothing of time.
-    let discord = discord_in_order(
-        query,
-        pending.events.values().filter_map(|event| match event {
-            AttentionEvent::Discord(anchor) => Some(*anchor),
-            _ => None,
-        }),
-    );
-    let ordered: Vec<AttentionEvent> = pending
-        .events
-        .values()
-        .filter(|event| !matches!(event, AttentionEvent::Discord(_)))
-        .cloned()
-        .chain(discord.into_iter().map(AttentionEvent::Discord))
-        .collect();
+
+    let cutoff = now.saturating_sub(BACKLOG_WINDOW_NS);
+    let mut messages = Vec::new();
+    let mut mail_ids = Vec::new();
+    let mut teams_ids = Vec::new();
+    let mut other = Vec::new();
+    let mut discord_ids = Vec::new();
+
+    for event in pending.events.values() {
+        match event {
+            AttentionEvent::Message(_) => messages.push(event.clone()),
+            AttentionEvent::Mail(wire) => mail_ids.push(*wire),
+            AttentionEvent::Teams(message) => teams_ids.push(*message),
+            AttentionEvent::Discord(anchor) => discord_ids.push(*anchor),
+            _ => other.push(event.clone()),
+        }
+    }
+
+    let mut units: Vec<NewsUnit> = Vec::new();
+    let mut mail: Option<BTreeMap<Id, MailSummary>> = None;
+
+    // 1. Direct colony messages first, never summarized.
+    for event in messages {
+        units.push(NewsUnit::Single(event));
+    }
+
+    // 2. Mail: summarize > BACKLOG_VERBATIM_LIMIT unread messages older than the window.
+    if mail_ids.len() > BACKLOG_VERBATIM_LIMIT {
+        let summaries = native_unread_mail(query, persona_id)?;
+        let mut old: Vec<(i128, Id)> = Vec::new();
+        let mut fresh: Vec<Id> = Vec::new();
+        for wire in &mail_ids {
+            match summaries.get(wire).and_then(|summary| summary.claimed_at) {
+                Some(at) if at < cutoff => old.push((at, *wire)),
+                _ => fresh.push(*wire),
+            }
+        }
+        mail = Some(summaries);
+        if old.len() > BACKLOG_VERBATIM_LIMIT {
+            let min_at = old.iter().map(|(at, _)| *at).min().unwrap();
+            let max_at = old.iter().map(|(at, _)| *at).max().unwrap();
+            let body = format!(
+                "Mail backlog: {} older message(s) from {} to {} (use mail_list to inspect)",
+                old.len(),
+                exclusive_time_text(min_at),
+                exclusive_time_text(max_at),
+            );
+            units.push(NewsUnit::BacklogSummary {
+                report_line: format!(
+                    "News: {body}
+"
+                ),
+                stream_line: body,
+                events: old.into_iter().map(|(_, id)| id).collect(),
+            });
+            for wire in fresh {
+                units.push(NewsUnit::Single(AttentionEvent::Mail(wire)));
+            }
+        } else {
+            for wire in mail_ids {
+                units.push(NewsUnit::Single(AttentionEvent::Mail(wire)));
+            }
+        }
+    } else {
+        for wire in mail_ids {
+            units.push(NewsUnit::Single(AttentionEvent::Mail(wire)));
+        }
+    }
+
+    // 3. Teams: summarize > BACKLOG_VERBATIM_LIMIT messages older than the window
+    // without fetching message bodies.
+    if teams_ids.len() > BACKLOG_VERBATIM_LIMIT {
+        let mut old: Vec<(i128, Id)> = Vec::new();
+        let mut fresh: Vec<Id> = Vec::new();
+        for message in &teams_ids {
+            match teams_activity_key(query, *message) {
+                Some(at) if at < cutoff => old.push((at, *message)),
+                _ => fresh.push(*message),
+            }
+        }
+        if old.len() > BACKLOG_VERBATIM_LIMIT {
+            let min_at = old.iter().map(|(at, _)| *at).min().unwrap();
+            let max_at = old.iter().map(|(at, _)| *at).max().unwrap();
+            let old_ids: Vec<Id> = old.into_iter().map(|(_, id)| id).collect();
+            let chats = teams_chat_labels(query, &old_ids);
+            let places = format_backlog_places(&chats, "chat");
+            let body = format!(
+                "Teams backlog: {} older message(s) across {places} from {} to {} (use teams_read to inspect)",
+                old_ids.len(),
+                exclusive_time_text(min_at),
+                exclusive_time_text(max_at),
+            );
+            units.push(NewsUnit::BacklogSummary {
+                report_line: format!(
+                    "News: {body}
+"
+                ),
+                stream_line: body,
+                events: old_ids,
+            });
+            for message in fresh {
+                units.push(NewsUnit::Single(AttentionEvent::Teams(message)));
+            }
+        } else {
+            for message in teams_ids {
+                units.push(NewsUnit::Single(AttentionEvent::Teams(message)));
+            }
+        }
+    } else {
+        for message in teams_ids {
+            units.push(NewsUnit::Single(AttentionEvent::Teams(message)));
+        }
+    }
+
+    // 4. Other non-Discord events (exclusive notices, goals, notes).
+    for event in other {
+        units.push(NewsUnit::Single(event));
+    }
+
+    // 5. Discord last: summarize > BACKLOG_VERBATIM_LIMIT older messages without
+    // reading their content blobs, then render remaining lines in time order.
+    if discord_ids.len() > BACKLOG_VERBATIM_LIMIT {
+        let mut old: Vec<(i128, Id)> = Vec::new();
+        let mut fresh: Vec<Id> = Vec::new();
+        for anchor in &discord_ids {
+            match discord_activity_key(query, *anchor) {
+                Some(at) if at < cutoff => old.push((at, *anchor)),
+                _ => fresh.push(*anchor),
+            }
+        }
+        if old.len() > BACKLOG_VERBATIM_LIMIT {
+            let min_at = old.iter().map(|(at, _)| *at).min().unwrap();
+            let max_at = old.iter().map(|(at, _)| *at).max().unwrap();
+            let old_ids: Vec<Id> = old.into_iter().map(|(_, id)| id).collect();
+            let channels = discord_channel_labels(query, &old_ids);
+            let places = format_backlog_places(&channels, "channel");
+            let body = format!(
+                "Discord backlog: {} older message(s) across {places} from {} to {} (use discord_read to inspect)",
+                old_ids.len(),
+                exclusive_time_text(min_at),
+                exclusive_time_text(max_at),
+            );
+            units.push(NewsUnit::BacklogSummary {
+                report_line: format!(
+                    "News: {body}
+"
+                ),
+                stream_line: body,
+                events: old_ids,
+            });
+            for anchor in discord_in_order(query, fresh) {
+                units.push(NewsUnit::Single(AttentionEvent::Discord(anchor)));
+            }
+        } else {
+            for anchor in discord_in_order(query, discord_ids) {
+                units.push(NewsUnit::Single(AttentionEvent::Discord(anchor)));
+            }
+        }
+    } else {
+        for anchor in discord_in_order(query, discord_ids) {
+            units.push(NewsUnit::Single(AttentionEvent::Discord(anchor)));
+        }
+    }
+
     let mut text = String::new();
-    let mut mail = None;
     let mut count = 0;
-    for event in &ordered {
-        let entry = news_report_entry(query, event, persona_id, &mut mail)?;
-        // A single large event goes whole, never a partial body with a
-        // receipt for the rest. The provider can defer it to stdin.
+    for unit in &units {
+        let entry = match unit {
+            NewsUnit::Single(event) => news_report_entry(query, event, persona_id, &mut mail)?,
+            NewsUnit::BacklogSummary { report_line, .. } => report_line.clone(),
+        };
+        // A single large event or summary goes whole, never a partial body with
+        // a receipt for the rest. The provider can defer it to stdin.
         if count != 0 && text.len().saturating_add(entry.len()) > budget {
             break;
         }
@@ -6564,17 +6867,42 @@ fn prepare_news_batch(
             break;
         }
     }
-    let selected = &ordered[..count];
-    let stream = render_news_stream(query, selected, persona_id)?;
-    for event in &ordered[count..] {
-        pending.events.remove(&event.id());
+
+    let selected = &units[..count];
+    let mut stream = String::new();
+    let mut selected_events = BTreeSet::new();
+    let mut messages_only = true;
+    for unit in selected {
+        match unit {
+            NewsUnit::Single(event) => {
+                stream.push_str(&render_news_stream(
+                    query,
+                    std::slice::from_ref(event),
+                    persona_id,
+                )?);
+                selected_events.insert(event.id());
+                if !matches!(event, AttentionEvent::Message(_)) {
+                    messages_only = false;
+                }
+            }
+            NewsUnit::BacklogSummary {
+                stream_line,
+                events,
+                ..
+            } => {
+                push_stream_line(&mut stream, stream_line);
+                selected_events.extend(events.iter().copied());
+                messages_only = false;
+            }
+        }
     }
+
     Ok(News::Report {
         recipient: persona_id,
         text,
         stream,
-        messages_only: pending.messages_only(),
-        events: pending.ids().collect(),
+        messages_only,
+        events: selected_events.into_iter().collect(),
     })
 }
 
@@ -6861,7 +7189,7 @@ async fn cmd_poll_claimed(
         let news = match prepared {
             Ok(prepared) => prepared,
             Err(error) if is_payload_pending(&error) || is_persona_not_found(&error) => {
-                return Ok(())
+                return Ok(());
             }
             Err(error) => return Err(error),
         };
@@ -8532,7 +8860,9 @@ mod settlement_tests {
 impl WaitOutcome {
     fn timeout_text(&self) -> &'static str {
         match (self.view_pending, self.had_ready_frame) {
-            (true, true) => "The latest pile prefix does not yet provide a readable attention view; the watcher retained its last readable snapshot.",
+            (true, true) => {
+                "The latest pile prefix does not yet provide a readable attention view; the watcher retained its last readable snapshot."
+            }
             (true, false) => "No fully readable attention view became available before wait ended.",
             (false, _) => "No change detected since wait started.",
         }
@@ -11988,9 +12318,11 @@ mod tests {
             let cause: &(dyn std::error::Error + 'static) = error.as_ref();
             assert!(!triblespace::core::repo::is_missing_blob(cause));
             // The real cause is still there for diagnostics.
-            assert!(error.chain().any(|cause| cause
-                .downcast_ref::<MissingBlob>()
-                .is_some_and(|missing| missing.handle.raw == collection.raw)));
+            assert!(error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<MissingBlob>()
+                    .is_some_and(|missing| missing.handle.raw == collection.raw)
+            }));
         }
     }
 
@@ -15537,7 +15869,9 @@ mod tests {
             };
             assert_eq!(
                 after(reading_id),
-                Some("    newest note (3 Dec 2026): Read \"David singt vor Saul\"; next is \"Josuas Landtag\"."),
+                Some(
+                    "    newest note (3 Dec 2026): Read \"David singt vor Saul\"; next is \"Josuas Landtag\"."
+                ),
                 "{horizons}"
             );
             assert!(!horizons.contains("poem one"), "{horizons}");
@@ -19630,5 +19964,748 @@ mod tests {
             stream.contains("[speaker: Fabio, score 0.20, margin 0.07]"),
             "{stream}"
         );
+    }
+
+    fn backlog_tai_ns(iso_utc: &str) -> i128 {
+        let epoch: Epoch = iso_utc.parse().unwrap();
+        interval_key(clock::point(epoch).unwrap()).unwrap()
+    }
+
+    fn backlog_point(iso_utc: &str) -> IntervalValue {
+        let epoch: Epoch = iso_utc.parse().unwrap();
+        clock::point(epoch).unwrap()
+    }
+
+    fn add_teams_message(
+        facts: &mut Fragment,
+        source_id: Id,
+        chat_external_id: &str,
+        author_id: Id,
+        msg_external_id: &str,
+        ts_utc: &str,
+        body: &str,
+    ) -> Id {
+        use blobencodings::UTF8String;
+        let chat_ext = facts.put::<UTF8String, _>(chat_external_id.to_owned());
+        let chat = entity! {
+            metadata::tag: teams::kind_chat,
+            teams::source: source_id,
+            teams::chat_id: chat_ext,
+        };
+        let chat_id = chat.root().unwrap();
+        *facts += chat;
+
+        let msg_ext = facts.put::<UTF8String, _>(msg_external_id.to_owned());
+        let logical = entity! {
+            metadata::tag: archive::kind_message,
+            teams::chat: chat_id,
+            teams::message_id: msg_ext,
+        };
+        let message_id = logical.root().unwrap();
+        *facts += logical;
+
+        let present_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+            "present".to_owned().to_blob().get_handle();
+        let etag = facts.put::<UTF8String, _>(format!("etag-{msg_external_id}"));
+        let author_name = facts.put::<UTF8String, _>("Colleague".to_owned());
+        let content = facts.put::<UTF8String, _>(body.to_owned());
+        let raw = facts.put::<UTF8String, _>("{}".to_owned());
+        let pt = backlog_point(ts_utc);
+        let obs = entity! {
+            metadata::tag: teams::kind_message_observation,
+            teams::message: message_id,
+            teams::modified_at: pt,
+            teams::etag: etag,
+        };
+        let obs_id = obs.root().unwrap();
+        *facts += obs;
+        *facts += entity! { ExclusiveId::force_ref(&obs_id) @
+            teams::message_state: &present_state,
+            metadata::created_at: pt,
+            archive::author: author_id,
+            teams::author_name: author_name,
+            archive::content: content,
+            teams::message_raw: raw,
+        };
+        message_id
+    }
+
+    #[test]
+    fn teams_backlog_older_than_window_is_summarized_and_receipted_while_recent_stays_verbatim() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            use blobencodings::UTF8String;
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(211);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let mut teams_facts = Fragment::empty();
+            let source_id = id(212);
+            let colleague_uid = teams_facts.put::<UTF8String, _>("colleague-1".to_owned());
+            let author = entity! {
+                metadata::tag: archive::kind_author,
+                teams::source: source_id,
+                teams::user_id: colleague_uid,
+            };
+            let author_id = author.root().unwrap();
+            teams_facts += author;
+
+            let mut expected_ids = BTreeSet::new();
+            let old_specs = [
+                ("chat-alpha", "old-1", "2026-11-24T10:00:00 UTC", "old teams line 1"),
+                ("chat-beta", "old-2", "2026-11-24T11:00:00 UTC", "old teams line 2"),
+                ("chat-alpha", "old-3", "2026-11-24T12:00:00 UTC", "old teams line 3"),
+                ("chat-beta", "old-4", "2026-11-24T13:00:00 UTC", "old teams line 4"),
+                ("chat-alpha", "old-5", "2026-11-24T14:00:00 UTC", "old teams line 5"),
+                ("chat-beta", "old-6", "2026-11-24T15:00:00 UTC", "old teams line 6"),
+                ("chat-alpha", "old-7", "2026-11-24T16:00:00 UTC", "old teams line 7"),
+            ];
+            for (chat, mid, ts, body) in old_specs {
+                expected_ids.insert(add_teams_message(
+                    &mut teams_facts, source_id, chat, author_id, mid, ts, body,
+                ));
+            }
+            let recent_1 = add_teams_message(
+                &mut teams_facts,
+                source_id,
+                "chat-alpha",
+                author_id,
+                "new-1",
+                "2026-11-24T17:45:00 UTC",
+                "fresh teams line 1",
+            );
+            let recent_2 = add_teams_message(
+                &mut teams_facts,
+                source_id,
+                "chat-beta",
+                author_id,
+                "new-2",
+                "2026-11-24T17:55:00 UTC",
+                "fresh teams line 2",
+            );
+            expected_ids.insert(recent_1);
+            expected_ids.insert(recent_2);
+
+            pile.commit(sources.teams.source, &fixture.signer, teams_facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                stream,
+                events,
+                messages_only,
+                ..
+            } = &news
+            else {
+                panic!("expected Teams backlog report");
+            };
+            assert!(!messages_only);
+            assert!(
+                text.contains(
+                    "News: Teams backlog: 7 older message(s) across 2 chat(s) (chat-alpha, chat-beta) from 2026-11-24T10:00:00 UTC to 2026-11-24T16:00:00 UTC (use teams_read to inspect)\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                stream.contains(
+                    "Teams backlog: 7 older message(s) across 2 chat(s) (chat-alpha, chat-beta) from 2026-11-24T10:00:00 UTC to 2026-11-24T16:00:00 UTC (use teams_read to inspect)\n"
+                ),
+                "{stream}"
+            );
+            assert!(!text.contains("old teams line"), "{text}");
+            assert!(!stream.contains("old teams line"), "{stream}");
+            assert!(text.contains("fresh teams line 1"), "{text}");
+            assert!(text.contains("fresh teams line 2"), "{text}");
+            assert!(stream.contains("fresh teams line 1"), "{stream}");
+            assert!(stream.contains("fresh teams line 2"), "{stream}");
+            assert_eq!(events.iter().copied().collect::<BTreeSet<_>>(), expected_ids);
+
+            let mut out = Vec::new();
+            apply_news_to_writer(&mut pile, &fixture.signer, reader_id, false, &news, "", &mut out)
+                .unwrap();
+            sources
+                .presentations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let after = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(after, News::Quiet), "summarized backlog repeated");
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn discord_backlog_summarizes_without_reading_old_bodies_and_keeps_recent_verbatim() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            use crate::discord::operations::observed_fragment;
+            use serde_json::json;
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(213);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let ch1 = "100000000000000210";
+            let ch2 = "100000000000000211";
+            let bot = "100000000000000910";
+            let author = "100000000000000401";
+            let mut facts = crate::discord::bot_account_fragment(bot).unwrap();
+            facts += crate::discord::intake_fragment(ch1, 100_000_000_000_000_000).unwrap();
+            facts += crate::discord::intake_fragment(ch2, 100_000_000_000_000_000).unwrap();
+
+            let make_msg = |mid: &str, ch: &str, ts: &str, content: &str| {
+                observed_fragment(
+                    json!({
+                        "id": mid, "channel_id": ch, "guild_id": "100000000000000300",
+                        "type": 0, "content": content,
+                        "author": {"id": author, "username": author, "global_name": "JP"},
+                        "timestamp": ts, "edited_timestamp": null, "attachments": [],
+                    }),
+                    |_, _| Ok(Vec::new()),
+                )
+                .unwrap()
+            };
+            for (idx, (ch, ts)) in [
+                (ch1, "2026-11-24T10:00:00Z"),
+                (ch2, "2026-11-24T11:00:00Z"),
+                (ch1, "2026-11-24T12:00:00Z"),
+                (ch2, "2026-11-24T13:00:00Z"),
+                (ch1, "2026-11-24T14:00:00Z"),
+                (ch2, "2026-11-24T15:00:00Z"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                facts += make_msg(
+                    &format!("10000000000000070{idx}"),
+                    ch,
+                    ts,
+                    &format!("old discord body {idx}"),
+                );
+            }
+            // Seventh old message: valid observation with an UNSTORED content blob
+            // handle, proving backlog summarization never fetches old message bodies.
+            let ch1_ent = find!(
+                ch: Id,
+                pattern!(facts.facts(), [{ ?ch @ discord::channel_id: _?h }])
+            )
+            .next()
+            .unwrap();
+            let author_ent = find!(
+                a: Id,
+                pattern!(facts.facts(), [{ _?obs @ metadata::tag: archive::kind_message, archive::author: ?a }])
+            )
+            .next()
+            .unwrap();
+            let ghost_anchor = id(214);
+            let ghost_content: discord_model::TextHandle =
+                "missing old discord body never committed"
+                    .to_owned()
+                    .to_blob()
+                    .get_handle();
+            facts += entity! {
+                metadata::tag: archive::kind_message,
+                discord::message: ghost_anchor,
+                discord::channel: ch1_ent,
+                archive::author: author_ent,
+                metadata::created_at: backlog_point("2026-11-24T16:00:00 UTC"),
+                archive::content: ghost_content,
+            };
+
+            // One recent message within the 1-hour delivery window.
+            facts += make_msg(
+                "100000000000000799",
+                ch1,
+                "2026-11-24T17:50:00Z",
+                "fresh discord message right now",
+            );
+
+            pile.commit(sources.discord.source, &fixture.signer, facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                stream,
+                events,
+                ..
+            } = &news
+            else {
+                panic!("expected Discord backlog report");
+            };
+            assert!(
+                text.contains(
+                    "News: Discord backlog: 7 older message(s) across 2 channel(s) (100000000000000210, 100000000000000211) from 2026-11-24T10:00:00 UTC to 2026-11-24T16:00:00 UTC (use discord_read to inspect)\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                stream.contains(
+                    "Discord backlog: 7 older message(s) across 2 channel(s) (100000000000000210, 100000000000000211) from 2026-11-24T10:00:00 UTC to 2026-11-24T16:00:00 UTC (use discord_read to inspect)\n"
+                ),
+                "{stream}"
+            );
+            assert!(!text.contains("old discord body"), "{text}");
+            assert!(text.contains("fresh discord message right now"), "{text}");
+            assert!(stream.contains("fresh discord message right now"), "{stream}");
+            assert_eq!(events.len(), 8);
+            assert!(events.contains(&ghost_anchor));
+
+            let mut out = Vec::new();
+            apply_news_to_writer(&mut pile, &fixture.signer, reader_id, false, &news, "", &mut out)
+                .unwrap();
+            sources
+                .presentations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let after = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(after, News::Quiet), "summarized Discord backlog repeated");
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn mail_backlog_summarizes_older_unread_and_keeps_recent_verbatim() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(215);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let inbox = id(216);
+            let mut mail_facts = Fragment::empty();
+            let (cfg_frag, cfg_id) = mail_model::account_config_fragment(
+                inbox,
+                mail_model::AccountConfigInput {
+                    address: "box@example.test".into(),
+                    display_name: "Box".into(),
+                    imap_endpoint: "imap.example.test:993".into(),
+                    smtp_endpoint: "smtp.example.test:465".into(),
+                    username: "box@example.test".into(),
+                    credential: id(217),
+                    enabled: true,
+                    quiet: false,
+                    predecessors: vec![],
+                },
+            )
+            .unwrap();
+            mail_facts += cfg_frag;
+
+            let old_dates = [
+                (1u32, "Tue, 24 Nov 2026 10:00:00 +0000"),
+                (2, "Tue, 24 Nov 2026 11:00:00 +0000"),
+                (3, "Tue, 24 Nov 2026 12:00:00 +0000"),
+                (4, "Tue, 24 Nov 2026 13:00:00 +0000"),
+                (5, "Tue, 24 Nov 2026 14:00:00 +0000"),
+                (6, "Tue, 24 Nov 2026 15:00:00 +0000"),
+                (7, "Tue, 24 Nov 2026 16:00:00 +0000"),
+            ];
+            for (uid, date) in old_dates {
+                let raw = format!(
+                    "Message-ID: <old-{uid}@example.test>\r\nDate: {date}\r\n\
+                     From: sender@example.test\r\nTo: box@example.test\r\n\
+                     Subject: old mail subject {uid}\r\n\r\nbody {uid}\r\n"
+                );
+                mail_facts +=
+                    mail_model::imap_publication(inbox, cfg_id, "INBOX", 1, uid, raw.as_bytes())
+                        .unwrap()
+                        .mail;
+            }
+            let recent_raw = "Message-ID: <fresh-8@example.test>\r\n\
+                Date: Tue, 24 Nov 2026 17:45:00 +0000\r\n\
+                From: sender@example.test\r\nTo: box@example.test\r\n\
+                Subject: fresh mail subject\r\n\r\nrecent body\r\n";
+            mail_facts +=
+                mail_model::imap_publication(inbox, cfg_id, "INBOX", 1, 8, recent_raw.as_bytes())
+                    .unwrap()
+                    .mail;
+
+            pile.commit(sources.mail.source, &fixture.signer, mail_facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                stream,
+                events,
+                ..
+            } = &news
+            else {
+                panic!("expected Mail backlog report");
+            };
+            assert!(
+                text.contains(
+                    "News: Mail backlog: 7 older message(s) from 2026-11-24T10:00:00 UTC to 2026-11-24T16:00:00 UTC (use mail_list to inspect)\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                stream.contains(
+                    "Mail backlog: 7 older message(s) from 2026-11-24T10:00:00 UTC to 2026-11-24T16:00:00 UTC (use mail_list to inspect)\n"
+                ),
+                "{stream}"
+            );
+            assert!(!text.contains("old mail subject"), "{text}");
+            assert!(text.contains("fresh mail subject"), "{text}");
+            assert!(stream.contains("fresh mail subject"), "{stream}");
+            assert_eq!(events.len(), 8);
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn small_older_batch_stays_verbatim_without_summarizing() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            use crate::discord::operations::observed_fragment;
+            use blobencodings::UTF8String;
+            use serde_json::json;
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(218);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            // 4 old Discord messages + 4 old Teams messages (each <= BACKLOG_VERBATIM_LIMIT = 5).
+            let ch = "100000000000000210";
+            let bot = "100000000000000910";
+            let author = "100000000000000401";
+            let mut d_facts = crate::discord::bot_account_fragment(bot).unwrap();
+            d_facts += crate::discord::intake_fragment(ch, 100_000_000_000_000_000).unwrap();
+            for i in 1..=4 {
+                d_facts += observed_fragment(
+                    json!({
+                        "id": format!("10000000000000080{i}"), "channel_id": ch,
+                        "guild_id": "100000000000000300", "type": 0,
+                        "content": format!("small old discord {i}"),
+                        "author": {"id": author, "username": author, "global_name": "JP"},
+                        "timestamp": format!("2026-11-22T1{i}:00:00Z"),
+                        "edited_timestamp": null, "attachments": [],
+                    }),
+                    |_, _| Ok(Vec::new()),
+                )
+                .unwrap();
+            }
+            pile.commit(sources.discord.source, &fixture.signer, d_facts)
+                .unwrap();
+
+            let mut t_facts = Fragment::empty();
+            let source_id = id(219);
+            let uid = t_facts.put::<UTF8String, _>("colleague-2".to_owned());
+            let t_author = entity! {
+                metadata::tag: archive::kind_author,
+                teams::source: source_id,
+                teams::user_id: uid,
+            };
+            let t_author_id = t_author.root().unwrap();
+            t_facts += t_author;
+            for i in 1..=4 {
+                add_teams_message(
+                    &mut t_facts,
+                    source_id,
+                    "chat-small",
+                    t_author_id,
+                    &format!("small-{i}"),
+                    &format!("2026-11-22T1{i}:00:00 UTC"),
+                    &format!("small old teams {i}"),
+                );
+            }
+            pile.commit(sources.teams.source, &fixture.signer, t_facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                stream,
+                events,
+                ..
+            } = news
+            else {
+                panic!("expected verbatim report");
+            };
+            assert!(!text.contains("backlog:"), "{text}");
+            assert!(!stream.contains("backlog:"), "{stream}");
+            for i in 1..=4 {
+                assert!(text.contains(&format!("small old discord {i}")), "{text}");
+                assert!(text.contains(&format!("small old teams {i}")), "{text}");
+            }
+            assert_eq!(events.len(), 8);
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn backlog_summary_respects_claimed_page_budget_and_defers_all_its_ids() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            use crate::discord::operations::observed_fragment;
+            use serde_json::json;
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(220);
+            let peer_id = id(221);
+            let mut people = Fragment::empty();
+            people += relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            people += relations::person_fragment(
+                peer_id,
+                relations::ProfileInput {
+                    label: "peer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let mut msg_facts = Fragment::empty();
+            let body = msg_facts.put("direct colony note".to_owned());
+            let env = message::envelope_fragment(
+                peer_id,
+                reader_id,
+                body,
+                backlog_point("2026-11-24T17:59:00 UTC"),
+                None,
+                None,
+            );
+            let message_id = env.root().unwrap();
+            msg_facts += env;
+            pile.commit(sources.messages.source, &fixture.signer, msg_facts)
+                .unwrap();
+
+            let ch = "100000000000000210";
+            let bot = "100000000000000910";
+            let author = "100000000000000401";
+            let mut d_facts = crate::discord::bot_account_fragment(bot).unwrap();
+            d_facts += crate::discord::intake_fragment(ch, 100_000_000_000_000_000).unwrap();
+            for i in 0..7 {
+                d_facts += observed_fragment(
+                    json!({
+                        "id": format!("10000000000000090{i}"), "channel_id": ch,
+                        "guild_id": "100000000000000300", "type": 0,
+                        "content": format!("deferred old discord {i}"),
+                        "author": {"id": author, "username": author, "global_name": "JP"},
+                        "timestamp": format!("2026-11-24T1{i}:00:00Z"),
+                        "edited_timestamp": null, "attachments": [],
+                    }),
+                    |_, _| Ok(Vec::new()),
+                )
+                .unwrap();
+            }
+            pile.commit(sources.discord.source, &fixture.signer, d_facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let page1 = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, 1, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                stream,
+                events,
+                messages_only,
+                ..
+            } = &page1
+            else {
+                panic!("expected page 1");
+            };
+            assert!(*messages_only);
+            assert_eq!(events, &vec![message_id]);
+            assert!(text.contains("direct colony note"), "{text}");
+            assert!(!text.contains("Discord backlog"), "{text}");
+            assert!(!stream.contains("Discord backlog"), "{stream}");
+
+            let mut out = Vec::new();
+            apply_news_to_writer(
+                &mut pile,
+                &fixture.signer,
+                reader_id,
+                false,
+                &page1,
+                "",
+                &mut out,
+            )
+            .unwrap();
+            sources
+                .presentations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let page2 = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                events,
+                messages_only,
+                ..
+            } = &page2
+            else {
+                panic!("expected page 2");
+            };
+            assert!(!messages_only);
+            assert!(
+                text.contains("News: Discord backlog: 7 older message(s)"),
+                "{text}"
+            );
+            assert_eq!(events.len(), 7);
+            assert!(!events.contains(&message_id));
+
+            let mut out = Vec::new();
+            apply_news_to_writer(
+                &mut pile,
+                &fixture.signer,
+                reader_id,
+                false,
+                &page2,
+                "",
+                &mut out,
+            )
+            .unwrap();
+            sources
+                .presentations
+                .maintain(&mut pile, &fixture.signer)
+                .await
+                .unwrap();
+
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let page3 = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(page3, News::Quiet));
+            pile.close().unwrap();
+        });
     }
 }
