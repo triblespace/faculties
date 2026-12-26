@@ -3132,6 +3132,158 @@ fn native_unread_mail(query: &OrientQuery<'_>, persona: Id) -> Result<BTreeMap<I
 /// `wait` re-arms after every turn, and a network round trip on that path
 /// would both slow the common case and rate-limit the tenant. `teams read`
 /// remains the only thing that pulls new messages into the pile.
+/// One causally current version of a logical Teams message, shared across
+/// Orient attention selection and news rendering so Orient agrees with
+/// `teams read` and the Teams viewer (`teams::current_messages`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TeamsVersionState {
+    deleted: bool,
+    author: Option<Id>,
+    author_name: Option<teams_model::TextHandle>,
+    content: Option<teams_model::TextHandle>,
+    raw: Option<teams_model::TextHandle>,
+}
+
+fn teams_current_versions_by_message(
+    query: &OrientQuery<'_>,
+) -> Result<BTreeMap<Id, Vec<TeamsVersionState>>> {
+    let mut by_message: BTreeMap<Id, Vec<TeamsVersionState>> = BTreeMap::new();
+
+    // 1. Evaluate every Teams source through the shared receipt-DAG projection.
+    let mut sources = teams_model::source_ids(query.teams);
+    for tag in [teams::kind_coverage, teams::kind_legacy_snapshot] {
+        sources.extend(find!(
+            source: Id,
+            pattern!(query.teams, [{
+                _?receipt @
+                metadata::tag: &tag,
+                teams::source: ?source,
+            }])
+        ));
+    }
+    for source in sources {
+        for record in teams_model::current_messages(query.teams, source)? {
+            by_message
+                .entry(record.message)
+                .or_default()
+                .push(TeamsVersionState {
+                    deleted: record.deleted,
+                    author: record.author,
+                    author_name: record.author_names.first().copied(),
+                    content: record.content,
+                    raw: record.raw,
+                });
+        }
+    }
+
+    // 2. Fallback for unreceipted observations (not covered by any receipt DAG):
+    //    preserve every version tied at the newest modification time instead of
+    //    picking one by arbitrary id, and let a newer present observation
+    //    supersede an older deletion.
+    let present_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        "present".to_owned().to_blob().get_handle();
+    let deleted_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        "deleted".to_owned().to_blob().get_handle();
+
+    let mut fallback_obs: BTreeMap<Id, Vec<(i128, Id, bool)>> = BTreeMap::new();
+    for (observation, message, modified) in find!(
+        (observation: Id, message: Id, modified: IntervalValue),
+        pattern!(query.teams, [{
+            ?observation @
+            metadata::tag: teams::kind_message_observation,
+            teams::message: ?message,
+            teams::modified_at: ?modified,
+        }])
+    ) {
+        if by_message.contains_key(&message) {
+            continue;
+        }
+        let Some(key) = interval_key(modified) else {
+            continue;
+        };
+        let is_deleted = exists!(pattern!(query.teams, [{
+            observation @ teams::message_state: &deleted_state
+        }]));
+        let is_present = exists!(pattern!(query.teams, [{
+            observation @ teams::message_state: &present_state
+        }]));
+        if !is_deleted && !is_present {
+            continue;
+        }
+        fallback_obs
+            .entry(message)
+            .or_default()
+            .push((key, observation, is_deleted));
+    }
+    let fallback_tombstones: BTreeSet<Id> = find!(
+        message: Id,
+        pattern!(query.teams, [{
+            _?tombstone @
+            metadata::tag: teams::kind_message_tombstone,
+            teams::message: ?message,
+        }])
+    )
+    .filter(|message| !by_message.contains_key(message))
+    .collect();
+
+    for (message, mut obs) in fallback_obs {
+        obs.sort();
+        let Some(max_at) = obs.iter().map(|(at, _, _)| *at).max() else {
+            continue;
+        };
+        let mut versions: Vec<TeamsVersionState> = Vec::new();
+        for (_, observation, deleted) in obs.into_iter().filter(|(at, _, _)| *at == max_at) {
+            let author = find!(
+                author: Id,
+                pattern!(query.teams, [{ observation @ archive::author: ?author }])
+            )
+            .min();
+            let author_name = find!(
+                handle: teams_model::TextHandle,
+                pattern!(query.teams, [{ observation @ teams::author_name: ?handle }])
+            )
+            .min();
+            let content = find!(
+                handle: teams_model::TextHandle,
+                pattern!(query.teams, [{ observation @ archive::content: ?handle }])
+            )
+            .min();
+            let raw = find!(
+                handle: teams_model::TextHandle,
+                pattern!(query.teams, [{ observation @ teams::message_raw: ?handle }])
+            )
+            .min();
+            let state = TeamsVersionState {
+                deleted,
+                author,
+                author_name,
+                content,
+                raw,
+            };
+            if !versions.iter().any(|kept| {
+                kept.deleted == state.deleted
+                    && kept.author == state.author
+                    && kept.author_name == state.author_name
+                    && kept.content == state.content
+            }) {
+                versions.push(state);
+            }
+        }
+        if fallback_tombstones.contains(&message) && !versions.iter().any(|v| v.deleted) {
+            versions.push(TeamsVersionState {
+                deleted: true,
+                author: None,
+                author_name: None,
+                content: None,
+                raw: None,
+            });
+        }
+        by_message.insert(message, versions);
+    }
+
+    Ok(by_message)
+}
+
 fn native_teams_messages(query: &OrientQuery<'_>) -> Result<BTreeSet<Id>> {
     // Author entities for the account this pile posts as. An author's
     // `teams::user_id` and an auth profile's `teams::auth_user_id` are both
@@ -3156,41 +3308,6 @@ fn native_teams_messages(query: &OrientQuery<'_>) -> Result<BTreeSet<Id>> {
     )
     .collect();
 
-    let present_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-        "present".to_owned().to_blob().get_handle();
-    let deleted_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-        "deleted".to_owned().to_blob().get_handle();
-    let mut present: BTreeSet<Id> = find!(
-        message: Id,
-        pattern!(query.teams, [{
-            _?observation @
-            metadata::tag: teams::kind_message_observation,
-            teams::message: ?message,
-            teams::message_state: &present_state,
-        }])
-    )
-    .collect();
-    let mut deleted: BTreeSet<Id> = find!(
-        message: Id,
-        pattern!(query.teams, [{
-            _?observation @
-            metadata::tag: teams::kind_message_observation,
-            teams::message: ?message,
-            teams::message_state: &deleted_state,
-        }])
-    )
-    .collect();
-    for message in find!(
-        message: Id,
-        pattern!(query.teams, [{
-            _?tombstone @
-            metadata::tag: teams::kind_message_tombstone,
-            teams::message: ?message,
-        }])
-    ) {
-        deleted.insert(message);
-    }
-
     // Our own sends come back through the next delta pull. They must not wake
     // anybody, exactly as a persona's own peer sends and goal edits do not
     // wake its watcher. Attribution is also what separates a message from
@@ -3198,106 +3315,76 @@ fn native_teams_messages(query: &OrientQuery<'_>) -> Result<BTreeSet<Id>> {
     // added, a chat renamed, ...): news is somebody writing to us, so an
     // unattributed observation is never news, and can never be mistaken for a
     // colleague when we cannot even check it against our own account.
-    let mut own = BTreeSet::new();
-    let mut from_others = BTreeSet::new();
-    for (message, author) in find!(
-        (message: Id, author: Id),
-        pattern!(query.teams, [{
-            _?observation @
-            metadata::tag: teams::kind_message_observation,
-            teams::message: ?message,
-            archive::author: ?author,
-            teams::message_state: &present_state,
-        }])
-    ) {
-        if own_authors.contains(&author) {
-            own.insert(message);
-        } else {
-            from_others.insert(message);
+    let mut visible = BTreeSet::new();
+    for (message, versions) in teams_current_versions_by_message(query)? {
+        let present: Vec<&TeamsVersionState> = versions.iter().filter(|v| !v.deleted).collect();
+        if present.is_empty() {
+            continue;
+        }
+        let any_own = present
+            .iter()
+            .any(|v| v.author.is_some_and(|author| own_authors.contains(&author)));
+        let any_attributed = present.iter().any(|v| v.author.is_some());
+        if any_attributed && !any_own {
+            visible.insert(message);
         }
     }
-
-    present.retain(|message| {
-        from_others.contains(message) && !own.contains(message) && !deleted.contains(message)
-    });
-    Ok(present)
+    Ok(visible)
 }
 
-/// Newest observation of one logical Teams message, with the display name and
-/// body worth printing when it turns up as news.
-#[derive(Clone, Copy)]
-struct TeamsMessageDetailHandles {
-    author: Option<teams_model::TextHandle>,
-    content: Option<teams_model::TextHandle>,
-    raw: Option<teams_model::TextHandle>,
-}
-
-fn teams_message_detail_handles(
+fn teams_news_versions(
     query: &OrientQuery<'_>,
     message: Id,
-) -> Result<TeamsMessageDetailHandles> {
-    let present_state: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-        "present".to_owned().to_blob().get_handle();
-    let newest = find!(
-        (modified: IntervalValue, observation: Id),
-        pattern!(query.teams, [{
-            ?observation @
-            metadata::tag: teams::kind_message_observation,
-            teams::message: message,
-            teams::modified_at: ?modified,
-            teams::message_state: &present_state,
-        }])
-    )
-    .filter_map(|(modified, observation)| Some((interval_key(modified)?, observation)))
-    .max();
-    let Some((_, observation)) = newest else {
-        return Ok(TeamsMessageDetailHandles {
-            author: None,
-            content: None,
-            raw: None,
-        });
-    };
-    let author = find!(
-        handle: teams_model::TextHandle,
-        pattern!(query.teams, [{ observation @ teams::author_name: ?handle }])
-    )
-    .next();
-    let content = find!(
-        handle: teams_model::TextHandle,
-        pattern!(query.teams, [{ observation @ archive::content: ?handle }])
-    )
-    .next();
-    let raw = find!(
-        handle: teams_model::TextHandle,
-        pattern!(query.teams, [{ observation @ teams::message_raw: ?handle }])
-    )
-    .next();
-    Ok(TeamsMessageDetailHandles {
-        author,
-        content,
-        raw,
-    })
-}
-
-fn teams_message_detail(query: &OrientQuery<'_>, message: Id) -> Result<(String, String)> {
-    let handles = teams_message_detail_handles(query, message)?;
-    let author = handles
-        .author
-        .map(|handle| read_utf8(&query.payloads, handle, "Teams author display name"))
-        .transpose()?
-        .unwrap_or_else(|| "(unknown)".to_owned());
-    let content = handles
-        .content
-        .map(|handle| read_utf8(&query.payloads, handle, "Teams message content"))
-        .transpose()?
-        .map(|body| {
-            let raw = handles
-                .raw
-                .and_then(|handle| read_utf8(&query.payloads, handle, "Teams raw message").ok());
-            crate::teams::operations::message_content_with_forwards(&body, raw.as_deref())
-        })
-        .unwrap_or_else(|| "(no content)".to_owned());
-    Ok((author, content))
+    cache: &mut Option<BTreeMap<Id, Vec<TeamsVersionState>>>,
+) -> Result<Vec<(String, String, String)>> {
+    if cache.is_none() {
+        *cache = Some(teams_current_versions_by_message(query)?);
+    }
+    let versions = cache
+        .as_ref()
+        .and_then(|by_message| by_message.get(&message))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_concurrent_deletion = versions.iter().any(|v| v.deleted);
+    let present: Vec<&TeamsVersionState> = versions.iter().filter(|v| !v.deleted).collect();
+    if present.is_empty() {
+        return Ok(vec![(
+            "(unknown)".to_owned(),
+            String::new(),
+            "(no content)".to_owned(),
+        )]);
+    }
+    let total = present.len();
+    let mut rendered = Vec::with_capacity(total);
+    for (idx, version) in present.into_iter().enumerate() {
+        let author = version
+            .author_name
+            .map(|handle| read_utf8(&query.payloads, handle, "Teams author display name"))
+            .transpose()?
+            .unwrap_or_else(|| "(unknown)".to_owned());
+        let content = version
+            .content
+            .map(|handle| read_utf8(&query.payloads, handle, "Teams message content"))
+            .transpose()?
+            .map(|body| {
+                let raw = version.raw.and_then(|handle| {
+                    read_utf8(&query.payloads, handle, "Teams raw message").ok()
+                });
+                crate::teams::operations::message_content_with_forwards(&body, raw.as_deref())
+            })
+            .unwrap_or_else(|| "(no content)".to_owned());
+        let mark = match (total > 1, has_concurrent_deletion) {
+            (false, false) => String::new(),
+            (true, false) => format!(" (version {} of {total})", idx + 1),
+            (false, true) => " (concurrent deletion also observed)".to_owned(),
+            (true, true) => format!(
+                " (version {} of {total}; concurrent deletion also observed)",
+                idx + 1
+            ),
+        };
+        rendered.push((author, mark, content));
+    }
+    Ok(rendered)
 }
 
 /// Discord messages that are attention items for the reader whose own
@@ -6059,6 +6146,7 @@ fn news_report_entry(
     event: &AttentionEvent,
     persona_id: Id,
     mail: &mut Option<BTreeMap<Id, MailSummary>>,
+    teams: &mut Option<BTreeMap<Id, Vec<TeamsVersionState>>>,
 ) -> Result<String> {
     Ok(match event {
         AttentionEvent::Message(row) => {
@@ -6089,8 +6177,13 @@ fn news_report_entry(
             format!("News: {} from {from} — {subject}\n", event.reason())
         }
         AttentionEvent::Teams(message) => {
-            let (author, content) = teams_message_detail(query, *message)?;
-            format!("News: new Teams message from {author}: {content}\n")
+            let mut text = String::new();
+            for (author, mark, content) in teams_news_versions(query, *message, teams)? {
+                text.push_str(&format!(
+                    "News: new Teams message from {author}{mark}: {content}\n"
+                ));
+            }
+            text
         }
         AttentionEvent::Discord(anchor) => {
             let detail = discord_message_detail(query, *anchor)?;
@@ -6436,6 +6529,7 @@ fn render_news_stream(
 ) -> Result<String> {
     let mut out = String::new();
     let mut mail: Option<BTreeMap<Id, MailSummary>> = None;
+    let mut teams: Option<BTreeMap<Id, Vec<TeamsVersionState>>> = None;
     for event in events {
         match event {
             AttentionEvent::Message(row) => {
@@ -6472,8 +6566,9 @@ fn render_news_stream(
                 );
             }
             AttentionEvent::Teams(message) => {
-                let (author, content) = teams_message_detail(query, *message)?;
-                push_stream_line(&mut out, &format!("Teams {author}: {content}"));
+                for (author, mark, content) in teams_news_versions(query, *message, &mut teams)? {
+                    push_stream_line(&mut out, &format!("Teams {author}{mark}: {content}"));
+                }
             }
             AttentionEvent::Discord(anchor) => {
                 let detail = discord_message_detail(query, *anchor)?;
@@ -6850,10 +6945,13 @@ fn prepare_news_batch_at(
     }
 
     let mut text = String::new();
+    let mut teams_cache: Option<BTreeMap<Id, Vec<TeamsVersionState>>> = None;
     let mut count = 0;
     for unit in &units {
         let entry = match unit {
-            NewsUnit::Single(event) => news_report_entry(query, event, persona_id, &mut mail)?,
+            NewsUnit::Single(event) => {
+                news_report_entry(query, event, persona_id, &mut mail, &mut teams_cache)?
+            }
             NewsUnit::BacklogSummary { report_line, .. } => report_line.clone(),
         };
         // A single large event or summary goes whole, never a partial body with
@@ -7281,7 +7379,7 @@ fn attention_items(query: &OrientQuery<'_>, persona: Id) -> Result<Vec<Attention
         .map(|event| {
             Ok(AttentionItem {
                 id: event.id(),
-                text: news_report_entry(query, event, persona, &mut mail)?,
+                text: news_report_entry(query, event, persona, &mut mail, &mut None)?,
                 message: matches!(event, AttentionEvent::Message(_)),
                 at: match event {
                     AttentionEvent::Discord(anchor) => discord_created(query, *anchor),
@@ -11205,7 +11303,7 @@ mod tests {
             assert!(!addressed.events.contains_key(&announcement));
             let event = &view.events[&mixed];
             let query = observation.query(&observation.snapshot);
-            let report = news_report_entry(&query, event, persona, &mut None).unwrap();
+            let report = news_report_entry(&query, event, persona, &mut None, &mut None).unwrap();
             assert!(report.contains("from old-observer "), "{report}");
             assert!(report.ends_with(": mixed\n"));
             let stream = render_news_stream(&query, std::slice::from_ref(event), persona).unwrap();
@@ -20705,6 +20803,549 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(page3, News::Quiet));
+            pile.close().unwrap();
+        });
+    }
+
+    fn teams_obs_input(
+        chat_id: &str,
+        message_id: &str,
+        author_name: &str,
+        content: Option<&str>,
+        ts_utc: &str,
+        deleted_utc: Option<&str>,
+        etag: &str,
+    ) -> teams_model::MessageObservationInput {
+        let pt = backlog_point(ts_utc);
+        teams_model::MessageObservationInput {
+            chat_id: chat_id.to_owned(),
+            message_id: message_id.to_owned(),
+            raw: BTreeSet::from([format!("{{\"id\":\"{message_id}\",\"etag\":\"{etag}\"}}")]),
+            author_user_id: Some("colleague-uid".to_owned()),
+            author_name: Some(author_name.to_owned()),
+            content: content.map(str::to_owned),
+            created_at: Some(pt),
+            modified_at: pt,
+            deleted_at: deleted_utc.map(backlog_point),
+            etag: etag.to_owned(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn teams_news_shows_both_unordered_versions_with_conflict_marks() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(230);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let tenant = "tenant.example";
+            let src_frag = teams_model::source_fragment(tenant);
+            let source_id = src_frag.root().unwrap();
+            let (obs1_frag, obs1) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-conflict",
+                    "msg-fork",
+                    "Alice",
+                    Some("first branch text"),
+                    "2026-11-24T17:50:00 UTC",
+                    None,
+                    "etag-1",
+                ),
+            )
+            .unwrap();
+            let (obs2_frag, obs2) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-conflict",
+                    "msg-fork",
+                    "Alice",
+                    Some("second branch text"),
+                    "2026-11-24T17:50:00 UTC",
+                    None,
+                    "etag-2",
+                ),
+            )
+            .unwrap();
+            let cov1 = teams_model::coverage_fragment(
+                source_id,
+                1,
+                [],
+                "https://graph.example/delta",
+                "https://graph.example/delta?c=1",
+                "delta",
+                [obs1],
+            )
+            .unwrap();
+            let cov2 = teams_model::coverage_fragment(
+                source_id,
+                1,
+                [],
+                "https://graph.example/delta",
+                "https://graph.example/delta?c=2",
+                "delta",
+                [obs2],
+            )
+            .unwrap();
+
+            let mut facts = src_frag;
+            facts += obs1_frag;
+            facts += obs2_frag;
+            facts += cov1;
+            facts += cov2;
+            pile.commit(sources.teams.source, &fixture.signer, facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report {
+                text,
+                stream,
+                events,
+                ..
+            } = news
+            else {
+                panic!("expected Teams conflict news");
+            };
+            assert_eq!(events.len(), 1);
+            assert!(text.contains("first branch text"), "{text}");
+            assert!(text.contains("second branch text"), "{text}");
+            assert!(text.contains("(version 1 of 2)"), "{text}");
+            assert!(text.contains("(version 2 of 2)"), "{text}");
+            assert!(stream.contains("first branch text"), "{stream}");
+            assert!(stream.contains("second branch text"), "{stream}");
+            assert!(stream.contains("(version 1 of 2)"), "{stream}");
+            assert!(stream.contains("(version 2 of 2)"), "{stream}");
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn teams_news_keeps_message_restored_after_earlier_deletion_or_tombstone() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(231);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let tenant = "tenant.example";
+            let src_frag = teams_model::source_fragment(tenant);
+            let source_id = src_frag.root().unwrap();
+            let (obs1_frag, obs1) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-restore",
+                    "msg-restore",
+                    "Bob",
+                    Some("initial text"),
+                    "2026-11-24T17:10:00 UTC",
+                    None,
+                    "etag-1",
+                ),
+            )
+            .unwrap();
+            let msg_id = find!(
+                m: Id,
+                pattern!(obs1_frag.facts(), [{ obs1 @ teams::message: ?m }])
+            )
+            .next()
+            .unwrap();
+            let cov1 = teams_model::coverage_fragment(
+                source_id,
+                1,
+                [],
+                "https://graph.example/delta",
+                "https://graph.example/delta?c=1",
+                "delta",
+                [obs1],
+            )
+            .unwrap();
+            let cov1_id = cov1.root().unwrap();
+
+            let tomb_frag = entity! {
+                metadata::tag: teams::kind_message_tombstone,
+                teams::message: msg_id,
+            };
+            let tomb_id = tomb_frag.root().unwrap();
+            let cov2 = teams_model::coverage_fragment(
+                source_id,
+                2,
+                [cov1_id],
+                "https://graph.example/delta?c=1",
+                "https://graph.example/delta?c=2",
+                "delta",
+                [tomb_id],
+            )
+            .unwrap();
+            let cov2_id = cov2.root().unwrap();
+
+            let (obs3_frag, obs3) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-restore",
+                    "msg-restore",
+                    "Bob",
+                    Some("restored text"),
+                    "2026-11-24T17:50:00 UTC",
+                    None,
+                    "etag-3",
+                ),
+            )
+            .unwrap();
+            let cov3 = teams_model::coverage_fragment(
+                source_id,
+                3,
+                [cov2_id],
+                "https://graph.example/delta?c=2",
+                "https://graph.example/delta?c=3",
+                "delta",
+                [obs3],
+            )
+            .unwrap();
+
+            let mut facts = src_frag;
+            facts += obs1_frag;
+            facts += cov1;
+            facts += tomb_frag;
+            facts += cov2;
+            facts += obs3_frag;
+            facts += cov3;
+            pile.commit(sources.teams.source, &fixture.signer, facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report { text, stream, .. } = news else {
+                panic!("restored Teams message was dropped by earlier tombstone");
+            };
+            assert!(
+                text.contains("News: new Teams message from Bob: restored text\n"),
+                "{text}"
+            );
+            assert!(stream.contains("Teams Bob: restored text\n"), "{stream}");
+            assert!(!text.contains("concurrent deletion"), "{text}");
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn teams_news_keeps_message_with_concurrent_deletion_and_marks_it() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(232);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let tenant = "tenant.example";
+            let src_frag = teams_model::source_fragment(tenant);
+            let source_id = src_frag.root().unwrap();
+            let (obs1_frag, obs1) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-concurrent-del",
+                    "msg-cd",
+                    "Carol",
+                    Some("base text"),
+                    "2026-11-24T17:10:00 UTC",
+                    None,
+                    "etag-1",
+                ),
+            )
+            .unwrap();
+            let msg_id = find!(
+                m: Id,
+                pattern!(obs1_frag.facts(), [{ obs1 @ teams::message: ?m }])
+            )
+            .next()
+            .unwrap();
+            let cov1 = teams_model::coverage_fragment(
+                source_id,
+                1,
+                [],
+                "https://graph.example/delta",
+                "https://graph.example/delta?c=1",
+                "delta",
+                [obs1],
+            )
+            .unwrap();
+            let cov1_id = cov1.root().unwrap();
+
+            // Branch A: edited present version.
+            let (obs2_frag, obs2) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-concurrent-del",
+                    "msg-cd",
+                    "Carol",
+                    Some("edited concurrently"),
+                    "2026-11-24T17:50:00 UTC",
+                    None,
+                    "etag-2",
+                ),
+            )
+            .unwrap();
+            let cov2a = teams_model::coverage_fragment(
+                source_id,
+                2,
+                [cov1_id],
+                "https://graph.example/delta?c=1",
+                "https://graph.example/delta?c=2a",
+                "delta",
+                [obs2],
+            )
+            .unwrap();
+
+            // Branch B (concurrent with Branch A): source tombstone.
+            let tomb_frag = entity! {
+                metadata::tag: teams::kind_message_tombstone,
+                teams::message: msg_id,
+            };
+            let tomb_id = tomb_frag.root().unwrap();
+            let cov2b = teams_model::coverage_fragment(
+                source_id,
+                2,
+                [cov1_id],
+                "https://graph.example/delta?c=1",
+                "https://graph.example/delta?c=2b",
+                "delta",
+                [tomb_id],
+            )
+            .unwrap();
+
+            let mut facts = src_frag;
+            facts += obs1_frag;
+            facts += cov1;
+            facts += obs2_frag;
+            facts += cov2a;
+            facts += tomb_frag;
+            facts += cov2b;
+            pile.commit(sources.teams.source, &fixture.signer, facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            let News::Report { text, stream, .. } = news else {
+                panic!("concurrently edited Teams message was dropped by concurrent tombstone");
+            };
+            assert!(
+                text.contains(
+                    "News: new Teams message from Carol (concurrent deletion also observed): edited concurrently\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                stream.contains(
+                    "Teams Carol (concurrent deletion also observed): edited concurrently\n"
+                ),
+                "{stream}"
+            );
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn teams_news_drops_message_when_deletion_causally_supersedes_present() {
+        crate::test_support::clear_ambient_environment();
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
+                .await
+                .unwrap();
+            let reader_id = id(233);
+            let people = relations::person_fragment(
+                reader_id,
+                relations::ProfileInput {
+                    label: "observer".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .0;
+            pile.commit(sources.relations.source, &fixture.signer, people)
+                .unwrap();
+
+            let tenant = "tenant.example";
+            let src_frag = teams_model::source_fragment(tenant);
+            let source_id = src_frag.root().unwrap();
+            let (obs1_frag, obs1) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-del",
+                    "msg-del-tomb",
+                    "Dave",
+                    Some("soon deleted"),
+                    "2026-11-24T17:10:00 UTC",
+                    None,
+                    "etag-1",
+                ),
+            )
+            .unwrap();
+            let msg_id = find!(
+                m: Id,
+                pattern!(obs1_frag.facts(), [{ obs1 @ teams::message: ?m }])
+            )
+            .next()
+            .unwrap();
+            let (obs2_frag, obs2) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-del",
+                    "msg-del-obs",
+                    "Dave",
+                    Some("soon soft deleted"),
+                    "2026-11-24T17:10:00 UTC",
+                    None,
+                    "etag-2",
+                ),
+            )
+            .unwrap();
+            let cov1 = teams_model::coverage_fragment(
+                source_id,
+                1,
+                [],
+                "https://graph.example/delta",
+                "https://graph.example/delta?c=1",
+                "delta",
+                [obs1, obs2],
+            )
+            .unwrap();
+            let cov1_id = cov1.root().unwrap();
+
+            let tomb_frag = entity! {
+                metadata::tag: teams::kind_message_tombstone,
+                teams::message: msg_id,
+            };
+            let tomb_id = tomb_frag.root().unwrap();
+            let (del_obs_frag, del_obs) = teams_model::observation_fragment(
+                tenant,
+                source_id,
+                teams_obs_input(
+                    "chat-del",
+                    "msg-del-obs",
+                    "Dave",
+                    None,
+                    "2026-11-24T17:50:00 UTC",
+                    Some("2026-11-24T17:50:00 UTC"),
+                    "etag-2-del",
+                ),
+            )
+            .unwrap();
+            let cov2 = teams_model::coverage_fragment(
+                source_id,
+                2,
+                [cov1_id],
+                "https://graph.example/delta?c=1",
+                "https://graph.example/delta?c=2",
+                "delta",
+                [tomb_id, del_obs],
+            )
+            .unwrap();
+
+            let mut facts = src_frag;
+            facts += obs1_frag;
+            facts += obs2_frag;
+            facts += cov1;
+            facts += tomb_frag;
+            facts += del_obs_frag;
+            facts += cov2;
+            pile.commit(sources.teams.source, &fixture.signer, facts)
+                .unwrap();
+            maintain_sources(&mut pile, &fixture.signer, &sources)
+                .await
+                .unwrap();
+
+            let now = backlog_tai_ns("2026-11-24T18:00:00 UTC");
+            let observation = observe_current_sources(&mut pile, &sources).unwrap();
+            let news = read(&mut pile, &observation.snapshot, |reader| {
+                let query = observation.query(reader);
+                prepare_news_batch_at(&query, reader_id, &mut None, CLAIMED_NEWS_BYTES, now)
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(news, News::Quiet),
+                "causally deleted Teams messages stayed in news"
+            );
             pile.close().unwrap();
         });
     }
