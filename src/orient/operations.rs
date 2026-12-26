@@ -5182,6 +5182,65 @@ fn newest_presentations(
     Ok(Some(sources.presentations.observe(&snapshot)?))
 }
 
+/// Re-check directed news against the newest presentation receipts before
+/// emitting a `Ready` frame (goal be7db830, symmetric with
+/// [`newest_presentations`] for habits in fd482429).
+///
+/// A wait keeps one in-flight `WaitSelection` across clock and health cuts, so
+/// its pinned `presentations` view can predate a receipt committed while that
+/// selection was in flight. When `news` is a `Report` and the newest receipt
+/// projection has moved ahead of the frame's presentations with any event in
+/// `news` already presented, recompute `prepare_news_batch` over the frame's
+/// pinned source facts using the newest receipt view.
+async fn refresh_news_against_newest_presentations(
+    pile: &mut impl FacultyAccess,
+    sources: &OrientSources,
+    observation: &mut OrientObservation,
+    persona_id: Id,
+    news: News,
+) -> Result<News> {
+    let News::Report {
+        recipient,
+        ref events,
+        ..
+    } = news
+    else {
+        return Ok(news);
+    };
+    let snapshot = pile.snapshot()?;
+    if observation.facts.presentations.is_current(&snapshot) {
+        return Ok(news);
+    }
+    let newest = sources.presentations.observe(&snapshot)?;
+    let newest_view = newest.view();
+    if !events
+        .iter()
+        .any(|event| event_presented(newest_view, recipient, *event))
+    {
+        return Ok(news);
+    }
+    let budget = if sources.claimed {
+        CLAIMED_NEWS_BYTES
+    } else {
+        usize::MAX
+    };
+    let recomputed = read(pile, &observation.snapshot, |reader| {
+        let mut query = observation.query(reader);
+        query.presentations = newest_view;
+        let updated = prepare_news_batch(&query, persona_id, &mut None, budget)?;
+        Ok((reader.clone(), updated))
+    })
+    .await;
+    match recomputed {
+        Ok((reader, updated)) => {
+            observation.snapshot = reader;
+            Ok(updated)
+        }
+        Err(error) if is_payload_pending(&error) => Ok(News::Quiet),
+        Err(error) => Err(error),
+    }
+}
+
 /// Has this observer already been shown this intention's due occurrence?
 ///
 /// An ordinary join on what identifies the occurrence -- the intention and the
@@ -8389,6 +8448,14 @@ async fn observe_wait(
         let mut last_habit_sweep = Instant::now();
         let mut current_habit_context_valid = true;
 
+        let news = refresh_news_against_newest_presentations(
+            pile,
+            &sources,
+            &mut current,
+            persona_id,
+            news,
+        )
+        .await?;
         let initial_report = matches!(news, News::Report { .. });
         // With a baseline taken while news was pending, what fell due since is
         // news at this frame and the fresh observation is kept; without one,
@@ -8562,7 +8629,7 @@ async fn observe_wait(
                         // handled below against this same selected view.
                         view_pending = false;
                     }
-                    Some(WaitFrameLoad::Ready(candidate)) => {
+                    Some(WaitFrameLoad::Ready(mut candidate)) => {
                         pending_frame = None;
                         view_pending = false;
                         current_habit_context_valid = true;
@@ -8584,6 +8651,14 @@ async fn observe_wait(
                         )
                         .unwrap_or_default();
                         let habit_fired = !habit_report.is_empty();
+                        candidate.news = refresh_news_against_newest_presentations(
+                            pile,
+                            &sources,
+                            &mut candidate.observation,
+                            candidate.persona,
+                            candidate.news,
+                        )
+                        .await?;
                         let ordinary_fired = matches!(candidate.news, News::Report { .. });
                         if ordinary_fired {
                             for note in &candidate.observation.notes {
@@ -21348,5 +21423,295 @@ mod tests {
             );
             pile.close().unwrap();
         });
+    }
+
+    #[test]
+    fn message_presented_while_older_selection_is_in_flight_is_not_reoffered_at_ready() {
+        use super::next::quiet_snapshot_test::{Boundary, Rendezvous};
+        use crate::message::operations::{Message, SendOptions};
+        use crate::orient::owner_tests::{main_receipt, Fixture};
+        use std::sync::mpsc;
+
+        const FINISHED: &str = "stale message selection test finished";
+        let f = Fixture::new();
+        // Present the initial fixture message so arm starts quiet.
+        f.commit_receipts(main_receipt(f.event));
+
+        enum Seen {
+            Selection {
+                held: bool,
+            },
+            Offer {
+                text: String,
+                claim: PresentationClaim,
+            },
+        }
+        let (seen_tx, seen) = mpsc::channel::<Seen>();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (reply_tx, reply) = mpsc::channel::<bool>();
+        let started_tx = seen_tx.clone();
+        let hold = std::sync::Arc::new(SelectionHold::new(
+            move |held| {
+                let _ = started_tx.send(Seen::Selection { held });
+            },
+            release,
+        ));
+        let (window, entered) = Rendezvous::unarmed(Boundary::Ordinary);
+        let window = std::sync::Arc::new(window);
+        let storage = Storage::new(f.pile.clone(), Some(f.key.clone()));
+        let persona = format!("{:x}", f.ada);
+        let waiter_hold = hold.clone();
+        let waiter_window = window.clone();
+        let wait = std::thread::spawn(move || {
+            let place = habits::ConditionPlace::of(&storage);
+            storage.with_store(|pile, signer, runtime| {
+                let claimed = std::cell::RefCell::new(None::<PresentationClaim>);
+                let mut claim = |offered: &PresentationClaim| {
+                    *claimed.borrow_mut() = Some(offered.clone());
+                    Ok(())
+                };
+                let mut emit = |part| match part {
+                    crate::out::Part::Text { text } => {
+                        let claim = claimed.borrow_mut().take().expect("an offer has its claim");
+                        seen_tx.send(Seen::Offer { text, claim }).unwrap();
+                        if reply.recv_timeout(Duration::from_secs(60))? {
+                            Ok(())
+                        } else {
+                            bail!(FINISHED)
+                        }
+                    }
+                    _ => Ok(()),
+                };
+                let options = WaitOptions {
+                    timeout: Some(Duration::from_secs(30)),
+                    poll_interval: Duration::from_millis(10),
+                    form: NewsForm::Report,
+                    evaluate_habits: false,
+                    habit_root: None,
+                };
+                runtime.block_on(observe_wait(
+                    false,
+                    &storage,
+                    pile,
+                    &NodeKey::Legacy(signer.clone()),
+                    &place,
+                    Some(&persona),
+                    &options,
+                    Duration::from_secs(180),
+                    None,
+                    true,
+                    None,
+                    &mut Out::new(&mut emit),
+                    Some(&mut claim),
+                    Some(&*waiter_window),
+                    Some(&waiter_hold),
+                ))
+            })
+        });
+        let next = || {
+            seen.recv_timeout(Duration::from_secs(30))
+                .expect("the wait reports within 30s")
+        };
+
+        // 1. Initial arm selection runs and settles quiet, then pause at
+        //    Boundary::Ordinary before sending `stale_msg` so its commit and
+        //    Rank9 attach are both complete before the held selection snapshots.
+        assert!(matches!(next(), Seen::Selection { held: false }));
+        let go = window.arm();
+        assert_eq!(
+            entered.recv_timeout(Duration::from_secs(30)).unwrap(),
+            Boundary::Ordinary
+        );
+
+        // 2. Send `stale_msg` completely (commit + attach), arm SelectionHold,
+        //    and let the wait take the snapshot containing `stale_msg` unreceipted.
+        let messages = Message::new(f.pile.clone(), Some(f.key.clone()));
+        let sent_stale = messages
+            .send(&SendOptions {
+                from: "scratch-sender",
+                to: "scratch-ada",
+                text: "already confirmed while selection in flight",
+            })
+            .unwrap();
+        hold.arm();
+        go.send(()).unwrap();
+        assert!(matches!(next(), Seen::Selection { held: true }));
+
+        // 3. While that older selection is held, confirm `stale_msg` as presented.
+        f.commit_receipts(main_receipt(sent_stale.id));
+
+        // 4. Release the older selection. It must NOT offer `stale_msg`.
+        release_tx.send(()).unwrap();
+
+        // 5. Send a second genuinely unpresented message (`fresh_msg`) to prove
+        //    the wait is still live and delivers ONLY `fresh_msg`.
+        let sent_fresh = messages
+            .send(&SendOptions {
+                from: "scratch-sender",
+                to: "scratch-ada",
+                text: "genuinely fresh after stale confirmation",
+            })
+            .unwrap();
+
+        let (text, claim) = loop {
+            match next() {
+                Seen::Selection { .. } => continue,
+                Seen::Offer { text, claim } => break (text, claim),
+            }
+        };
+        let _ = reply_tx.send(false);
+        let _ = wait.join();
+
+        assert!(
+            !text.contains("already confirmed while selection in flight"),
+            "stale pre-receipt selection re-offered already-presented message: {text}"
+        );
+        assert!(
+            !claim.events.contains(&sent_stale.id),
+            "claim repeated already-presented id: {:?}",
+            claim.events
+        );
+        assert!(
+            text.contains("genuinely fresh after stale confirmation"),
+            "missing fresh message: {text}"
+        );
+        assert_eq!(claim.events, vec![sent_fresh.id]);
+    }
+
+    #[test]
+    fn partial_message_confirmation_while_selection_is_in_flight_keeps_unconfirmed_sibling() {
+        use super::next::quiet_snapshot_test::{Boundary, Rendezvous};
+        use crate::message::operations::{Message, SendOptions};
+        use crate::orient::owner_tests::{main_receipt, Fixture};
+        use std::sync::mpsc;
+
+        const FINISHED: &str = "partial stale message selection test finished";
+        let f = Fixture::new();
+        f.commit_receipts(main_receipt(f.event));
+
+        enum Seen {
+            Selection {
+                held: bool,
+            },
+            Offer {
+                text: String,
+                claim: PresentationClaim,
+            },
+        }
+        let (seen_tx, seen) = mpsc::channel::<Seen>();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (reply_tx, reply) = mpsc::channel::<bool>();
+        let started_tx = seen_tx.clone();
+        let hold = std::sync::Arc::new(SelectionHold::new(
+            move |held| {
+                let _ = started_tx.send(Seen::Selection { held });
+            },
+            release,
+        ));
+        let (window, entered) = Rendezvous::unarmed(Boundary::Ordinary);
+        let window = std::sync::Arc::new(window);
+        let storage = Storage::new(f.pile.clone(), Some(f.key.clone()));
+        let persona = format!("{:x}", f.ada);
+        let waiter_hold = hold.clone();
+        let waiter_window = window.clone();
+        let wait = std::thread::spawn(move || {
+            let place = habits::ConditionPlace::of(&storage);
+            storage.with_store(|pile, signer, runtime| {
+                let claimed = std::cell::RefCell::new(None::<PresentationClaim>);
+                let mut claim = |offered: &PresentationClaim| {
+                    *claimed.borrow_mut() = Some(offered.clone());
+                    Ok(())
+                };
+                let mut emit = |part| match part {
+                    crate::out::Part::Text { text } => {
+                        let claim = claimed.borrow_mut().take().expect("an offer has its claim");
+                        seen_tx.send(Seen::Offer { text, claim }).unwrap();
+                        if reply.recv_timeout(Duration::from_secs(60))? {
+                            Ok(())
+                        } else {
+                            bail!(FINISHED)
+                        }
+                    }
+                    _ => Ok(()),
+                };
+                let options = WaitOptions {
+                    timeout: Some(Duration::from_secs(30)),
+                    poll_interval: Duration::from_millis(10),
+                    form: NewsForm::Report,
+                    evaluate_habits: false,
+                    habit_root: None,
+                };
+                runtime.block_on(observe_wait(
+                    false,
+                    &storage,
+                    pile,
+                    &NodeKey::Legacy(signer.clone()),
+                    &place,
+                    Some(&persona),
+                    &options,
+                    Duration::from_secs(180),
+                    None,
+                    true,
+                    None,
+                    &mut Out::new(&mut emit),
+                    Some(&mut claim),
+                    Some(&*waiter_window),
+                    Some(&waiter_hold),
+                ))
+            })
+        });
+        let next = || {
+            seen.recv_timeout(Duration::from_secs(30))
+                .expect("the wait reports within 30s")
+        };
+
+        assert!(matches!(next(), Seen::Selection { held: false }));
+        let go = window.arm();
+        assert_eq!(
+            entered.recv_timeout(Duration::from_secs(30)).unwrap(),
+            Boundary::Ordinary
+        );
+
+        let messages = Message::new(f.pile.clone(), Some(f.key.clone()));
+        let sent_confirmed = messages
+            .send(&SendOptions {
+                from: "scratch-sender",
+                to: "scratch-ada",
+                text: "confirmed sibling while held",
+            })
+            .unwrap();
+        let sent_remaining = messages
+            .send(&SendOptions {
+                from: "scratch-sender",
+                to: "scratch-ada",
+                text: "still unpresented sibling",
+            })
+            .unwrap();
+        hold.arm();
+        go.send(()).unwrap();
+        assert!(matches!(next(), Seen::Selection { held: true }));
+
+        // Confirm ONLY the first message while the selection holding both is paused.
+        f.commit_receipts(main_receipt(sent_confirmed.id));
+        release_tx.send(()).unwrap();
+
+        let (text, claim) = loop {
+            match next() {
+                Seen::Selection { .. } => continue,
+                Seen::Offer { text, claim } => break (text, claim),
+            }
+        };
+        let _ = reply_tx.send(false);
+        let _ = wait.join();
+
+        assert!(
+            !text.contains("confirmed sibling while held"),
+            "re-offered confirmed sibling: {text}"
+        );
+        assert!(
+            text.contains("still unpresented sibling"),
+            "dropped unconfirmed sibling: {text}"
+        );
+        assert_eq!(claim.events, vec![sent_remaining.id]);
     }
 }
