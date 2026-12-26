@@ -420,6 +420,7 @@ pub fn caller_persona_binding(
         | "orient_wake"
         | "relations_tie_add"
         | "relations_tie_end"
+        | "relations_tie_correct"
         | "zooid_brief"
         | "zooid_despawn" => Some(CallerPersonaBinding::RelationsId("persona")),
         "orient_poll" => {

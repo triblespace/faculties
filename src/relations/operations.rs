@@ -23,7 +23,10 @@ use crate::relations::{
     self, EntryKind, GroupSnapshot, Head, IdentityComponents, ProfileInput, ProfileSnapshot,
     SelectorOutcome, TieAnnotation,
 };
-use crate::schemas::relations::DEFAULT_SCOPE_ID;
+use crate::schemas::relations::{
+    validity::{self, Bound},
+    DEFAULT_SCOPE_ID,
+};
 #[cfg(test)]
 use crate::storage::NodeKey;
 use crate::storage::{Authored, FactArchive, FacultyStore, Noted, Storage};
@@ -543,14 +546,18 @@ fn add_tie(storage: &mut RelationsStorage<'_, '_>, request: TieRequest) -> Resul
             .expect("tie fragment has one intrinsic root");
         // Reported, never decisive: the same claim converges on this id.
         let known = !relations::tie_claims(facts, tie).is_empty();
+        for (bound, date) in [(Bound::Since, since), (Bound::Until, until)] {
+            if let Some(date) = date {
+                fragment += bound.append(facts, tie, date);
+            }
+        }
         fragment += relations::tie_annotation_fragment(
             tie,
             TieAnnotation {
                 sources: request.sources,
-                started_at: since,
-                finished_at: until,
                 created_at: Some(now),
                 author,
+                ..TieAnnotation::default()
             },
         )?;
         Ok((
@@ -576,17 +583,17 @@ fn end_tie(
     storage.update(|facts, reader| {
         let tie = relations::resolve_tie(facts, &selector).require_unique("tie", &selector)?;
         let author = resolve_author(reader, facts, persona.as_deref())?;
-        let fragment = relations::tie_annotation_fragment(
+        let mut fragment = Bound::Until.append(facts, tie, finished);
+        fragment += relations::tie_annotation_fragment(
             tie,
             TieAnnotation {
                 sources,
-                finished_at: Some(finished),
                 author,
                 ..TieAnnotation::default()
             },
         )?;
         Ok((
-            Some(fragment),
+            (!fragment.facts().is_empty()).then_some(fragment),
             EndedTie {
                 tie,
                 until: relations::format_when(finished),
@@ -624,12 +631,7 @@ fn print_ties(
                 relations::read_text(reader, role)?
             )?;
         }
-        for since in relations::started_at(facts, claim.id) {
-            writeln!(&mut output, "  since: {}", relations::format_when(since))?;
-        }
-        for until in relations::finished_at(facts, claim.id) {
-            writeln!(&mut output, "  until: {}", relations::format_when(until))?;
-        }
+        output.push_str(&validity::render(facts, claim.id, relations::format_when));
         for source in relations::sources_of(reader, facts, claim.id)? {
             writeln!(&mut output, "  source: {source}")?;
         }
@@ -1571,6 +1573,40 @@ impl Relations {
             )
         })
     }
+    /// Only the specified bounds participate. Supersede all observed
+    /// alternatives for each of those bounds in a single commit.
+    pub fn tie_correct(
+        &self,
+        selector: &str,
+        since: Option<&str>,
+        until: Option<&str>,
+        sources: Vec<String>,
+        persona: Option<&str>,
+    ) -> Result<Id> {
+        if since.is_none() && until.is_none() {
+            bail!("provide since or until to correct a tie");
+        }
+        let sources = relations::text_set(sources, "source")?;
+        self.with_relations(false, |storage| {
+            storage.update(|facts, reader| {
+                let tie =
+                    relations::resolve_tie(facts, selector).require_unique("tie", selector)?;
+                let author = resolve_author(reader, facts, persona)?;
+                let now = now_observation()?;
+                let fragment = validity::correction(
+                    facts,
+                    tie,
+                    [since, until],
+                    &sources,
+                    author,
+                    now,
+                    relations::parse_when,
+                )?;
+                Ok((Some(fragment), tie))
+            })
+        })
+    }
+
     /// Every tie with `entry` as subject or object.
     pub fn ties(&self, entry: &str) -> Result<Noted<String>> {
         self.with_relations_noted(true, |storage| list_ties(storage, entry.to_owned()))

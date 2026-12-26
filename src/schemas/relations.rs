@@ -169,6 +169,207 @@ pub mod tie {
     pub use crate::schemas::archive::archive::author;
 }
 
+/// Independent registers for a tie's two dates. A revision carries its
+/// replacement dates (none for withdrawal) and the heads it observed.
+/// A plain date is the corresponding predecessor-free revision, so a
+/// previously unseen date that arrives after a correction still shows up.
+pub mod validity {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use triblespace::core::query::TriblePattern;
+
+    attributes! {
+        /// Tie whose start is revised. Minted with `trible genid`.
+        "BE5B1DBD84857534D989A6DE0B7933FC" as since_of: inlineencodings::GenId;
+        /// Tie whose end is revised. Minted with `trible genid`.
+        "59B6DDCF410BCDEC835BFF493DFF41A7" as until_of: inlineencodings::GenId;
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum Bound {
+        Since,
+        Until,
+    }
+
+    impl Bound {
+        fn dates(self, facts: &impl TriblePattern, id: Id) -> Vec<IntervalValue> {
+            let mut dates: Vec<_> = match self {
+                Self::Since => {
+                    find!(v: IntervalValue, pattern!(facts, [{ id @ metadata::started_at: ?v }]))
+                        .collect()
+                }
+                Self::Until => {
+                    find!(v: IntervalValue, pattern!(facts, [{ id @ metadata::finished_at: ?v }]))
+                        .collect()
+                }
+            };
+            dates.sort_unstable_by_key(|v| v.raw);
+            dates.dedup();
+            dates
+        }
+
+        fn record(self, tie: Id, dates: &[IntervalValue], after: &BTreeSet<Id>) -> Fragment {
+            match self {
+                Self::Since => entity! {
+                    since_of: &tie,
+                    metadata::started_at*: dates.iter(),
+                    metadata::supersedes*: after.iter(),
+                },
+                Self::Until => entity! {
+                    until_of: &tie,
+                    metadata::finished_at*: dates.iter(),
+                    metadata::supersedes*: after.iter(),
+                },
+            }
+        }
+
+        fn revisions(self, facts: &impl TriblePattern, tie: Id) -> BTreeSet<Id> {
+            match self {
+                Self::Since => find!(id: Id, pattern!(facts, [{ ?id @ since_of: tie }])).collect(),
+                Self::Until => find!(id: Id, pattern!(facts, [{ ?id @ until_of: tie }])).collect(),
+            }
+        }
+
+        pub fn heads(
+            self,
+            facts: &impl TriblePattern,
+            tie: Id,
+        ) -> BTreeMap<Id, Vec<IntervalValue>> {
+            // Only successors for this exact tie and bound can retire a
+            // head. Fetch values only for surviving revisions.
+            let ids = self.revisions(facts, tie);
+            let mut retired = BTreeSet::new();
+            for &id in &ids {
+                retired
+                    .extend(find!(old: Id, pattern!(facts, [{ id @ metadata::supersedes: ?old }])));
+            }
+            let mut heads = BTreeMap::new();
+            for date in self.dates(facts, tie) {
+                let root = self.record(tie, &[date], &BTreeSet::new()).root().unwrap();
+                if !retired.contains(&root) {
+                    heads.insert(root, vec![date]);
+                }
+            }
+            for &id in ids.difference(&retired) {
+                heads.insert(id, self.dates(facts, id));
+            }
+            heads
+        }
+
+        pub fn current(self, facts: &impl TriblePattern, tie: Id) -> Vec<IntervalValue> {
+            let mut dates: Vec<_> = self.heads(facts, tie).into_values().flatten().collect();
+            dates.sort_unstable_by_key(|v| v.raw);
+            dates.dedup();
+            dates
+        }
+
+        /// Ordinary appends keep accumulating dates. Once revised, a new
+        /// observation can also reassert a date that was withdrawn earlier.
+        pub fn append(self, facts: &impl TriblePattern, tie: Id, date: IntervalValue) -> Fragment {
+            if self.revisions(facts, tie).is_empty() {
+                return match self {
+                    Self::Since => {
+                        entity! { ExclusiveId::force_ref(&tie) @ metadata::started_at: date }
+                    }
+                    Self::Until => {
+                        entity! { ExclusiveId::force_ref(&tie) @ metadata::finished_at: date }
+                    }
+                };
+            }
+            // Extend each alternative separately. Only an explicit correction
+            // may reconcile a fork, and an append must not drop an old date.
+            let mut fragment = Fragment::empty();
+            for (id, mut dates) in self.heads(facts, tie) {
+                if dates.contains(&date) {
+                    continue;
+                }
+                dates.push(date);
+                fragment += self.record(tie, &dates, &BTreeSet::from([id]));
+            }
+            fragment
+        }
+
+        pub fn correct<E>(
+            self,
+            facts: &impl TriblePattern,
+            tie: Id,
+            action: &str,
+            parse: impl FnOnce(&str) -> Result<IntervalValue, E>,
+        ) -> Result<Fragment, E> {
+            let dates = match action {
+                "withdraw" => Vec::new(),
+                "restore" => self.dates(facts, tie),
+                value => vec![parse(value)?],
+            };
+            Ok(self.record(tie, &dates, &self.heads(facts, tie).into_keys().collect()))
+        }
+    }
+
+    /// One commit for both fields. Provenance annotates each revision
+    /// independently of its identity and accumulates on the tie as usual.
+    pub fn correction<E>(
+        facts: &impl TriblePattern,
+        tie: Id,
+        changes: [Option<&str>; 2],
+        sources: &[String],
+        author: Option<Id>,
+        now: IntervalValue,
+        parse: fn(&str) -> Result<IntervalValue, E>,
+    ) -> Result<Fragment, E> {
+        let provenance = |id: Id| {
+            entity! { ExclusiveId::force_ref(&id) @
+                relations::source*: sources.iter().map(String::as_str),
+                tie::author?: author.as_ref(),
+                metadata::created_at: now,
+            }
+        };
+        let mut fragment = provenance(tie);
+        for (bound, action) in [Bound::Since, Bound::Until].into_iter().zip(changes) {
+            if let Some(action) = action {
+                let revision = bound.correct(facts, tie, action, parse)?;
+                fragment += provenance(revision.root().unwrap());
+                fragment += revision;
+            }
+        }
+        Ok(fragment)
+    }
+
+    pub fn render(
+        facts: &impl TriblePattern,
+        tie: Id,
+        format: fn(IntervalValue) -> String,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut output = String::new();
+        for (field, bound) in [("since", Bound::Since), ("until", Bound::Until)] {
+            if bound.revisions(facts, tie).is_empty() {
+                for date in bound.dates(facts, tie) {
+                    let _ = writeln!(output, "  {field}: {}", format(date));
+                }
+                continue;
+            }
+            let heads = bound.heads(facts, tie);
+            if heads.len() > 1 {
+                let _ = writeln!(output, "  {field} conflict: {} heads", heads.len());
+                for (id, dates) in heads {
+                    let values = dates.into_iter().map(format).collect::<Vec<_>>();
+                    let value = if values.is_empty() {
+                        "withdrawn".to_owned()
+                    } else {
+                        values.join(", ")
+                    };
+                    let _ = writeln!(output, "    {id:x}: {value}");
+                }
+            } else {
+                for date in heads.into_values().flatten() {
+                    let _ = writeln!(output, "  {field}: {}", format(date));
+                }
+            }
+        }
+        output
+    }
+}
+
 /// Attributes of an intrinsic person lifecycle snapshot.
 pub mod lifecycle {
     use super::*;

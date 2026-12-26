@@ -138,6 +138,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"tie":{"type":"string","description":"Tie id or unique id prefix."},"until":{"type":"string"},"sources":{"type":"array","items":{"type":"string"},"default":[]},"persona":{"type":"string","description":"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment."}},"required":["tie","until"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "relations_tie_correct",
+        description: "Correct one or both validity dates on a tie. For since or until pass a date or range as in relations_tie_add, 'withdraw' for unknown, or 'restore' for the original plain dates. Omit a bound to leave it untouched. Each change supersedes all visible alternatives for that bound.",
+        input_schema: r#"{"type":"object","properties":{"tie":{"type":"string","description":"Tie id or unique id prefix."},"until":{"type":"string"},"sources":{"type":"array","items":{"type":"string"},"default":[]},"persona":{"type":"string","description":"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment."},"since":{"type":"string"}},"required":["tie"],"additionalProperties":false,"anyOf":[{"required":["since"]},{"required":["until"]}]}"#,
+    },
+    Tool {
         name: "relations_ties",
         description: "List every tie with a person or organisation as subject or object, with roles, validity, sources and authors.",
         input_schema: r#"{"type":"object","properties":{"entry":{"type":"string"}},"required":["entry"],"additionalProperties":false}"#,
@@ -248,6 +253,16 @@ struct TieAddArguments {
 struct TieEndArguments {
     tie: String,
     until: String,
+    #[serde(default)]
+    sources: Vec<String>,
+    persona: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TieCorrectArguments {
+    tie: String,
+    since: Option<String>,
+    until: Option<String>,
     #[serde(default)]
     sources: Vec<String>,
     persona: Option<String>,
@@ -708,6 +723,17 @@ impl Faculty for Relations {
                     )?,
                     output,
                 )
+            }
+            "relations_tie_correct" => {
+                let args: TieCorrectArguments = decode_arguments(arguments)?;
+                let tie = self.operations.tie_correct(
+                    &args.tie,
+                    args.since.as_deref(),
+                    args.until.as_deref(),
+                    args.sources,
+                    args.persona.as_deref(),
+                )?;
+                output.line(format!("tie: {tie:x} validity corrected"))
             }
             "relations_ties" => {
                 let args: EntryArguments = decode_arguments(arguments)?;

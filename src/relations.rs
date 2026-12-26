@@ -32,10 +32,10 @@ use triblespace::macros::{entity, find, pattern};
 use triblespace::prelude::*;
 
 use crate::schemas::relations::{
-    group, identity, lifecycle, profile, relations as legacy, tie, KIND_COLONY, KIND_GROUP,
-    KIND_GROUP_SNAPSHOT, KIND_IDENTITY_VERDICT, KIND_ORGANISATION, KIND_ORGANISATION_LIFECYCLE,
-    KIND_ORGANISATION_PROFILE, KIND_PERSON_ID, KIND_PERSON_LIFECYCLE, KIND_PERSON_PROFILE,
-    KIND_TIE,
+    group, identity, lifecycle, profile, relations as legacy, tie, validity, KIND_COLONY,
+    KIND_GROUP, KIND_GROUP_SNAPSHOT, KIND_IDENTITY_VERDICT, KIND_ORGANISATION,
+    KIND_ORGANISATION_LIFECYCLE, KIND_ORGANISATION_PROFILE, KIND_PERSON_ID, KIND_PERSON_LIFECYCLE,
+    KIND_PERSON_PROFILE, KIND_TIE,
 };
 
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
@@ -1979,10 +1979,8 @@ where
 // Relations entries. Its id derives from exactly that claim, so asserting it
 // twice converges on one entity and each assertion's sources accumulate on
 // it. Validity, sources, observation time and author are annotations on the
-// tie id; ending a tie appends `metadata::finished_at`, never a deletion.
-// Readers query ties at the point of use and display every fact they find:
-// a second `finished_at` or an unknown extra fact is shown or ignored, never
-// refused.
+// tie id. Each date starts as a plain annotation. Once revised it has an
+// independent history of replacements and withdrawals (see validity).
 
 /// Build the intrinsic identity core of one tie. Its root is the tie id.
 pub fn tie_fragment(
@@ -2121,26 +2119,14 @@ where
     sorted_handles(find!(v: TextHandle, pattern!(facts, [{ tie @ tie::role: ?v }])))
 }
 
-/// Every `metadata::started_at` annotation on `entity`, in order.
-pub fn started_at<P>(facts: &P, entity: Id) -> Vec<ObservedAt>
-where
-    P: TriblePattern,
-{
-    sorted_observations(find!(
-        v: ObservedAt,
-        pattern!(facts, [{ entity @ metadata::started_at: ?v }])
-    ))
+/// Current start dates, including all alternatives after a merge.
+pub fn started_at(facts: &impl TriblePattern, entity: Id) -> Vec<ObservedAt> {
+    validity::Bound::Since.current(facts, entity)
 }
 
-/// Every `metadata::finished_at` annotation on `entity`, in order.
-pub fn finished_at<P>(facts: &P, entity: Id) -> Vec<ObservedAt>
-where
-    P: TriblePattern,
-{
-    sorted_observations(find!(
-        v: ObservedAt,
-        pattern!(facts, [{ entity @ metadata::finished_at: ?v }])
-    ))
+/// Current end dates, including all alternatives after a merge.
+pub fn finished_at(facts: &impl TriblePattern, entity: Id) -> Vec<ObservedAt> {
+    validity::Bound::Until.current(facts, entity)
 }
 
 /// Every author a tie names, in id order.

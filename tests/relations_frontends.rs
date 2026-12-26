@@ -260,9 +260,11 @@ fn group_and_identity_frontends_share_exact_members_and_noop_outcomes() {
     )
     .unwrap()
     .contains("already represented"));
-    assert!(call(&faculty, "relations_group_show", json!({"group":"crew"}))
-        .unwrap()
-        .contains("First"));
+    assert!(
+        call(&faculty, "relations_group_show", json!({"group":"crew"}))
+            .unwrap()
+            .contains("First")
+    );
     assert!(call(&faculty, "relations_group_list", json!({}))
         .unwrap()
         .contains("crew"));
@@ -511,6 +513,7 @@ fn discovery_and_typed_nested_argument_errors_do_not_touch_storage() {
             "relations_org_unretire",
             "relations_tie_add",
             "relations_tie_end",
+            "relations_tie_correct",
             "relations_ties"
         ]
     );
@@ -597,4 +600,139 @@ fn ambiguous_selectors_stay_visible_and_output_failure_does_not_repeat_writes() 
         relations::profile_head(&facts, person).unwrap(),
         Head::Unique(_)
     ));
+}
+
+#[test]
+fn withdraw_card_date_then_correct_and_end_again() -> Result<()> {
+    let fixture = Fixture::new();
+    let mcp = fixture.mcp();
+    call(&mcp, "relations_add", json!({"label":"Fern"}))?;
+    call(&mcp, "relations_org_add", json!({"label":"Orchard"}))?;
+    let added = call(
+        &mcp,
+        "relations_tie_add",
+        json!({"subject":"Fern","relation":"works at","object":"Orchard","role":"Director","since":"2024-06-10"}),
+    )?;
+    let tie = added.lines().next().unwrap().strip_prefix("tie: ").unwrap();
+    let show = || call(&mcp, "relations_show", json!({"person":"Fern"}));
+    assert!(show()?.contains("since: 2024-06-10"));
+    let correct = |args| call(&mcp, "relations_tie_correct", args);
+    correct(
+        json!({"tie":&tie[..10],"since":"withdraw","sources":["card date only"],"persona":"Fern"}),
+    )?;
+    let text = show()?;
+    assert!(
+        !text.contains("since:") && !text.contains("until:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("card date only") && text.contains("by: Fern"),
+        "{text}"
+    );
+    assert!(text.contains("role: Director"));
+    let id = Id::from_hex(tie).unwrap();
+    let (facts, reader) = fixture.snapshot();
+    let heads = faculties::schemas::relations::validity::Bound::Since.heads(&facts, id);
+    let revision = *heads.keys().next().unwrap();
+    assert_eq!(
+        relations::sources_of(&reader, &facts, revision)?,
+        ["card date only"]
+    );
+    assert_eq!(
+        relations::tie_authors(&facts, revision),
+        relations::tie_authors(&facts, id)
+    );
+    assert!(relations::started_at(&facts, id).is_empty());
+    let original = find!(
+        v: relations::ObservedAt,
+        pattern!(&facts, [{ id @ triblespace::core::metadata::started_at: ?v }])
+    );
+    assert_eq!(
+        original.collect::<Vec<_>>(),
+        vec![relations::parse_when("2024-06-10")?]
+    );
+    correct(json!({"tie":tie,"since":"restore"}))?;
+    assert!(show()?.contains("since: 2024-06-10"));
+    correct(json!({"tie":tie,"since":"2020","until":"2025"}))?;
+    correct(json!({"tie":tie,"until":"2026"}))?;
+    let text = show()?;
+    assert!(
+        text.contains("since: 2020")
+            && text.contains("until: 2026")
+            && !text.contains("until: 2025")
+            && !text.contains("since: 2024"),
+        "{text}"
+    );
+    correct(json!({"tie":tie,"until":"withdraw"}))?;
+    assert!(!show()?.contains("until:"));
+    call(&mcp, "relations_tie_end", json!({"tie":tie,"until":"2025"}))?;
+    assert!(show()?.contains("until: 2025"));
+    call(&mcp, "relations_tie_end", json!({"tie":tie,"until":"2025"}))?;
+    assert_eq!(show()?.matches("until: 2025").count(), 1);
+    assert!(correct(json!({"tie":tie})).is_err());
+    assert!(correct(json!({"tie":tie,"since":"withdraw","until":"oops"})).is_err());
+    assert!(show()?.contains("since: 2020"));
+    Ok(())
+}
+
+#[test]
+fn concurrent_dates_and_unseen_legacy_observations_survive_until_reconciled() -> Result<()> {
+    use faculties::schemas::relations::validity::Bound;
+    let fixture = Fixture::new();
+    let mcp = fixture.mcp();
+    for label in ["Fern", "Ash"] {
+        call(&mcp, "relations_add", json!({"label":label}))?;
+    }
+    let added = call(
+        &mcp,
+        "relations_tie_add",
+        json!({"subject":"Fern","relation":"knows","object":"Ash","since":"2018","until":"2024"}),
+    )?;
+    let tie = added.lines().next().unwrap().strip_prefix("tie: ").unwrap();
+    let id = Id::from_hex(tie).unwrap();
+    let (facts, _) = fixture.snapshot();
+    for date in ["2019", "2020"] {
+        fixture.publish(Bound::Since.correct(&facts, id, date, relations::parse_when)?);
+    }
+    fixture.publish(relations::tie_annotation_fragment(
+        id,
+        relations::TieAnnotation {
+            started_at: Some(relations::parse_when("2017")?),
+            ..Default::default()
+        },
+    )?);
+    let list = || call(&mcp, "relations_ties", json!({"entry":"Ash"}));
+    // Updating the other bound must leave the entire start fork visible.
+    call(
+        &mcp,
+        "relations_tie_correct",
+        json!({"tie":tie,"until":"withdraw"}),
+    )?;
+    let text = list()?;
+    assert!(text.contains("since conflict: 3 heads"), "{text}");
+    for date in ["2017", "2019", "2020"] {
+        assert!(
+            text.lines()
+                .any(|line| line.ends_with(&format!(": {date}"))),
+            "{text}"
+        );
+    }
+    assert!(
+        !text.contains(": 2018") && !text.contains("until:"),
+        "{text}"
+    );
+    call(
+        &mcp,
+        "relations_tie_correct",
+        json!({"tie":tie,"since":"2021"}),
+    )?;
+    let text = list()?;
+    assert!(
+        !text.contains("conflict") && text.contains("since: 2021"),
+        "{text}"
+    );
+    let (facts, _) = fixture.snapshot();
+    assert_eq!(Bound::Since.heads(&facts, id).len(), 1);
+    assert!(relations::finished_at(&facts, id).is_empty());
+    Ok(())
 }
