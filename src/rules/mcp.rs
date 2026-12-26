@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use anybytes::Bytes;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
 
@@ -20,7 +19,7 @@ use crate::mcp::{decode_arguments, Faculty, Tool};
 use crate::out::Out;
 use crate::schemas;
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
-use crate::storage::Storage;
+use crate::storage::{stored_facts_with_residual, Storage};
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -532,8 +531,8 @@ impl Faculty for Rules {
                             runtime,
                         )?;
                         let snapshot = store.snapshot()?;
-                        let rf: TribleSet = snapshot.collection(rules_root)?.view()?;
-                        let df: TribleSet = snapshot.collection(readings_root)?.view()?;
+                        let rf = stored_facts_with_residual(&snapshot, rules_root)?;
+                        let df = super::related_facts(&snapshot, readings_root, rules_root, &rf)?;
                         let mut extra = TribleSet::new();
                         if let Some(seed_kind) = parsed_seed {
                             let seeded =

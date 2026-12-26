@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use triblespace::core::collection::observed_store::ObservedStore;
-use triblespace::core::collection::{Collection, CollectionSnapshotExt, CollectionStore};
+use triblespace::core::collection::{Collection, CollectionStore};
 use triblespace::core::metadata;
 use triblespace::core::query::register::{sole, ObservationOrder, Resolution};
 use triblespace::core::reactive::analysis::{
@@ -57,7 +57,7 @@ use crate::schemas::rules::{
 };
 
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
-use crate::storage::{FacultySnapshot, Storage};
+use crate::storage::{stored_facts_with_residual, FactArchive, FacultySnapshot, Storage};
 
 /// Both front ends publish the same revision through the active node.
 fn publish_view(storage: &Storage, fragment: Fragment) -> Result<()> {
@@ -76,14 +76,30 @@ fn publish_view(storage: &Storage, fragment: Fragment) -> Result<()> {
 fn read_scope<T>(
     storage: &Storage,
     scope: Id,
-    read: impl FnOnce(TribleSet, &FacultySnapshot) -> Result<T>,
+    read: impl FnOnce(FactArchive, &FacultySnapshot) -> Result<T>,
 ) -> Result<T> {
     storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
         let root = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        read(snapshot.collection(root)?.view()?, &snapshot)
+        let facts = stored_facts_with_residual(&snapshot, root)?;
+        read(facts, &snapshot)
     })
+}
+
+/// Two roles in the same snapshot may share one root. Reuse its shards
+/// (including the residual) instead of acquiring that cover a second time.
+fn related_facts(
+    reader: &(impl StoreRead + Clone),
+    root: Root,
+    loaded: Root,
+    facts: &FactArchive,
+) -> Result<FactArchive> {
+    if root.handle() == loaded.handle() {
+        Ok(facts.clone())
+    } else {
+        stored_facts_with_residual(reader, root)
+    }
 }
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
@@ -613,7 +629,9 @@ mod tests {
     use super::*;
     use crate::quota::operations::QuotaGroup;
     use ed25519_dalek::SigningKey;
-    use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
+    use triblespace::core::collection::{
+        AdmissionPolicy, CollectionPolicy, CollectionSnapshotExt, CollectionStoreExt,
+    };
     use triblespace::core::reactive::driver::Bounds;
     use triblespace::core::repo::memoryrepo::{MemoryRepo, MemoryRepoSnapshot};
 

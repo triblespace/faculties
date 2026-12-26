@@ -236,7 +236,7 @@ pub struct SeededSnapshot {
 /// `readings_facts` (and optional blob reader for habit conditions/states).
 pub fn seed_snapshot_demands<B: BlobStoreGet>(
     seed: SnapshotSeed,
-    readings_facts: &TribleSet,
+    readings_facts: &impl TriblePattern,
     blobs: Option<&B>,
 ) -> Result<SeededSnapshot> {
     match seed {
@@ -482,7 +482,7 @@ pub struct StoredViewInfo {
 }
 
 /// List all stored malleable view revisions in `rules_facts`, marking register heads.
-pub fn list_views<B>(rules_facts: &TribleSet, blobs: Option<&B>) -> Vec<StoredViewInfo>
+pub fn list_views<B>(rules_facts: &impl TriblePattern, blobs: Option<&B>) -> Vec<StoredViewInfo>
 where
     B: BlobStoreGet,
 {
@@ -547,7 +547,7 @@ where
 
 /// Collect the exact rule-graph subset of `rules_facts` belonging to `view_revision`.
 pub fn view_rule_subgraph(
-    rules_facts: &TribleSet,
+    rules_facts: &impl TriblePattern,
     view_revision: Id,
 ) -> Result<(Vec<Id>, TribleSet)> {
     let rule_revisions: Vec<Id> = find!(
@@ -566,8 +566,22 @@ pub fn view_rule_subgraph(
     }
 
     let mut sub = TribleSet::new();
-    let mut terms = BTreeSet::new();
-    let mut children = BTreeSet::new();
+    extend_program(&mut sub, rules_facts, &rule_revisions);
+    Ok((rule_revisions, sub))
+}
+
+fn copy_entity(into: &mut TribleSet, facts: &impl TriblePattern, entity: Id) {
+    for (attr, value) in find!(
+        (attr: Id, value: Inline<UnknownInline>),
+        facts.pattern::<UnknownInline>(entity.to_inline(), attr, value)
+    ) {
+        into.insert(&Trible::force(&entity, &attr, &value));
+    }
+}
+
+// Follow just the selected revisions, their clauses and literal values. A second
+// snapshot may supply facts about a clause linked by the first one.
+fn extend_program(sub: &mut TribleSet, facts: &impl TriblePattern, revisions: &[Id]) {
     let rev_links = [
         r::matches.id(),
         r::core.id(),
@@ -585,38 +599,33 @@ pub fn view_rule_subgraph(
         r::output.id(),
     ];
 
-    for &rev in &rule_revisions {
-        for trible in rules_facts.iter() {
-            if *trible.e() == rev {
-                sub.insert(trible);
-                if rev_links.contains(trible.a()) {
-                    if let Ok(child) = Id::try_from_inline(trible.v::<GenId>()) {
-                        children.insert(child);
-                    }
-                }
+    let mut subjects: BTreeSet<_> = revisions.iter().copied().collect();
+    for links in [&rev_links[..], &term_attrs[..]] {
+        let mut next = BTreeSet::new();
+        for entity in subjects {
+            copy_entity(sub, facts, entity);
+            for attr in links {
+                next.extend(find!(
+                    child: Id,
+                    sub.pattern::<GenId>(entity.to_inline(), attr.to_inline(), child)
+                ));
             }
         }
+        subjects = next;
     }
-    for trible in rules_facts.iter() {
-        if children.contains(trible.e()) {
-            sub.insert(trible);
-            if term_attrs.contains(trible.a()) {
-                if let Ok(term) = Id::try_from_inline(trible.v::<GenId>()) {
-                    terms.insert(term);
-                }
-            }
+    let literal = r::literal.id();
+    for term in subjects {
+        for value in find!(
+            value: Inline<UnknownInline>,
+            facts.pattern::<UnknownInline>(term.to_inline(), literal.to_inline(), value)
+        ) {
+            sub.insert(&Trible::force(&term, &literal, &value));
         }
     }
-    for trible in rules_facts.iter() {
-        if terms.contains(trible.e()) && *trible.a() == r::literal.id() {
-            sub.insert(trible);
-        }
-    }
-    Ok((rule_revisions, sub))
 }
 
 /// Project a stored malleable view revision back to exact editable Avalanche `.rules` text.
-pub fn render_view_source(rules_facts: &TribleSet, view_revision: Id) -> Result<String> {
+pub fn render_view_source(rules_facts: &impl TriblePattern, view_revision: Id) -> Result<String> {
     let (_, subgraph) = view_rule_subgraph(rules_facts, view_revision)?;
     let mut out = String::new();
     let _ = writeln!(out, "// View revision: {view_revision:x}");
@@ -658,9 +667,9 @@ pub struct ViewEvalResult {
 /// against frozen `rules_facts` + `readings_facts` snapshots and explicit
 /// `targets` + `as_of` demands. Writes zero facts to any pile.
 pub fn evaluate_view(
-    rules_facts: &TribleSet,
+    rules_facts: &impl TriblePattern,
     view_revision: Id,
-    readings_facts: &TribleSet,
+    readings_facts: &impl TriblePattern,
     targets: &[Id],
     as_of: IntervalValue,
     budget: usize,
@@ -679,15 +688,15 @@ pub fn evaluate_view(
 /// Evaluate a pinned malleable view revision with optional ephemeral
 /// snapshot-boundary projection facts (`extra_facts`, e.g. from [`seed_snapshot_demands`]).
 pub fn evaluate_view_with_extra(
-    rules_facts: &TribleSet,
+    rules_facts: &impl TriblePattern,
     view_revision: Id,
-    readings_facts: &TribleSet,
+    readings_facts: &impl TriblePattern,
     extra_facts: &TribleSet,
     targets: &[Id],
     as_of: IntervalValue,
     budget: usize,
 ) -> Result<ViewEvalResult> {
-    let (rule_revisions, rule_subgraph) = view_rule_subgraph(rules_facts, view_revision)?;
+    let (rule_revisions, mut rule_subgraph) = view_rule_subgraph(rules_facts, view_revision)?;
     let analysis = analyze(&rule_subgraph, rule_revisions.iter().copied())
         .map_err(|e| anyhow::anyhow!("analyze view {view_revision:x}: {e:?}"))?;
     if !analysis.is_weakly_acyclic() {
@@ -701,9 +710,29 @@ pub fn evaluate_view_with_extra(
     let (observed_at, _) = <(i128, i128)>::try_from_inline(&as_of)
         .map_err(|e| anyhow::anyhow!("invalid view as-of interval: {e:?}"))?;
     env.observe_time(observed_at);
+    // Avalanche owns a TribleSet. Project only predicates the selected rules
+    // can match (including intermediates) and pre-existing answer links.
+    let mut inputs = BTreeSet::from([view::answers.id()]);
+    rule_subgraph += extra_facts.clone();
+    extend_program(&mut rule_subgraph, readings_facts, &rule_revisions);
+    for &revision in &rule_revisions {
+        inputs.extend(find!(
+            attr: Id,
+            pattern!(&rule_subgraph, [
+                { revision @ r::matches: _?clause },
+                { _?clause @ r::predicate: ?attr },
+            ])
+        ));
+    }
+    for attr in inputs {
+        for (entity, value) in find!(
+            (entity: Id, value: Inline<UnknownInline>),
+            readings_facts.pattern::<UnknownInline>(entity, attr.to_inline(), value)
+        ) {
+            rule_subgraph.insert(&Trible::force(&entity, &attr, &value));
+        }
+    }
     env.extend(&rule_subgraph);
-    env.extend(readings_facts);
-    env.extend(extra_facts);
 
     let mut demands = Vec::with_capacity(targets.len());
     let mut demand_facts = TribleSet::new();
@@ -738,14 +767,16 @@ pub fn evaluate_view_with_extra(
         )
         .collect();
         for answer_id in answer_ids {
+            // The public answer includes annotations no rule had to match.
+            let mut facts = TribleSet::new();
+            copy_entity(&mut facts, env.facts(), answer_id);
+            copy_entity(&mut facts, readings_facts, answer_id);
             let mut by_attr: BTreeMap<Id, Vec<RawInline>> = BTreeMap::new();
             for trible in facts.iter() {
-                if *trible.e() == answer_id {
-                    by_attr
-                        .entry(*trible.a())
-                        .or_default()
-                        .push(trible.v::<UnknownInline>().raw);
-                }
+                by_attr
+                    .entry(*trible.a())
+                    .or_default()
+                    .push(trible.v::<UnknownInline>().raw);
             }
             let get_f64 = |attr: Id| -> Option<f64> {
                 find!(
@@ -1127,6 +1158,35 @@ rule @r_over {{
 
         // Newer live reading obs2 is isolated from obs1's demand.
         let _ = obs2_id;
+    }
+
+    #[test]
+    fn projected_inputs_preserve_stored_answers_and_unmatched_annotations() -> Result<()> {
+        let v = compile_view_revision("quota-summary", &quota_summary_v1_source(), None)?;
+        let target = *genid();
+        let as_of = unix_point(0)?;
+        let demand = entity! {
+            view::demand_target: target,
+            view::demand_as_of: as_of,
+        }
+        .root()
+        .unwrap();
+        let annotation = *genid();
+        let mut shared = v.fragment.into_facts();
+        shared += entity! {
+            view::answers: demand,
+            metadata::tag: annotation,
+            view::elapsed_percent: 17.0,
+        }
+        .into_facts();
+        let archive = crate::storage::FactArchive::new(vec![(&shared).into()]);
+        let result = evaluate_view(&archive, v.view_revision, &archive, &[target], as_of, 64)?;
+        assert_eq!(result.answers.len(), 1);
+        let answer = &result.answers[0];
+        assert_eq!(answer.elapsed_percent, Some(17.0));
+        let tag: Inline<GenId> = annotation.to_inline();
+        assert_eq!(answer.facts[&metadata::tag.id()], [tag.raw]);
+        Ok(())
     }
 
     #[test]

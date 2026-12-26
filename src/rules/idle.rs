@@ -42,7 +42,7 @@ struct Activation {
     seconds: u64,
 }
 
-fn reading(facts: &TribleSet) -> Result<Option<Id>> {
+fn reading(facts: &impl TriblePattern) -> Result<Option<Id>> {
     let candidates = find!(id: Id, pattern!(facts, [
         { ?id @ environment::reading_of: ENVIRONMENT_ANCHOR }
     ]));
@@ -56,7 +56,7 @@ fn reading(facts: &TribleSet) -> Result<Option<Id>> {
     }
 }
 
-fn active(facts: &TribleSet) -> Result<Option<(Id, Activation, Epoch)>> {
+fn active(facts: &impl TriblePattern) -> Result<Option<(Id, Activation, Epoch)>> {
     let Some(id) = reading(facts)? else {
         return Ok(None);
     };
@@ -177,7 +177,7 @@ fn install_config(storage: &Storage, config: Activation, brief_text: Option<&str
         ensure!(local == host, "install on the designated host");
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
+        let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
         if active(&facts)?.is_some_and(|(_, installed, _)| installed == config) {
             return Ok(());
         }
@@ -247,7 +247,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<Id>> {
         let node = writer.key().id();
         let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        active(&reader.collection_acquiring(root)?.view()?)
+        active(&crate::storage::stored_facts_with_residual(&reader, root)?)
     })?;
     let Some((_, config, at)) = installed else {
         return Ok(vec![]);
@@ -353,7 +353,7 @@ impl Observer {
                 }
                 goals = Some(current);
             }
-            let facts: TribleSet = selected.view()?;
+            let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
             let Some((id, config, at)) = active(&facts)?.filter(|(_, c, _)| c.host == host) else {
                 self.seen = Some((frame, None));
                 self.recheck_at = None;
@@ -486,7 +486,7 @@ pub(crate) fn send_quiet_demand(
     event: Id,
     goal: Id,
     at: crate::spawn::IntervalValue,
-    facts: &TribleSet,
+    facts: &impl TriblePattern,
 ) -> Result<()> {
     let (_, zooid, _) = crate::spawn::spawn_core(brief)?;
     let legacy_slot = format!("idle/{event:x}");

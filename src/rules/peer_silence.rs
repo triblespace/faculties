@@ -113,7 +113,7 @@ fn zooid_for_brief(brief: crate::spawn::TextHandle) -> Id {
     .expect("spawn core root")
 }
 
-fn environment_reading(facts: &TribleSet) -> Result<Option<Id>> {
+fn environment_reading(facts: &impl TriblePattern) -> Result<Option<Id>> {
     let candidates = find!(id: Id, pattern!(facts, [
         { ?id @ environment::reading_of: ENVIRONMENT_ANCHOR }
     ]));
@@ -127,7 +127,10 @@ fn environment_reading(facts: &TribleSet) -> Result<Option<Id>> {
     }
 }
 
-fn active_watch(facts: &TribleSet, host: HostKey) -> Result<Option<(Id, WatchConfig, Epoch)>> {
+fn active_watch(
+    facts: &impl TriblePattern,
+    host: HostKey,
+) -> Result<Option<(Id, WatchConfig, Epoch)>> {
     let candidates = find!(id: Id, pattern!(facts, [
         { ?id @ metadata::tag: KIND_PEER_SILENCE_WATCH, placement::host: host }
     ]));
@@ -255,7 +258,7 @@ pub fn install(
         }
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
+        let facts = storage::stored_facts_with_residual(&reader, root)?;
 
         let previous_env = environment_reading(&facts)?;
         let programs = [PEER_SILENCE_REVISION, KEYED_PEER_SILENCE_REVISION];
@@ -508,7 +511,7 @@ struct WarningLedger {
 /// mirror records in `RULES`.
 fn read_warning_ledger(
     storage: &Storage,
-    rules_facts: &TribleSet,
+    rules_facts: &impl TriblePattern,
     host: HostKey,
     include_spawn: bool,
 ) -> Result<WarningLedger> {
@@ -529,7 +532,7 @@ fn read_warning_ledger(
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
         let messages = storage::stored_facts_with_residual(&reader, msg_root)?;
         let spawn_facts = match spawn_root {
-            Some(root) => Some(storage::stored_facts_with_residual(&reader, root)?),
+            Some(root) => Some(super::related_facts(&reader, root, msg_root, &messages)?),
             None => None,
         };
         Ok((messages, spawn_facts))
@@ -670,7 +673,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
         };
         let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts: TribleSet = reader.collection_acquiring(root)?.view()?;
+        let facts = storage::stored_facts_with_residual(&reader, root)?;
         let watch = active_watch(&facts, host)?;
         Ok(Some((host, facts, watch)))
     })?;
@@ -800,7 +803,7 @@ impl Observer {
                 }
                 frames = Some((cur_health, cur_msg, cur_spawn));
             }
-            let facts: TribleSet = selected.view()?;
+            let facts = storage::stored_facts_with_residual(&reader, root)?;
             let env_selected = environment_reading(&facts)?.is_some_and(|env_id| {
                 exists!(pattern!(&facts, [
                     { env_id @ environment::selects: PEER_SILENCE_REVISION }
@@ -1288,6 +1291,105 @@ mod tests {
             analysis.termination,
             TerminationVerdict::WeaklyAcyclic { .. }
         ));
+    }
+
+    #[test]
+    fn observers_share_rank9_with_health_spawn_and_unrelated_facts() -> Result<()> {
+        use crate::rules::{idle, schedule};
+
+        let dir = tempfile::tempdir()?;
+        let (storage, _, _, host) = setup_workspace(&dir, 11);
+        let mut routes = storage.collection_routes().unwrap().clone();
+        // Keep the spawner's Relations profile and route every role to it.
+        let shared = routes[&RELATIONS];
+        routes.values_mut().for_each(|root| *root = shared);
+        let storage = storage.with_collections(routes);
+        let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(dir.path()));
+        let peer = SigningKey::from_bytes(&[22; 32]);
+        let endpoint = HealthEndpoint::Legacy(peer.verifying_key().to_inline());
+        let goal = Goals::with_storage(storage.clone()).add(
+            "quiet work",
+            AddOptions {
+                status: "doing",
+                persona: Some(WATCHER),
+                ..Default::default()
+            },
+        )?;
+        idle::install_brief(&storage, "idle brief", WATCHER, host, 60)?;
+        install(&storage, "peer brief", WATCHER, host, 60, &[endpoint])?;
+        let anchor = schedule::install(
+            &storage,
+            &schedule::ScheduleSpec {
+                key: "shared".into(),
+                cadence: "every 300s".parse()?,
+                host,
+                spawner: WATCHER.into(),
+                name: None,
+                brief: Some("scheduled brief".into()),
+                provider: crate::spawn::Provider::Auto,
+                effort: None,
+                relative_workdir: None,
+                scheduled: false,
+                reason: None,
+            },
+        )?;
+        let now = crate::clock::now()?;
+        let report = publish_peer_report(&storage, &peer, now, true);
+        storage.with_store(|store, signer, runtime| {
+            let root =
+                storage.open_collection_read(store, RULES, signer.verifying_key(), runtime)?;
+            // The test report publisher maintained health, but Goals also needs
+            // its status register up to date on this same root.
+            runtime.block_on(storage::ensure_downstream(store, root, signer))?;
+            // Require a complete index here so fallback cannot mask a broken fixture.
+            let indexed = storage::stored_facts_complete(&store.snapshot()?, root)?;
+            assert!(environment_reading(&indexed)?.is_some());
+            Ok(())
+        })?;
+        let later = now + hifitime::Duration::from_seconds(61.0);
+        assert_eq!(idle::list(&storage, later)?, [goal.goal]);
+        let status = list(&storage, later)?;
+        assert_eq!(status.silent.len(), 1);
+        assert_eq!(status.silent[0].report, report);
+        let schedules = schedule::list(&storage, now)?;
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].anchor, anchor);
+        let mut watch = Observer::default();
+        watch.observe(&spawn, host, now)?;
+        // Publishing the new observation invalidates the first frame.
+        assert!(watch.seen.is_none());
+        watch.observe(&spawn, host, now)?;
+        assert!(matches!(watch.seen, Some((_, Some(_)))));
+        idle::Observer::default().observe(&spawn, host, now)?;
+        schedule::Observer::default().observe(&spawn, host, now)?;
+        crate::rules::read_scope(&storage, RULES, |facts, _| {
+            assert!(exists!(pattern!(&facts, [
+                { _?peer @ rules::latest_report: report },
+                { _?idle @ rules::doing: goal.goal },
+                { _?slot @ rules::scheduled_anchor: anchor },
+            ])));
+            Ok(())
+        })?;
+
+        // An occurrence committed after the index pass still suppresses a retry.
+        let slot = &schedules[0];
+        assert!(!schedule::list(&storage, slot.next_due_at)?[0].latest_due_submitted);
+        storage.with_store(|store, signer, runtime| {
+            let root =
+                storage.open_collection_write(store, SPAWN, signer.verifying_key(), runtime)?;
+            let occurrence = entity! {
+                metadata::tag: crate::schemas::spawn::KIND_OCCURRENCE,
+                spawn_attrs::zooid: slot.zooid,
+                spawn_attrs::slot: slot.next_slot.as_str(),
+            };
+            store.commit(root, signer, occurrence)?;
+            store.flush()?;
+            let (_, residual) = storage::stored_facts_read(&store.snapshot()?, root)?;
+            assert!(!residual.is_empty());
+            Ok(())
+        })?;
+        assert!(schedule::list(&storage, slot.next_due_at)?[0].latest_due_submitted);
+        Ok(())
     }
 
     #[test]
