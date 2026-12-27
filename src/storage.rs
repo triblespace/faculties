@@ -659,8 +659,11 @@ impl Storage {
         if let Some(host) = self.host_models_collection {
             return Some(host);
         }
-        self.collection_routes()
-            .and_then(|routes| routes.get(&crate::schemas::models::COLLECTION_SCOPE_ID).copied())
+        self.collection_routes().and_then(|routes| {
+            routes
+                .get(&crate::schemas::models::COLLECTION_SCOPE_ID)
+                .copied()
+        })
     }
 
     /// Model-asset routing is not part of workspace collection bindings yet.
@@ -2838,7 +2841,9 @@ mod tests {
             for _ in 0..2 {
                 let not_maintained = runtime.block_on(writer.ensure_downstream_report(source))?;
                 assert!(
-                    not_maintained.iter().any(|entry| entry.contains(&archive_hex)),
+                    not_maintained
+                        .iter()
+                        .any(|entry| entry.contains(&archive_hex)),
                     "Archive BM25 must stay deferred on foreground writes: {not_maintained:?}"
                 );
                 let snap = writer.store().snapshot()?;
@@ -3839,7 +3844,9 @@ mod tests {
     }
 
     #[test]
-    fn stored_facts_with_residual_uses_rank9_and_reads_only_unindexed_residual() {
+    fn stored_canonical_facts_queries_stored_rank9_only_and_exposes_positive_coverage() {
+        use triblespace::core::budget::{Budget, Progress};
+        use triblespace::core::collection::prepare_attached;
         use triblespace::core::repo::BlobStorePut;
         use triblespace::prelude::{find, pattern};
 
@@ -3851,7 +3858,7 @@ mod tests {
             signer.verifying_key(),
         )
         .unwrap();
-        let (_succinct, _rank9) = attach_fact_indexes(&mut store, source).unwrap();
+        let (succinct, rank9) = attach_fact_indexes(&mut store, source).unwrap();
 
         let tag = id(42);
         let mut historical_blobs = BTreeSet::new();
@@ -3887,26 +3894,65 @@ mod tests {
             local.insert(record.unwrap()).unwrap();
         }
 
-        // 1. Fully maintained Rank9: answers all 3 entities without touching any historical SimpleArchive.
-        let facts_3 = stored_facts_with_residual(&local.snapshot().unwrap(), source).unwrap();
+        // 1. Fully maintained Rank9: plain view returns all 3 entities, and
+        // AttachedSnapshot exposes all 3 foundations in positive `support()`.
+        let snap_3 = local.snapshot().unwrap();
+        let attached_3 = stored_canonical_facts(&snap_3, source)
+            .unwrap()
+            .expect("canonical Rank9 attached");
+        assert_eq!(attached_3.support().len(), 3);
+        assert!(attached_3.residual().is_empty());
+        let facts_3 = stored_canonical_facts_view(&snap_3, source).unwrap();
         let count_3 = find!(e: Id, pattern!(&facts_3, [{ ?e @ metadata::tag: &tag }])).count();
         assert_eq!(count_3, 3);
 
-        // 2. Commit 1 un-indexed residual foundation (no maintain_downstream)
-        // while the 3 historical SimpleArchive blobs stay physically absent:
-        // reads ONLY the 1 residual blob and answers all 4 entities.
+        // 2. Commit 1 un-indexed foundation (no maintenance yet): ordinary
+        // stored-only view MUST NOT fold the raw blob transiently — it still
+        // returns the 3 stored entities, `AttachedSnapshot::support()` stays 3
+        // with 1 residual, and strict `stored_canonical_facts_complete` refuses
+        // immediately with `IncompleteAttachedRead`.
         let frag4 = entity! {
             metadata::tag: &tag,
             metadata::name: "item-4",
         };
-        local.commit(source, &signer, frag4).unwrap();
-        let facts_4 = stored_facts_with_residual(&local.snapshot().unwrap(), source).unwrap();
+        let fourth = local.commit(source, &signer, frag4).unwrap().data();
+        let snap_p = local.snapshot().unwrap();
+        let attached_p = stored_canonical_facts(&snap_p, source)
+            .unwrap()
+            .expect("canonical Rank9 attached");
+        assert_eq!(attached_p.support().len(), 3);
+        assert_eq!(attached_p.residual().len(), 1);
+        assert!(attached_p.residual().contains(fourth.into()));
+        let facts_pending = stored_canonical_facts_view(&snap_p, source).unwrap();
+        let count_pending =
+            find!(e: Id, pattern!(&facts_pending, [{ ?e @ metadata::tag: &tag }])).count();
+        assert_eq!(count_pending, 3);
+        let strict_err = stored_canonical_facts_complete(&snap_p, source)
+            .err()
+            .expect("unindexed foundation must refuse strict stored-only read");
+        assert!(strict_err
+            .downcast_ref::<IncompleteAttachedRead>()
+            .is_some());
+
+        // 3. Explicit bounded durable maintenance indexes the 4th foundation
+        // durably, after which stored-only reads see all 4 entities with 0 unread.
+        let budget = Budget::SourceBytes(16 * 1024 * 1024);
+        let snap_s = local.snapshot().unwrap();
+        let prep_s = prepare_attached(&snap_s, succinct, &signer, budget).unwrap();
+        assert_eq!(prep_s.progress(), Progress::Complete);
+        prep_s.publish(&mut local, &signer).unwrap();
+        let snap_r = local.snapshot().unwrap();
+        let prep_r = prepare_attached(&snap_r, rank9, &signer, budget).unwrap();
+        assert_eq!(prep_r.progress(), Progress::Complete);
+        prep_r.publish(&mut local, &signer).unwrap();
+
+        let facts_4 = stored_canonical_facts_complete(&local.snapshot().unwrap(), source).unwrap();
         let count_4 = find!(e: Id, pattern!(&facts_4, [{ ?e @ metadata::tag: &tag }])).count();
         assert_eq!(count_4, 4);
     }
 
     #[test]
-    fn stored_facts_with_residual_preserves_observed_store_locality_and_typed_errors() {
+    fn stored_canonical_facts_preserves_observed_store_locality_and_never_decodes_raw_residual() {
         use triblespace::core::collection::observed_store::ObservedStore;
         use triblespace::core::repo::BlobStorePut;
         use triblespace::prelude::{find, pattern};
@@ -3926,20 +3972,25 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Fresh unattached source: ObservedStore stays scope-local (all_records == false).
+        // 1. Fresh unattached source: ObservedStore stays scope-local, returns
+        // empty facts (never decodes raw SimpleArchive).
         let tag = id(43);
-        store
+        let _first = store
             .commit(source, &signer, entity! { metadata::tag: &tag })
-            .unwrap();
+            .unwrap()
+            .data();
         let observed_unattached = ObservedStore::new(store.snapshot().unwrap());
-        let facts_u = stored_facts_with_residual(&observed_unattached, source).unwrap();
+        assert!(stored_canonical_facts(&observed_unattached, source)
+            .unwrap()
+            .is_none());
+        let facts_u = stored_canonical_facts_view(&observed_unattached, source).unwrap();
         assert_eq!(
             find!(e: Id, pattern!(&facts_u, [{ ?e @ metadata::tag: &tag }])).count(),
-            1
+            0
         );
         assert!(
             !observed_unattached.dependencies().all_records,
-            "unattached residual read must not scan all collections"
+            "unattached stored-only read must not scan all collections"
         );
 
         // 2. Maintained Rank9 source: ObservedStore stays scope-local and ignores unrelated commits.
@@ -3951,7 +4002,7 @@ mod tests {
                 .unwrap();
         });
         let observed_maintained = ObservedStore::new(store.snapshot().unwrap());
-        let facts_m = stored_facts_with_residual(&observed_maintained, source).unwrap();
+        let facts_m = stored_canonical_facts_complete(&observed_maintained, source).unwrap();
         assert_eq!(
             find!(e: Id, pattern!(&facts_m, [{ ?e @ metadata::tag: &tag }])).count(),
             1
@@ -3968,50 +4019,10 @@ mod tests {
             "unrelated collection must not enter ObservedStore record dependencies"
         );
 
-        // 3. Stranded missing residual blob -> typed IncompleteAttachedRead (strict) and unread note (read).
+        // 3. Unindexed resident or corrupt residual blob: stored-only read never
+        // decodes raw residual bytes; strict read refuses with IncompleteAttachedRead,
+        // ordinary view keeps the 1 indexed fact.
         let base_maintained = store.snapshot().unwrap();
-        let away = store
-            .commit(
-                source,
-                &signer,
-                entity! {
-                    metadata::tag: &tag,
-                    metadata::name: "missing-residual",
-                },
-            )
-            .unwrap()
-            .data();
-        let full = store.snapshot().unwrap();
-        let mut with_missing = MemoryRepo::for_host(signer.verifying_key());
-        for blob in full.blobs() {
-            let handle = blob.unwrap().handle;
-            if handle.raw != away.raw {
-                with_missing
-                    .put::<UnknownBlob, _>(full.get::<anybytes::Bytes, _>(handle).unwrap())
-                    .unwrap();
-            }
-        }
-        for record in full.records().unwrap() {
-            with_missing.insert(record.unwrap()).unwrap();
-        }
-        let err = stored_facts_with_residual(&with_missing.snapshot().unwrap(), source)
-            .err()
-            .expect("missing residual blob must fail strict read");
-        let incomplete = err
-            .downcast_ref::<IncompleteAttachedRead>()
-            .unwrap_or_else(|| panic!("expected IncompleteAttachedRead, got: {err:#}"));
-        assert_eq!(incomplete.unread.len(), 1);
-        assert!(incomplete.unread.contains(away.into()));
-        let (partial, unread) =
-            stored_facts_with_residual_read(&with_missing.snapshot().unwrap(), source).unwrap();
-        assert_eq!(
-            find!(e: Id, pattern!(&partial, [{ ?e @ metadata::tag: &tag }])).count(),
-            1
-        );
-        assert_eq!(unread.len(), 1);
-        assert!(unread.contains(away.into()));
-
-        // 4. Malformed resident residual blob -> loud error (NOT IncompleteAttachedRead).
         let mut only_corrupt = MemoryRepo::for_host(signer.verifying_key());
         for blob in base_maintained.blobs() {
             let handle = blob.unwrap().handle;
@@ -4023,13 +4034,21 @@ mod tests {
             only_corrupt.insert(record.unwrap()).unwrap();
         }
         residual_fixture::malformed(&mut only_corrupt, source, &signer).unwrap();
-        let bad = stored_facts_with_residual_read(&only_corrupt.snapshot().unwrap(), source)
-            .err()
-            .expect("corrupt resident residual blob must fail loudly");
-        assert!(
-            bad.downcast_ref::<IncompleteAttachedRead>().is_none(),
-            "corrupt residual must fail loudly, not as IncompleteAttachedRead: {bad:#}"
+        let snap_c = only_corrupt.snapshot().unwrap();
+        let attached_c = stored_canonical_facts(&snap_c, source)
+            .expect("stored-only read must not decode unindexed raw blobs")
+            .expect("canonical Rank9 attached");
+        assert_eq!(attached_c.support().len(), 1);
+        assert_eq!(attached_c.residual().len(), 1);
+        let facts_c = stored_canonical_facts_view(&snap_c, source).unwrap();
+        assert_eq!(
+            find!(e: Id, pattern!(&facts_c, [{ ?e @ metadata::tag: &tag }])).count(),
+            1
         );
+        let err = stored_canonical_facts_complete(&snap_c, source)
+            .err()
+            .expect("unindexed foundation must refuse strict read");
+        assert!(err.downcast_ref::<IncompleteAttachedRead>().is_some());
     }
 
     #[test]
@@ -5173,7 +5192,7 @@ fn canonical_rank9_handle(source: Collection<SimpleArchive>) -> CollectionHandle
 /// Select `source`'s canonical Rank9 attachment directly by content handle,
 /// without scanning `reader.collections()` (so an [`ObservedStore`] never marks
 /// `all_records = true`).
-fn stored_canonical_facts<R>(
+pub fn stored_canonical_facts<R>(
     reader: &R,
     source: Collection<SimpleArchive>,
 ) -> Result<Option<AttachedSnapshot<R, Rank9AcceleratedSuccinctArchiveBlob>>>
@@ -5292,79 +5311,58 @@ where
     }
 }
 
-/// Read a collection's facts purely read-only (zero pile writes, zero
-/// descriptor registrations, zero `collections()` scan so `ObservedStore` stays
-/// scope-local) through its canonical stored Rank9 [`FactArchive`], folding
-/// ONLY any locally readable un-indexed residual `SimpleArchive` foundation
-/// blobs (typically 0 on a maintained host) into one extra in-memory shard.
+/// Read a collection's stored canonical Rank9 [`FactArchive`] directly (no
+/// tuple, zero pile writes, zero `collections()` scan so `ObservedStore` stays
+/// scope-local, and zero raw `SimpleArchive` foundation decoding).
 ///
-/// Missing/unacquirable residual foundation blobs are returned in the unread
-/// [`Support`]; corrupt/malformed resident blobs fail loudly as errors rather
-/// than being hidden as unread gaps.
-pub fn stored_facts_with_residual_read<R>(
-    reader: &R,
-    source: Collection<SimpleArchive>,
-) -> Result<(FactArchive, Support<SimpleArchive>)>
-where
-    R: StoreRead + Clone,
-{
-    let (facts, unread) = match stored_canonical_facts(reader, source)? {
-        Some(attached) => acquire_attached_facts_read(&attached)?.into_parts(),
-        None => {
-            let unread = source
-                .admitted(reader)
-                .context("resolve the source collection's admitted foundations")?;
-            (empty_facts()?, unread)
-        }
-    };
-    if unread.is_empty() {
-        return Ok((facts, unread));
-    }
-    let mut residual = TribleSet::new();
-    let mut still_unread = Vec::new();
-    for handle in unread.members() {
-        let blob = match reader.get::<Blob<SimpleArchive>, SimpleArchive>(handle) {
-            Ok(blob) => blob,
-            Err(_) => {
-                still_unread.push(handle);
-                continue;
-            }
-        };
-        let chunk: TribleSet = blob.try_from_blob().map_err(|error| {
-            anyhow!(
-                "malformed residual foundation {}: {error:?}",
-                hex::encode(handle.raw)
-            )
-        })?;
-        residual += chunk;
-    }
-    let facts = if residual.is_empty() {
-        facts
-    } else {
-        let shard: SuccinctArchive<OrderedUniverse> = (&residual).into();
-        facts.with_segments([shard])
-    };
-    Ok((facts, source.cover(still_unread)))
-}
-
-/// Strict [`stored_facts_with_residual_read`]: returns the complete
-/// [`FactArchive`], or typed [`IncompleteAttachedRead`] when any residual
-/// foundation blob is unavailable, or a loud error on malformed resident bytes.
-pub fn stored_facts_with_residual<R>(
+/// Callers needing positive source coverage (`support()`) or lag (`residual()`)
+/// inspect [`stored_canonical_facts`] directly; callers needing freshness
+/// explicitly request bounded durable maintenance (`Authored::prepare_fact_indexes`
+/// or `ensure_downstream`).
+pub fn stored_canonical_facts_view<R>(
     reader: &R,
     source: Collection<SimpleArchive>,
 ) -> Result<FactArchive>
 where
     R: StoreRead + Clone,
 {
-    let (facts, still_unread) = stored_facts_with_residual_read(reader, source)?;
-    if still_unread.is_empty() {
-        Ok(facts)
-    } else {
-        Err(IncompleteAttachedRead {
-            unread: still_unread,
+    match stored_canonical_facts(reader, source)? {
+        Some(attached) => attached
+            .view::<FactArchive>()
+            .context("read the stored canonical Rank9 fact view"),
+        None => empty_facts(),
+    }
+}
+
+/// Strict stored-only canonical Rank9 read: returns [`FactArchive`] only when
+/// the stored canonical Rank9 index covers every admitted foundation of
+/// `source`, or [`IncompleteAttachedRead`] naming the uncovered foundations
+/// immediately.
+pub fn stored_canonical_facts_complete<R>(
+    reader: &R,
+    source: Collection<SimpleArchive>,
+) -> Result<FactArchive>
+where
+    R: StoreRead + Clone,
+{
+    match stored_canonical_facts(reader, source)? {
+        Some(attached) if attached.residual().is_empty() => attached
+            .view::<FactArchive>()
+            .context("read the stored canonical Rank9 fact view"),
+        Some(attached) => Err(IncompleteAttachedRead {
+            unread: attached.residual().clone(),
         }
-        .into())
+        .into()),
+        None => {
+            let unread = source
+                .admitted(reader)
+                .context("resolve the source collection's admitted foundations")?;
+            if unread.is_empty() {
+                empty_facts()
+            } else {
+                Err(IncompleteAttachedRead { unread }.into())
+            }
+        }
     }
 }
 

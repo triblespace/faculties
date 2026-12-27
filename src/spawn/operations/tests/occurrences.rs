@@ -162,6 +162,7 @@ fn switched_idle_rule(fixed_brief: bool) -> Result<()> {
         driver.observe_time(now.to_tai_duration().total_nanoseconds());
         let result = crate::rules::settle(&mut driver, writer.store(), 16)?;
         assert!(result.settled && result.firings > 0, "{result:?}");
+        writer.ensure_downstream(root)?;
         let commits = writer.store().snapshot()?.keyed_commits(root.handle())?;
         assert!(commits.len() >= 3, "activation, observation and conclusion");
         assert!(commits
@@ -288,6 +289,7 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
             let mut driver =
                 CollectionDriver::new(root, ENVIRONMENT_ANCHOR, signer.clone(), Bounds::default());
             let step = driver.poll_at(store, epoch(s).to_tai_duration().total_nanoseconds())?;
+            runtime.block_on(crate::storage::ensure_downstream(store, root, signer))?;
             assert!(matches!(
                 step.outcome,
                 triblespace::core::reactive::driver::Outcome::Quiescent

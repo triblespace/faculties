@@ -258,7 +258,7 @@ pub fn install(
         }
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = storage::stored_facts_with_residual(&reader, root)?;
+        let facts = storage::stored_canonical_facts_complete(&reader, root)?;
 
         let previous_env = environment_reading(&facts)?;
         let programs = [PEER_SILENCE_REVISION, KEYED_PEER_SILENCE_REVISION];
@@ -530,7 +530,11 @@ fn read_warning_ledger(
             None
         };
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let messages = storage::stored_facts_with_residual(&reader, msg_root)?;
+        let messages = if include_spawn {
+            storage::stored_canonical_facts_complete(&reader, msg_root)?
+        } else {
+            storage::stored_canonical_facts_view(&reader, msg_root)?
+        };
         let spawn_facts = match spawn_root {
             Some(root) => Some(super::related_facts(&reader, root, msg_root, &messages)?),
             None => None,
@@ -673,7 +677,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
         };
         let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = storage::stored_facts_with_residual(&reader, root)?;
+        let facts = storage::stored_canonical_facts_view(&reader, root)?;
         let watch = active_watch(&facts, host)?;
         Ok(Some((host, facts, watch)))
     })?;
@@ -743,8 +747,13 @@ impl Observer {
         }
         let result = self.step(spawn, host, now);
         self.retry = result
-            .is_err()
-            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+            .as_ref()
+            .err()
+            .filter(|err| {
+                !err.chain()
+                    .any(|c| c.is::<crate::storage::IncompleteAttachedRead>())
+            })
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(30));
         result
     }
 
@@ -803,7 +812,7 @@ impl Observer {
                 }
                 frames = Some((cur_health, cur_msg, cur_spawn));
             }
-            let facts = storage::stored_facts_with_residual(&reader, root)?;
+            let facts = storage::stored_canonical_facts_complete(&reader, root)?;
             let env_selected = environment_reading(&facts)?.is_some_and(|env_id| {
                 exists!(pattern!(&facts, [
                     { env_id @ environment::selects: PEER_SILENCE_REVISION }
@@ -1219,6 +1228,7 @@ mod tests {
                     },
                 );
                 let step = driver.poll_at(store, nanos(at))?;
+                runtime.block_on(storage::ensure_downstream(store, root, signer))?;
                 store.flush()?;
                 Ok(step.commits.len())
             })
@@ -1371,7 +1381,10 @@ mod tests {
             Ok(())
         })?;
 
-        // An occurrence committed after the index pass still suppresses a retry.
+        // An unindexed occurrence committed after the index pass is NOT folded
+        // transiently by ordinary reads, and causes the strict schedule observer
+        // to refuse with IncompleteAttachedRead (suppressing duplicate retries)
+        // until explicit bounded durable maintenance indexes it.
         let slot = &schedules[0];
         assert!(!schedule::list(&storage, slot.next_due_at)?[0].latest_due_submitted);
         storage.with_store(|store, signer, runtime| {
@@ -1386,6 +1399,27 @@ mod tests {
             store.flush()?;
             let (_, residual) = storage::stored_facts_read(&store.snapshot()?, root)?;
             assert!(!residual.is_empty());
+            Ok(())
+        })?;
+        // Ordinary read sees stored coverage only (no transient residual fold).
+        assert!(!schedule::list(&storage, slot.next_due_at)?[0].latest_due_submitted);
+        // Strict observer refuses with IncompleteAttachedRead instead of retrying.
+        let err = schedule::Observer::default()
+            .observe(&spawn, host, slot.next_due_at)
+            .expect_err("unindexed occurrence must refuse strict schedule observer");
+        assert!(err
+            .downcast_ref::<storage::IncompleteAttachedRead>()
+            .is_some());
+        // After explicit bounded durable maintenance, the occurrence is durably
+        // indexed and visible to ordinary reads.
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let root = storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?;
+            let budget = triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024);
+            assert_eq!(
+                writer.prepare_fact_indexes(root, budget)?,
+                triblespace::core::budget::Progress::Complete
+            );
             Ok(())
         })?;
         assert!(schedule::list(&storage, slot.next_due_at)?[0].latest_due_submitted);
@@ -1780,9 +1814,11 @@ mod tests {
         std::fs::copy(&p1, &p2).unwrap();
         let st2 = Storage::new(p2, Some(k2)).with_collections(routes);
         st2.with_store(|store, signer, runtime| {
-            let root =
-                st2.open_collection_read(store, RELATIONS, signer.verifying_key(), runtime)?;
-            runtime.block_on(storage::ensure_downstream(store, root, signer))?;
+            for scope in [RELATIONS, RULES] {
+                let root =
+                    st2.open_collection_read(store, scope, signer.verifying_key(), runtime)?;
+                runtime.block_on(storage::ensure_downstream(store, root, signer))?;
+            }
             store.flush()?;
             Ok(())
         })

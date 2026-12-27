@@ -580,7 +580,7 @@ pub fn install(storage: &Storage, spec: &ScheduleSpec) -> Result<Id> {
                 let root =
                     storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?;
                 let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-                let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
+                let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
                 Ok(find!(z: Id, pattern!(&facts, [{ ?z @
                     metadata::tag: KIND_SPAWN,
                     placement::name: name_h,
@@ -650,7 +650,7 @@ pub fn install(storage: &Storage, spec: &ScheduleSpec) -> Result<Id> {
         ensure!(local == spec.host, "install on the designated host");
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
+        let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
 
         let previous_env = environment_reading(&facts)?;
         let rule_selected = previous_env.is_some_and(|env_id| {
@@ -798,7 +798,7 @@ pub fn disable(storage: &Storage, host: HostKey, key: &str) -> Result<bool> {
         ensure!(local == host, "disable on the designated host");
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
+        let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
         let Some(prev_head_id) = resolve_head_for_anchor(&facts, host, anchor)? else {
             return Ok(false);
         };
@@ -898,10 +898,10 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<ScheduleStatus>> {
             None
         };
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = crate::storage::stored_facts_with_residual(&reader, rules_root)?;
+        let facts = crate::storage::stored_canonical_facts_view(&reader, rules_root)?;
         let active = active_schedules(&facts, &reader, host)?;
         let spawn_facts = match spawn_root {
-            Some(root) => super::related_facts(&reader, root, rules_root, &facts)?,
+            Some(root) => super::related_facts_read(&reader, root, rules_root, &facts)?,
             None => crate::storage::empty_facts()?,
         };
         Ok((active, facts, spawn_facts))
@@ -1029,8 +1029,13 @@ impl Observer {
         }
         let result = self.step(spawn, host, now);
         self.retry = result
-            .is_err()
-            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+            .as_ref()
+            .err()
+            .filter(|err| {
+                !err.chain()
+                    .any(|c| c.is::<crate::storage::IncompleteAttachedRead>())
+            })
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(30));
         result
     }
 
@@ -1087,7 +1092,7 @@ impl Observer {
                 }
                 spawn_snapshot = Some((cur_spawn, spawn_root));
             }
-            let rules_facts = crate::storage::stored_facts_with_residual(&reader, rules_root)?;
+            let rules_facts = crate::storage::stored_canonical_facts_complete(&reader, rules_root)?;
             let env_selected = environment_reading(&rules_facts)?.is_some_and(|env_id| {
                 exists!(pattern!(&rules_facts, [
                     { env_id @ environment::selects: SCHEDULE_REVISION }
@@ -1192,7 +1197,8 @@ impl Observer {
                 let spawn_root =
                     storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?;
                 let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-                let cur_rules = crate::storage::stored_facts_with_residual(&reader, rules_root)?;
+                let cur_rules =
+                    crate::storage::stored_canonical_facts_complete(&reader, rules_root)?;
                 if resolve_head_for_anchor(&cur_rules, host, cfg.anchor)? != Some(config_id) {
                     return Ok(false);
                 }

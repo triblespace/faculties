@@ -662,7 +662,7 @@ impl Authored<'_> {
         &mut self,
         attached: Collection<T>,
         budget: triblespace::core::budget::Budget,
-    ) -> Result<()>
+    ) -> Result<triblespace::core::budget::Progress>
     where
         T: triblespace::core::collection::CollectionAttachment,
     {
@@ -670,21 +670,46 @@ impl Authored<'_> {
             prepare_attached, prepare_attached_keyed_with, CanonicalAttachment,
         };
         let snapshot = self.store.snapshot()?;
-        match self.key {
+        let progress = match self.key {
             NodeKey::Legacy(key) => {
-                prepare_attached(&snapshot, attached, key, budget)?.publish(self.store, key)?;
+                let prepared = prepare_attached(&snapshot, attached, key, budget)?;
+                let progress = prepared.progress();
+                prepared.publish(self.store, key)?;
+                progress
             }
             NodeKey::Keyed(node) => {
-                prepare_attached_keyed_with::<CanonicalAttachment<T>, _>(
+                let prepared = prepare_attached_keyed_with::<CanonicalAttachment<T>, _>(
                     &snapshot,
                     attached,
                     node.signer(),
                     budget,
-                )?
-                .publish_keyed(self.store, node.signer())?;
+                )?;
+                let progress = prepared.progress();
+                prepared.publish_keyed(self.store, node.signer())?;
+                progress
             }
-        }
-        Ok(())
+        };
+        Ok(progress)
+    }
+
+    /// Explicitly advance the canonical Succinct and Rank9 fact indexes for
+    /// `source` with one bounded, resident-only durable pass.
+    pub fn prepare_fact_indexes(
+        &mut self,
+        source: Collection<SimpleArchive>,
+        budget: triblespace::core::budget::Budget,
+    ) -> Result<triblespace::core::budget::Progress> {
+        use triblespace::core::budget::Progress;
+        let (succinct, rank9) = super::attach_fact_indexes(self.store, source)?;
+        let s_prog = self.prepare_attached(succinct, budget)?;
+        let r_prog = self.prepare_attached(rank9, budget)?;
+        Ok(
+            if s_prog == Progress::Complete && r_prog == Progress::Complete {
+                Progress::Complete
+            } else {
+                Progress::Partial
+            },
+        )
     }
 
     /// Before an external effect, check WRITE with the same evidence as
@@ -865,13 +890,8 @@ where
                     .collect())
             }
             NodeKey::Keyed(node) => {
-                let report = super::ensure_keyed_views(
-                    self.store,
-                    collection,
-                    &[],
-                    node.signer(),
-                )
-                .await?;
+                let report =
+                    super::ensure_keyed_views(self.store, collection, &[], node.signer()).await?;
                 Ok(report
                     .not_maintained
                     .into_iter()

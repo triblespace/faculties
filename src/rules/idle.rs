@@ -177,7 +177,7 @@ fn install_config(storage: &Storage, config: Activation, brief_text: Option<&str
         ensure!(local == host, "install on the designated host");
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
+        let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
         if active(&facts)?.is_some_and(|(_, installed, _)| installed == config) {
             return Ok(());
         }
@@ -247,7 +247,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<Vec<Id>> {
         let node = writer.key().id();
         let root = storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        active(&crate::storage::stored_facts_with_residual(&reader, root)?)
+        active(&crate::storage::stored_canonical_facts_view(&reader, root)?)
     })?;
     let Some((_, config, at)) = installed else {
         return Ok(vec![]);
@@ -284,8 +284,13 @@ impl Observer {
         }
         let result = self.step(spawn, host, now);
         self.retry = result
-            .is_err()
-            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+            .as_ref()
+            .err()
+            .filter(|err| {
+                !err.chain()
+                    .any(|c| c.is::<crate::storage::IncompleteAttachedRead>())
+            })
+            .map(|_| std::time::Instant::now() + std::time::Duration::from_secs(30));
         result
     }
 
@@ -353,7 +358,7 @@ impl Observer {
                 }
                 goals = Some(current);
             }
-            let facts = crate::storage::stored_facts_with_residual(&reader, root)?;
+            let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
             let Some((id, config, at)) = active(&facts)?.filter(|(_, c, _)| c.host == host) else {
                 self.seen = Some((frame, None));
                 self.recheck_at = None;

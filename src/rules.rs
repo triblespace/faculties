@@ -57,7 +57,10 @@ use crate::schemas::rules::{
 };
 
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
-use crate::storage::{stored_facts_with_residual, FactArchive, FacultySnapshot, Storage};
+use crate::storage::{
+    stored_canonical_facts_complete, stored_canonical_facts_view, FactArchive, FacultySnapshot,
+    Storage,
+};
 
 /// Both front ends publish the same revision through the active node.
 fn publish_view(storage: &Storage, fragment: Fragment) -> Result<()> {
@@ -72,7 +75,8 @@ fn publish_view(storage: &Storage, fragment: Fragment) -> Result<()> {
     })
 }
 
-/// Keep the facts and the blobs used to interpret them in the same snapshot.
+/// Keep the stored Rank9 facts and the blobs used to interpret them in the
+/// same snapshot. Ordinary read-only views query stored indexes only.
 fn read_scope<T>(
     storage: &Storage,
     scope: Id,
@@ -82,13 +86,14 @@ fn read_scope<T>(
         let node = writer.key().id();
         let root = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        let facts = stored_facts_with_residual(&snapshot, root)?;
+        let facts = stored_canonical_facts_view(&snapshot, root)?;
         read(facts, &snapshot)
     })
 }
 
-/// Two roles in the same snapshot may share one root. Reuse its shards
-/// (including the residual) instead of acquiring that cover a second time.
+/// Two roles in the same snapshot may share one root. Reuse its stored Rank9
+/// shards instead of acquiring that cover a second time (strict: refuses on
+/// unindexed residual foundations).
 fn related_facts(
     reader: &(impl StoreRead + Clone),
     root: Root,
@@ -98,7 +103,21 @@ fn related_facts(
     if root.handle() == loaded.handle() {
         Ok(facts.clone())
     } else {
-        stored_facts_with_residual(reader, root)
+        stored_canonical_facts_complete(reader, root)
+    }
+}
+
+/// Ordinary stored-only variant of [`related_facts`] for read-only views.
+fn related_facts_read(
+    reader: &(impl StoreRead + Clone),
+    root: Root,
+    loaded: Root,
+    facts: &FactArchive,
+) -> Result<FactArchive> {
+    if root.handle() == loaded.handle() {
+        Ok(facts.clone())
+    } else {
+        stored_canonical_facts_view(reader, root)
     }
 }
 

@@ -144,8 +144,9 @@ impl LoadedCampPlusBank {
 
 #[cfg(feature = "discord-hearing")]
 impl Voice {
-    /// Read stored Rank9 and its unindexed residual in one snapshot. Do not
-    /// fetch Voxtral payloads or build attachments on the audio path.
+    /// Read stored Rank9 facts only in one snapshot. Do not decode raw
+    /// residual foundations, fetch Voxtral payloads, or build attachments on
+    /// the audio path.
     pub fn load_campplus_bank(&self) -> Result<Noted<LoadedCampPlusBank>> {
         self.storage.with_authored(|writer, runtime| {
             let node = writer.key().id();
@@ -156,7 +157,13 @@ impl Voice {
                 runtime,
             )?;
             let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-            let (facts, unread) = crate::storage::stored_facts_with_residual_read(&reader, source)?;
+            let (facts, unread) = match crate::storage::stored_canonical_facts(&reader, source)? {
+                Some(attached) => (
+                    attached.view::<crate::storage::FactArchive>()?,
+                    attached.residual().clone(),
+                ),
+                None => (crate::storage::empty_facts()?, source.admitted(&reader)?),
+            };
             let mut notes: Vec<_> = crate::storage::unread_foundations_note("Voice", &unread)
                 .into_iter()
                 .collect();
@@ -527,7 +534,10 @@ impl Voice {
             .person_state(trimmed)?
             .ok_or_else(|| anyhow::anyhow!("no person matches {trimmed:?} in Relations"))?;
         if !allow_retired && state.retired {
-            bail!("person {trimmed:?} ({:x}) is retired in Relations", state.person);
+            bail!(
+                "person {trimmed:?} ({:x}) is retired in Relations",
+                state.person
+            );
         }
         let label = relations
             .label(state.person)
@@ -1023,8 +1033,8 @@ where
     F: FnMut(&[f32]) -> Result<(Vec<f32>, usize, usize)>,
 {
     use mary::models::voxtral::voiceprint::{
-        VoiceprintAccumulator, active_frame_mask, augment_living_room_enrollment,
-        fit_discriminative_voiceprint,
+        active_frame_mask, augment_living_room_enrollment, fit_discriminative_voiceprint,
+        VoiceprintAccumulator,
     };
 
     ensure!(
@@ -1050,36 +1060,40 @@ where
     };
 
     let mut dim_opt: Option<usize> = None;
-    let mut extract_batch = |pcms: &[Vec<f32>], label: &str| -> Result<Vec<(Vec<f32>, usize, Vec<bool>)>> {
-        let mut out = Vec::with_capacity(pcms.len());
-        for (idx, pcm) in pcms.iter().enumerate() {
-            ensure!(!pcm.is_empty(), "{label} clip {idx} is empty");
-            let (frames, count, dim) = extract_frames(pcm)
-                .with_context(|| format!("extract encoder frames for {label} clip {idx}"))?;
-            ensure!(dim > 0 && count > 0, "{label} clip {idx} yielded zero frames");
-            ensure!(
-                frames.len() == count * dim,
-                "{label} clip {idx} frame length {} != {count} * {dim}",
-                frames.len()
-            );
-            if let Some(prev) = dim_opt {
+    let mut extract_batch =
+        |pcms: &[Vec<f32>], label: &str| -> Result<Vec<(Vec<f32>, usize, Vec<bool>)>> {
+            let mut out = Vec::with_capacity(pcms.len());
+            for (idx, pcm) in pcms.iter().enumerate() {
+                ensure!(!pcm.is_empty(), "{label} clip {idx} is empty");
+                let (frames, count, dim) = extract_frames(pcm)
+                    .with_context(|| format!("extract encoder frames for {label} clip {idx}"))?;
                 ensure!(
-                    prev == dim,
-                    "{label} clip {idx} dim {dim} does not match earlier dim {prev}"
+                    dim > 0 && count > 0,
+                    "{label} clip {idx} yielded zero frames"
                 );
-            } else {
-                dim_opt = Some(dim);
+                ensure!(
+                    frames.len() == count * dim,
+                    "{label} clip {idx} frame length {} != {count} * {dim}",
+                    frames.len()
+                );
+                if let Some(prev) = dim_opt {
+                    ensure!(
+                        prev == dim,
+                        "{label} clip {idx} dim {dim} does not match earlier dim {prev}"
+                    );
+                } else {
+                    dim_opt = Some(dim);
+                }
+                let mask = active_frame_mask(
+                    pcm,
+                    count,
+                    VOICEPRINT_SAMPLES_PER_FRAME,
+                    VOICEPRINT_ACTIVE_RMS_THRESHOLD,
+                );
+                out.push((frames, count, mask));
             }
-            let mask = active_frame_mask(
-                pcm,
-                count,
-                VOICEPRINT_SAMPLES_PER_FRAME,
-                VOICEPRINT_ACTIVE_RMS_THRESHOLD,
-            );
-            out.push((frames, count, mask));
-        }
-        Ok(out)
-    };
+            Ok(out)
+        };
 
     let pos_extracted = extract_batch(&pos_pcms, "positive")?;
     let bg_extracted = extract_batch(&bg_pcms, "background")?;
@@ -1157,7 +1171,7 @@ where
     F: FnMut(&[f32]) -> Result<(Vec<f32>, usize, usize)>,
 {
     use mary::models::voxtral::voiceprint::{
-        SpeakerVoiceprint, active_frame_mask, calibrate_voiceprint_threshold,
+        active_frame_mask, calibrate_voiceprint_threshold, SpeakerVoiceprint,
     };
 
     ensure!(
@@ -1178,24 +1192,32 @@ where
     )?;
     let vp = SpeakerVoiceprint::from_le_bytes(&bytes)?;
 
-    let mut extract_calib = |clips: &[Vec<f32>], label: &str| -> Result<Vec<(Vec<f32>, usize, Vec<bool>)>> {
-        let mut out = Vec::with_capacity(clips.len());
-        for (idx, pcm) in clips.iter().enumerate() {
-            ensure!(!pcm.is_empty(), "{label} clip {idx} is empty");
-            let (frames, count, dim) = extract_frames(pcm)
-                .with_context(|| format!("extract encoder frames for {label} clip {idx}"))?;
-            ensure!(dim == stats.dim, "{label} clip {idx} dim {dim} != {}", stats.dim);
-            ensure!(count > 0 && frames.len() == count * dim, "{label} clip {idx} invalid frame shape");
-            let mask = active_frame_mask(
-                pcm,
-                count,
-                VOICEPRINT_SAMPLES_PER_FRAME,
-                VOICEPRINT_ACTIVE_RMS_THRESHOLD,
-            );
-            out.push((frames, count, mask));
-        }
-        Ok(out)
-    };
+    let mut extract_calib =
+        |clips: &[Vec<f32>], label: &str| -> Result<Vec<(Vec<f32>, usize, Vec<bool>)>> {
+            let mut out = Vec::with_capacity(clips.len());
+            for (idx, pcm) in clips.iter().enumerate() {
+                ensure!(!pcm.is_empty(), "{label} clip {idx} is empty");
+                let (frames, count, dim) = extract_frames(pcm)
+                    .with_context(|| format!("extract encoder frames for {label} clip {idx}"))?;
+                ensure!(
+                    dim == stats.dim,
+                    "{label} clip {idx} dim {dim} != {}",
+                    stats.dim
+                );
+                ensure!(
+                    count > 0 && frames.len() == count * dim,
+                    "{label} clip {idx} invalid frame shape"
+                );
+                let mask = active_frame_mask(
+                    pcm,
+                    count,
+                    VOICEPRINT_SAMPLES_PER_FRAME,
+                    VOICEPRINT_ACTIVE_RMS_THRESHOLD,
+                );
+                out.push((frames, count, mask));
+            }
+            Ok(out)
+        };
 
     let pos_cal = extract_calib(calib_positive, "calib_positive")?;
     let neg_cal = extract_calib(calib_negative, "calib_negative")?;
@@ -2425,9 +2447,7 @@ mod voiceprint_enrollment_tests {
     #[cfg(feature = "discord-hearing")]
     #[test]
     fn enroll_calibrated_voiceprint_enrolls_separated_and_refuses_overlap() {
-        use mary::models::voxtral::voiceprint::{
-            AttributionConfig, DEFAULT_CALIB_POS_QUANTILE,
-        };
+        use mary::models::voxtral::voiceprint::{AttributionConfig, DEFAULT_CALIB_POS_QUANTILE};
         use triblespace::core::id::genid;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2459,12 +2479,7 @@ mod voiceprint_enrollment_tests {
                 }
                 (re * re + im * im).sqrt() / (pcm.len().max(1) as f32)
             };
-            let f = [
-                energy_at(225.0),
-                energy_at(690.0),
-                0.05,
-                0.02,
-            ];
+            let f = [energy_at(225.0), energy_at(690.0), 0.05, 0.02];
             Ok((vec![f[0], f[1], f[2], f[3], f[0], f[1], f[2], f[3]], 2, 4))
         };
 
@@ -2483,7 +2498,10 @@ mod voiceprint_enrollment_tests {
                 extract,
             )
             .unwrap_err();
-        assert!(format!("{err:#}").contains("not separated"), "unexpected err: {err:#}");
+        assert!(
+            format!("{err:#}").contains("not separated"),
+            "unexpected err: {err:#}"
+        );
         assert!(voice.voiceprints().unwrap().value.is_empty());
 
         // 2. Cleanly separated calibration clips enroll with auto-calibrated min_score.

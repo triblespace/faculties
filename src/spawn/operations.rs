@@ -8405,7 +8405,7 @@ pub(super) fn observe_scope_watched<T>(
         let sampled = authored.store().snapshot()?;
         let observed = ObservedStore::new(sampled.clone());
         let reader = AcquiringReader::new(observed.clone(), Arc::clone(runtime));
-        let facts = crate::storage::stored_facts_with_residual(&reader, source)
+        let facts = crate::storage::stored_canonical_facts_complete(&reader, source)
             .with_context(|| format!("read {label} Rank9 collection"))?;
         let value = read(&facts, &reader, source.handle())?;
         Ok((value, sampled, host, observed.dependencies()))
@@ -8419,7 +8419,7 @@ pub(super) fn scope_facts(
     label: &str,
 ) -> Result<(AcquiringReader<FacultySnapshot>, FactArchive)> {
     let snapshot = AcquiringReader::new(writer.store().snapshot()?, Arc::clone(runtime));
-    let facts = crate::storage::stored_facts_with_residual(&snapshot, source)
+    let facts = crate::storage::stored_canonical_facts_complete(&snapshot, source)
         .with_context(|| format!("read {label} Rank9 collection"))?;
     Ok((snapshot, facts))
 }
@@ -8440,8 +8440,22 @@ pub(super) fn observe_scope_read<T>(
         let node = authored.key().id();
         let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
         let snapshot = AcquiringReader::new(authored.store().snapshot()?, Arc::clone(runtime));
-        let (facts, unread) = crate::storage::stored_facts_with_residual_read(&snapshot, source)
-            .with_context(|| format!("read {label} Rank9 collection"))?;
+        let (facts, unread) = match crate::storage::stored_canonical_facts(&snapshot, source)
+            .with_context(|| format!("read {label} Rank9 collection"))?
+        {
+            Some(attached) => (
+                attached
+                    .view::<FactArchive>()
+                    .with_context(|| format!("read {label} Rank9 collection"))?,
+                attached.residual().clone(),
+            ),
+            None => (
+                crate::storage::empty_facts()?,
+                source
+                    .admitted(&snapshot)
+                    .with_context(|| format!("resolve {label} admitted foundations"))?,
+            ),
+        };
         let notes: Vec<String> = crate::storage::unread_foundations_note(label, &unread)
             .into_iter()
             .collect();
@@ -10674,18 +10688,39 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_spawn_foundation_fails_zooid_views_loudly() {
+    fn a_malformed_spawn_foundation_stays_unread_on_views_and_fails_maintenance_loudly() {
         let f = fixture();
         f.spawn
             .run(&f.request("Resident before the fault."))
             .unwrap();
         plant_spawn(&f, crate::storage::residual_fixture::malformed);
-        let error = f.spawn.list_read().unwrap_err();
+        // Stored-only views never decode unindexed raw blobs: they keep the
+        // indexed zooid visible and report the unindexed foundation as unread.
+        let view = f.spawn.list_read().unwrap();
+        assert_eq!(view.value.len(), 1);
+        assert_eq!(view.notes.len(), 1);
+        // Explicit durable maintenance fails loudly on the malformed bytes.
+        let error = f
+            .storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let source = f.storage.open_collection_read_as(
+                    writer.store(),
+                    crate::schemas::spawn::DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                writer.prepare_fact_indexes(
+                    source,
+                    triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024),
+                )
+            })
+            .unwrap_err();
         assert!(
             error
                 .downcast_ref::<crate::storage::IncompleteAttachedRead>()
                 .is_none(),
-            "a fault is not an unread gap: {error:#}"
+            "a fault during durable maintenance is not an unread gap: {error:#}"
         );
     }
 
@@ -11408,6 +11443,7 @@ mod tests {
                     runtime,
                 )?;
                 pile.commit(collection, signer, facts)?;
+                runtime.block_on(crate::storage::ensure_downstream(pile, collection, signer))?;
                 Ok(())
             })
             .unwrap();

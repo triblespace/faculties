@@ -2480,6 +2480,8 @@ mod tests {
                         runtime,
                     )?;
                     pile.commit(collection, signer, archive.facts)?;
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(pile, collection, signer))?;
                     Ok(())
                 })
                 .unwrap();
@@ -2637,8 +2639,9 @@ mod tests {
                 despawn: false,
                 report: None,
             });
-            f.storage.with_store(|store, _, _| {
+            f.storage.with_store(|store, signer, runtime| {
                 store.commit(source, &other, fragment)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, source, signer))?;
                 Ok(())
             })?;
             Ok(Placement {
@@ -3639,6 +3642,8 @@ mod tests {
                         runtime,
                     )?;
                     pile.commit(collection, signer, archive.facts)?;
+                    runtime
+                        .block_on(crate::storage::ensure_downstream(pile, collection, signer))?;
                     Ok(())
                 })
                 .unwrap();

@@ -19,7 +19,7 @@ use crate::mcp::{decode_arguments, Faculty, Tool};
 use crate::out::Out;
 use crate::schemas;
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
-use crate::storage::{stored_facts_with_residual, Storage};
+use crate::storage::{stored_canonical_facts_view, Storage};
 
 const TOOLS: &[Tool] = &[
     Tool {
@@ -531,8 +531,9 @@ impl Faculty for Rules {
                             runtime,
                         )?;
                         let snapshot = store.snapshot()?;
-                        let rf = stored_facts_with_residual(&snapshot, rules_root)?;
-                        let df = super::related_facts(&snapshot, readings_root, rules_root, &rf)?;
+                        let rf = stored_canonical_facts_view(&snapshot, rules_root)?;
+                        let df =
+                            super::related_facts_read(&snapshot, readings_root, rules_root, &rf)?;
                         let mut extra = TribleSet::new();
                         if let Some(seed_kind) = parsed_seed {
                             let seeded =
