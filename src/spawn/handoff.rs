@@ -299,16 +299,11 @@ impl From<Option<String>> for Evidence {
     }
 }
 
-/// The step of the PreInvocation hook's ingress of exactly `text` whose very
-/// next step is a completed `CHECKPOINT` (agy's record of a compaction, see
-/// [`super::agy`]): agy summarised the conversation, and the context ended,
-/// before any model call on the text. Only on a record with no ambiguity:
-/// every non-empty line, the last one too, a step with an index; `nonce` (the
-/// text's delivery line) in `transcript` exactly once, in that ingress; both
-/// steps done; and no other step under the ingress's or the checkpoint's
-/// index. A user event (the feeder's), a gap, a step between them, a step not
-/// done, a cut-short ingress, a line that is not a step, or the text recorded
-/// elsewhere answer `None`.
+/// Return the unique completed hook ingress when a completed checkpoint ends
+/// its input before a planner call. Agy may append completed task notifications
+/// to the same input. Every intervening index must exist exactly once and
+/// contain one of those notifications. A repeated delivery line or an
+/// incomplete transcript leaves the delivery unresolved.
 pub fn interrupted_step(transcript: &str, text: &str, nonce: &str) -> Option<u64> {
     if transcript.matches(nonce).count() != 1 {
         return None;
@@ -326,19 +321,29 @@ pub fn interrupted_step(transcript: &str, text: &str, nonce: &str) -> Option<u64
     if ingress.next().is_some() {
         return None;
     }
-    let next = index.checked_add(1)?;
     if steps.iter().filter(|(at, _)| at == index).count() != 1 {
         return None;
     }
-    let mut after = steps.iter().filter(|(at, _)| *at == next);
-    let (_, checkpoint) = after.next()?;
-    if after.next().is_some() {
-        return None;
+    let mut at = *index;
+    loop {
+        at = at.checked_add(1)?;
+        let mut matching = steps.iter().filter(|(i, _)| *i == at);
+        let (_, step) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        if task_message(step)
+            && step
+                .get("truncated_fields")
+                .is_none_or(|fields| fields.as_array().is_some_and(|fields| fields.is_empty()))
+        {
+            continue;
+        }
+        return (step["source"] == "SYSTEM"
+            && step["type"] == "CHECKPOINT"
+            && step["status"] == "DONE")
+            .then_some(*index);
     }
-    (checkpoint["source"] == "SYSTEM"
-        && checkpoint["type"] == "CHECKPOINT"
-        && checkpoint["status"] == "DONE")
-        .then_some(*index)
 }
 
 // Limit observed in agy PreInvocation records. Reserve 1 KiB for the
@@ -2597,6 +2602,30 @@ mod tests {
         assert_eq!(
             held(Path::Hook, &|t| lines(&[hook_step(1, t), checkpoint(2)])),
             (Answer::NotSubmitted, OfferState::Withdrawn)
+        );
+        let notification = step(
+            2,
+            "SYSTEM",
+            "SYSTEM_MESSAGE",
+            &format!(
+                "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T17:18:31Z task finished{HOOK_TAIL}"
+            ),
+        );
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                notification.clone(),
+                checkpoint(3)
+            ])),
+            (Answer::NotSubmitted, OfferState::Withdrawn)
+        );
+        assert_eq!(
+            held(Path::Hook, &|t| lines(&[
+                hook_step(1, t),
+                notification.clone(),
+                checkpoint(4)
+            ])),
+            handing(Path::Hook)
         );
         // A step between them, or a gap in the step indices.
         assert_eq!(
