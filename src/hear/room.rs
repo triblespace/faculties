@@ -627,6 +627,42 @@ impl<B: RoomHearBackend> RoomListener<B> {
         Ok(emitted)
     }
 
+    /// Stream live 24 kHz framed PCM from a Soma HTTP endpoint (`soma_base`)
+    /// through [`RoomTableCollector`] into a [`RoomTableSink`], waking only when
+    /// an addressing rule fires while keeping background chatter in rolling notes.
+    pub fn run_soma_table(
+        &mut self,
+        soma_base: &str,
+        max_utterances: Option<usize>,
+        stop: &AtomicBool,
+        collector: &mut RoomTableCollector,
+        sink: &mut impl RoomTableSink,
+    ) -> Result<RoomTableRunSummary> {
+        let mut summary = RoomTableRunSummary::default();
+        self.run_soma_stream(soma_base, max_utterances, stop, |utt| {
+            summary.utterances_observed += 1;
+            match collector.observe(utt) {
+                RoomTableAction::IgnoredEmpty => {
+                    summary.ignored_empty += 1;
+                }
+                RoomTableAction::NoteOnly => {}
+                RoomTableAction::Wake(batch) => {
+                    sink.on_wake(batch)?;
+                    summary.wakes_emitted += 1;
+                }
+            }
+            Ok(())
+        })?;
+        if collector.buffered_len() > 0 {
+            let notes = collector.drain_notes();
+            if !notes.utterances.is_empty() {
+                sink.on_notes_flush(notes)?;
+                summary.notes_flushed += 1;
+            }
+        }
+        Ok(summary)
+    }
+
     fn finalize_segment(
         &mut self,
         seg: RoomVadSegment,
@@ -795,6 +831,130 @@ pub enum RoomTableAction {
     NoteOnly,
     /// Addressed or active follow-up detected; drains rolling notes into one wake.
     Wake(RoomWakeBatch),
+}
+
+/// Counts returned by [`RoomListener::run_soma_table`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoomTableRunSummary {
+    pub utterances_observed: usize,
+    pub ignored_empty: usize,
+    pub wakes_emitted: usize,
+    pub notes_flushed: usize,
+}
+
+/// Delivery sink for [`RoomListener::run_soma_table`].
+pub trait RoomTableSink {
+    fn on_wake(&mut self, batch: RoomWakeBatch) -> Result<()>;
+
+    fn on_notes_flush(&mut self, _batch: RoomNotesBatch) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Colony [`crate::message::Message`] sink for [`RoomListener::run_soma_table`].
+///
+/// Delivers each addressed [`RoomWakeBatch`] as one literal colony message from
+/// explicit active Relations persona `from` to recipient `to` (persona or group)
+/// over the shared [`crate::storage::Storage`]. Zero hardcoded names or personas.
+pub struct MessageRoomTableSink {
+    message: crate::message::Message,
+    from: String,
+    to: String,
+    header: Option<String>,
+    flush_notes_on_end: bool,
+}
+
+impl MessageRoomTableSink {
+    pub fn new(
+        storage: crate::storage::Storage,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Result<Self> {
+        let from = from.into();
+        let to = to.into();
+        ensure!(!from.trim().is_empty(), "room table sink sender is empty");
+        ensure!(!to.trim().is_empty(), "room table sink recipient is empty");
+        Ok(Self {
+            message: crate::message::Message::with_storage(storage),
+            from,
+            to,
+            header: None,
+            flush_notes_on_end: false,
+        })
+    }
+
+    /// Optional context prefix printed on the first line of emitted room messages.
+    pub fn with_header(mut self, header: impl Into<String>) -> Self {
+        let header = header.into();
+        self.header = (!header.trim().is_empty()).then_some(header);
+        self
+    }
+
+    /// When `true`, any buffered un-woken notes remaining at stream end are sent
+    /// once as a `[room notes]` message instead of being discarded.
+    pub fn with_flush_notes_on_end(mut self, flush: bool) -> Self {
+        self.flush_notes_on_end = flush;
+        self
+    }
+
+    fn format_trigger(trigger: &RoomWakeTrigger) -> String {
+        match trigger {
+            RoomWakeTrigger::DirectName { matched } => {
+                format!("[room wake: direct name {matched:?}]")
+            }
+            RoomWakeTrigger::TurnCue { matched } => {
+                format!("[room wake: turn cue {matched:?}]")
+            }
+            RoomWakeTrigger::FollowUp { elapsed_s } => {
+                format!("[room wake: follow-up +{elapsed_s:.1}s]")
+            }
+        }
+    }
+
+    fn send_literal(&self, text: &str) -> Result<()> {
+        self.message.send(&crate::message::SendOptions {
+            from: &self.from,
+            to: &self.to,
+            text,
+        })?;
+        Ok(())
+    }
+}
+
+impl RoomTableSink for MessageRoomTableSink {
+    fn on_wake(&mut self, batch: RoomWakeBatch) -> Result<()> {
+        let transcript = batch.format_transcript();
+        if transcript.trim().is_empty() {
+            return Ok(());
+        }
+        let mut body = String::new();
+        if let Some(header) = &self.header {
+            body.push_str(header);
+            body.push('\n');
+        }
+        body.push_str(&Self::format_trigger(&batch.trigger));
+        body.push('\n');
+        body.push_str(&transcript);
+        self.send_literal(&body)
+    }
+
+    fn on_notes_flush(&mut self, batch: RoomNotesBatch) -> Result<()> {
+        if !self.flush_notes_on_end {
+            return Ok(());
+        }
+        let transcript = batch.format_transcript();
+        if transcript.trim().is_empty() {
+            return Ok(());
+        }
+        let mut body = String::new();
+        if let Some(header) = &self.header {
+            body.push_str(header);
+            body.push('\n');
+        }
+        body.push_str("[room notes]\n");
+        body.push_str(&transcript);
+        self.send_literal(&body)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2182,6 +2342,25 @@ pub mod silero_room {
     }
 
     impl<B: mary::models::campplus::Backend> SileroRoomSegmenter<B> {
+        /// Far-field room silence hysteresis (ms) validated across blind AMI meetings.
+        pub const FAR_FIELD_MIN_SILENCE_MS: u32 = 350;
+        /// Far-field speech padding (ms) validated across blind AMI meetings.
+        pub const FAR_FIELD_SPEECH_PAD_MS: u32 = 120;
+
+        /// Construct a [`SileroRoomSegmenter`] at the far-field room operating point
+        /// (`min_silence_ms = 350`, `speech_pad_ms = 120`, wall-time causal pre-gain).
+        pub fn far_field(vad: SileroVad<B>) -> Result<Self> {
+            Self::new(
+                vad,
+                SileroSegmenterConfig {
+                    min_silence_ms: Self::FAR_FIELD_MIN_SILENCE_MS,
+                    speech_pad_ms: Self::FAR_FIELD_SPEECH_PAD_MS,
+                    ..SileroSegmenterConfig::default()
+                },
+            )?
+            .with_agc(CausalRoomAgcConfig::default())
+        }
+
         pub fn new(vad: SileroVad<B>, config: SileroSegmenterConfig) -> Result<Self> {
             let segmenter = SileroSegmenter::new(config)?;
             let state = vad.state();
@@ -3010,6 +3189,210 @@ mod tests {
         assert_eq!(drained.utterances.len(), 1);
         assert_eq!(drained.omitted_earlier, 0);
         assert_eq!(collector.buffered_len(), 0);
+    }
+
+    #[test]
+    fn room_listener_soma_table_delivers_only_wakes_as_colony_messages() -> Result<()> {
+        use crate::message::{ListOptions, Message};
+        use crate::relations::{ProfileInput, Relations};
+        use crate::storage::{initialize_signer, Storage};
+
+        // 4 spaced 24 kHz speech bursts over loopback Soma HTTP:
+        //   1: chatter (Guest 1, 0.85 rad) -> NoteOnly (buffered)
+        //   2: addressed to Klara (Guest 1, 0.85 rad) -> DirectName wake (carries 1 + 2)
+        //   3: follow-up (Guest 1, 0.85 rad) -> FollowUp wake
+        //   4: bystander chatter (Guest 2, 2.30 rad) -> NoteOnly -> flushed at stream end
+        let mut frames = Vec::new();
+        let mut sample_index = 0u64;
+        let bursts: &[(usize, usize)] = &[(10, 22), (38, 50), (66, 78), (94, 106)];
+        for frame_idx in 0..124usize {
+            let active = bursts.iter().any(|&(a, b)| (a..=b).contains(&frame_idx));
+            let amp: f32 = if active { 0.14 } else { 0.0001 };
+            let mut pcm = Vec::with_capacity(soma_client::FRAME_SAMPLES);
+            for k in 0..soma_client::FRAME_SAMPLES {
+                let t = (sample_index + k as u64) as f32 / CAPTURE_RATE as f32;
+                let s = (2.0 * std::f32::consts::PI * 330.0 * t).sin() * amp;
+                pcm.push((s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16);
+            }
+            frames.push(soma_client::encode_record(
+                frame_idx as u64,
+                sample_index,
+                &pcm,
+            ));
+            sample_index += soma_client::FRAME_SAMPLES as u64;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}");
+        listener.set_nonblocking(true)?;
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_server);
+        let server_frame = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let frames_clone = frames.clone();
+                        let fc = Arc::clone(&server_frame);
+                        handlers.push(thread::spawn(move || {
+                            let mut buf = [0u8; 1024];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if req.starts_with(&format!("GET {} ", soma_client::capture_path())) {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{}: {}\r\n{}: {}\r\n{}: 0,0\r\nConnection: close\r\n\r\n",
+                                    soma_client::CONTENT_TYPE,
+                                    soma_client::FRAME_HEADER_HEADER,
+                                    soma_client::FRAME_HEADER_LAYOUT,
+                                    soma_client::FRAME_SAMPLES_HEADER,
+                                    soma_client::FRAME_SAMPLES,
+                                    soma_client::FRAME_START_HEADER,
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                for (idx, rec) in frames_clone.iter().enumerate() {
+                                    fc.store(idx, Ordering::Relaxed);
+                                    if stream.write_all(rec).is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush();
+                                }
+                            } else if req.starts_with(&format!(
+                                "GET {} ",
+                                soma_client::audio_direction::PATH
+                            )) {
+                                let idx = fc.load(Ordering::Relaxed);
+                                let angle = if idx >= 90 { 2.30 } else { 0.85 };
+                                let reading = soma_client::audio_direction::Reading {
+                                    angle_radians: angle,
+                                    speech_detected: true,
+                                    read_unix_s: 1_700_000_000.0 + idx as f64 * 0.08,
+                                };
+                                let body = serde_json::to_string(&Some(reading)).unwrap();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        struct ScriptedTableBackend {
+            idx: usize,
+        }
+        impl RoomHearBackend for ScriptedTableBackend {
+            fn process_utterance(
+                &mut self,
+                _pcm_16k: &[f32],
+                _bearing: Option<AudioBearing>,
+            ) -> Result<RoomUtteranceAnalysis> {
+                let (guest_id, text) = match self.idx {
+                    0 => (1, "We should inspect the barn."),
+                    1 => (1, "Klara, what do you notice?"),
+                    2 => (1, "Look near the door."),
+                    _ => (2, "Pass the dice please."),
+                };
+                self.idx += 1;
+                Ok(RoomUtteranceAnalysis {
+                    text: text.to_owned(),
+                    speaker: RoomSpeakerLabel::Guest {
+                        guest_id,
+                        score: 0.9,
+                        is_new_guest: self.idx == 1 || guest_id == 2,
+                    },
+                    sub_turns: Vec::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("room-table.pile");
+        let key = dir.path().join("room-table.key");
+        std::fs::File::create(&pile)?;
+        initialize_signer(&pile, Some(&key))?;
+        let storage = Storage::new(pile, Some(key));
+        let relations = Relations::with_storage(storage.clone());
+        relations.add(
+            ProfileInput {
+                label: "room-ear".to_owned(),
+                ..Default::default()
+            },
+            None,
+            &[],
+        )?;
+        relations.add(
+            ProfileInput {
+                label: "table-listener".to_owned(),
+                ..Default::default()
+            },
+            None,
+            &[],
+        )?;
+
+        let cfg = RoomHearConfig {
+            poll_direction: false,
+            ..RoomHearConfig::default()
+        };
+        let mut room = RoomListener::new(cfg, ScriptedTableBackend { idx: 0 })?;
+        let mut addr_cfg = RoomAddressingConfig::default();
+        addr_cfg.wake_names = vec!["Klara".to_owned()];
+        addr_cfg.follow_up_window_s = 15.0;
+        let mut collector = RoomTableCollector::new(addr_cfg)?;
+        let mut sink = MessageRoomTableSink::new(storage.clone(), "room-ear", "table-listener")?
+            .with_header("living-room table")
+            .with_flush_notes_on_end(true);
+
+        let stop = AtomicBool::new(false);
+        let summary = room.run_soma_table(&base, None, &stop, &mut collector, &mut sink)?;
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        assert_eq!(summary.utterances_observed, 4);
+        assert_eq!(summary.ignored_empty, 0);
+        assert_eq!(summary.wakes_emitted, 2);
+        assert_eq!(summary.notes_flushed, 1);
+
+        let inbox = Message::with_storage(storage).list(&ListOptions {
+            reader: "table-listener",
+            unread: true,
+            limit: 10,
+        })?;
+        assert_eq!(inbox.entries.len(), 3);
+        let texts: Vec<String> = inbox
+            .entries
+            .iter()
+            .filter_map(|m| match &m.body {
+                crate::message::MessageText::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| {
+            t.contains("living-room table")
+                && t.contains("[room wake: direct name \"Klara\"]")
+                && t.contains("We should inspect the barn.")
+                && t.contains("Klara, what do you notice?")
+        }));
+        assert!(texts.iter().any(|t| {
+            t.contains("[room wake: follow-up") && t.contains("Look near the door.")
+        }));
+        assert!(texts.iter().any(|t| {
+            t.contains("[room notes]") && t.contains("Pass the dice please.")
+        }));
+        Ok(())
     }
 
     #[test]
