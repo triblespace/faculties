@@ -1287,7 +1287,18 @@ impl Spawn {
             rights.check_node(self.storage())?;
         }
         if let [head] = declared.heads.as_slice() {
-            if head.says(place, wish.model_spec, &launch, &wish.cover) {
+            let head_author_retired = if head.author.is_empty() || head.author == [author] {
+                false
+            } else {
+                let relations = Relations::with_storage(self.storage().clone());
+                head.author.iter().any(|prev| {
+                    matches!(
+                        relations.person_state(&format!("{prev:x}")),
+                        Ok(Some(state)) if state.retired
+                    )
+                })
+            };
+            if !head_author_retired && head.says(place, wish.model_spec, &launch, &wish.cover) {
                 return Ok(Declaring {
                     declaration: head.id,
                     place,
@@ -1692,7 +1703,7 @@ pub struct RealiseRequest {
     /// Tags the run, as `--resident` always did. Nothing reads it.
     pub resident: bool,
     /// Who is messaged when the context ends: label, alias or id. Default:
-    /// the latest run's spawner, else the declaration's author.
+    /// the latest run's spawner if still active, else the declaration's author.
     pub spawner: Option<String>,
     /// The declaration the caller observed placing the zooid here: when
     /// another stands now, it is refused ([`Refusal::Changed`]). A node that
@@ -2297,9 +2308,26 @@ impl Spawn {
             (false, false, None) => super::CoverWish::default(),
         };
         let relations = Relations::with_storage(self.storage().clone());
+        let is_active = |id: Id| -> Result<bool> {
+            Ok(relations
+                .person_state(&format!("{id:x}"))?
+                .is_some_and(|state| !state.retired))
+        };
         let spawner = match (&request.spawner, latest.map(|run| run.spawner.as_slice())) {
             (Some(spawner), _) => spawner.clone(),
-            (None, Some([spawner])) => relations.label(*spawner)?,
+            (None, Some([spawner])) => {
+                if is_active(*spawner)? {
+                    relations.label(*spawner)?
+                } else if let [author] = head.author.as_slice() {
+                    if is_active(*author)? {
+                        relations.label(*author)?
+                    } else {
+                        relations.label(*spawner)?
+                    }
+                } else {
+                    relations.label(*spawner)?
+                }
+            }
             _ => match head.author.as_slice() {
                 [author] => relations.label(*author)?,
                 _ => bail!(

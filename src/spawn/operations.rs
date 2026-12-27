@@ -20632,4 +20632,122 @@ mod tests {
         assert_eq!(vibe.matches("[[mcp_servers]]").count(), 2, "{vibe}");
         assert!(vibe.contains("name = \"work\""), "{vibe}");
     }
+
+    #[test]
+    fn realise_falls_back_to_active_declaration_author_when_previous_spawner_retired() {
+        let f = fixture();
+        let old_id = add_person(&f, "old-spawner");
+        let new_id = add_person(&f, "new-custodian");
+
+        let spawned = f
+            .spawn
+            .spawn(&super::super::SpawnRequest {
+                name: None,
+                brief: Some("Daily relay check.".to_owned()),
+                place: super::super::PlaceWish::Here,
+                spawner: "old-spawner".to_owned(),
+                occurrence: None,
+                declare: super::super::DeclareWish::default(),
+            })
+            .unwrap();
+
+        let super::super::Realised::Started(first) = f
+            .spawn
+            .realise(&super::super::RealiseRequest {
+                name: spawned.name.clone(),
+                workdir: Some(f.directory.path().to_path_buf()),
+                effort: None,
+                provider: None,
+                cover: CoverWish::default(),
+                resident: false,
+                spawner: None,
+                declaration: Some(spawned.declaring.declaration),
+                first_only: true,
+                occurrence: None,
+                workdir_root: None,
+            })
+            .unwrap()
+        else {
+            panic!("first realise should start");
+        };
+        assert_eq!(
+            f.spawn.show(&spawned.name).unwrap().runs[0].spawner,
+            [old_id]
+        );
+
+        // Settle the first run cleanly, then retire its original spawner.
+        set_unit(&f, "inactive");
+        f.spawn
+            .settle(&SettleRequest {
+                name: spawned.name.clone(),
+                run: first.run,
+                exit: Exit::from_systemd("exited", "0", "success"),
+                report: None,
+                usage: None,
+            })
+            .unwrap();
+        Relations::with_storage(f.storage.clone())
+            .retire("old-spawner")
+            .unwrap();
+
+        // Without an active redeclaration, realising still refuses the retired spawner.
+        let err = f
+            .spawn
+            .realise(&super::super::RealiseRequest {
+                name: spawned.name.clone(),
+                workdir: Some(f.directory.path().to_path_buf()),
+                effort: None,
+                provider: None,
+                cover: CoverWish::default(),
+                resident: false,
+                spawner: None,
+                declaration: Some(spawned.declaring.declaration),
+                first_only: false,
+                occurrence: None,
+                workdir_root: None,
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("spawner old-spawner is retired"),
+            "{err:#}"
+        );
+
+        // Once an active custodian re-declares the zooid, realise falls back to them.
+        let taken_over = f
+            .spawn
+            .spawn(&super::super::SpawnRequest {
+                name: Some(spawned.name.clone()),
+                brief: None,
+                place: super::super::PlaceWish::Here,
+                spawner: "new-custodian".to_owned(),
+                occurrence: None,
+                declare: super::super::DeclareWish {
+                    reason: Some("Take over schedule after retirement.".to_owned()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let super::super::Realised::Started(_second) = f
+            .spawn
+            .realise(&super::super::RealiseRequest {
+                name: spawned.name.clone(),
+                workdir: Some(f.directory.path().to_path_buf()),
+                effort: None,
+                provider: None,
+                cover: CoverWish::default(),
+                resident: false,
+                spawner: None,
+                declaration: Some(taken_over.declaring.declaration),
+                first_only: false,
+                occurrence: None,
+                workdir_root: None,
+            })
+            .unwrap()
+        else {
+            panic!("realise after active takeover should start");
+        };
+        let view = f.spawn.show(&spawned.name).unwrap();
+        assert_eq!(view.runs.len(), 2);
+        assert_eq!(view.runs[1].spawner, [new_id]);
+    }
 }
