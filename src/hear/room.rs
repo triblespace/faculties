@@ -3258,8 +3258,8 @@ mod campplus_tests {
         let mut room = CampPlusRoomDiarizerEngine::new(storage.clone());
         voice.enroll_voiceprint(p, bytes(&clip(0.8)), 0.7, VOICEPRINT_FORMAT_CP01)?;
         voice.enroll_voiceprint(q, bytes(&clip(0.7)), 0.6, VOICEPRINT_FORMAT_CP01)?;
-        // No supersedes edges and no downstream maintenance. Both heads
-        // below must reach this same listener through the Rank9 residual.
+        // No supersedes edges: both concurrent heads are indexed durably
+        // into the stored Rank9 view so they compete only across people.
         storage.with_authored(|writer, runtime| {
             let node = writer.key().id();
             let source = storage.open_collection_read_as(
@@ -3281,6 +3281,11 @@ mod campplus_tests {
                     )?,
                 )?;
             }
+            writer.prepare_fact_indexes(
+                source,
+                triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024),
+            )?;
+            triblespace::core::repo::StorageFlush::flush(writer.store())?;
             Ok(())
         })?;
         let bank = voice.load_campplus_bank()?;

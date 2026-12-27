@@ -30,23 +30,72 @@ impl Spawn {
             "invalid context share"
         );
         let prompt = std::fs::read_to_string(self.launch.file(&request.name, "prompt"))?;
-        let view = self.show(&request.name)?;
-        let run = view
-            .runs
-            .iter()
-            .find(|run| run.id == request.run)
-            .context("no recorded Codex run")?;
-        let [cwd] = run.workdir.as_slice() else {
-            bail!("Codex run has no unique workdir");
+        let stopping = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst));
+        let sleep_interval = || {
+            let until = std::time::Instant::now() + request.interval;
+            while std::time::Instant::now() < until {
+                if stopping() {
+                    break;
+                }
+                std::thread::sleep(
+                    until
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(Duration::from_millis(100)),
+                );
+            }
         };
-        let [effort] = run.effort.as_slice() else {
-            bail!("Codex run has no unique effort");
+        let mut round = 0u64;
+        let mut warned_incomplete = false;
+        let (cwd, effort, model, started) = loop {
+            if stopping() {
+                return Ok(FeedEnd::Stopped);
+            }
+            let startup = (|| -> Result<_> {
+                let view = self.show(&request.name)?;
+                let run = view
+                    .runs
+                    .iter()
+                    .find(|run| run.id == request.run)
+                    .context("no recorded Codex run")?;
+                let [cwd] = run.workdir.as_slice() else {
+                    bail!("Codex run has no unique workdir");
+                };
+                let [effort] = run.effort.as_slice() else {
+                    bail!("Codex run has no unique effort");
+                };
+                ensure!(run.model.len() <= 1, "Codex run has conflicting models");
+                let model = run.model.first().cloned();
+                let (started, _, _) = self
+                    .run_started(request.run)?
+                    .context("Codex run has not started")?;
+                Ok((cwd.clone(), effort.clone(), model, started))
+            })();
+            match startup {
+                Ok(values) => break values,
+                Err(error)
+                    if error
+                        .chain()
+                        .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()) =>
+                {
+                    if !warned_incomplete {
+                        eprintln!(
+                            "zooid feed {}: waiting for complete Spawn index before Codex startup: {error:#}",
+                            request.name
+                        );
+                        warned_incomplete = true;
+                    }
+                    round += 1;
+                    if request.rounds.is_some_and(|limit| round >= limit) {
+                        return Ok(FeedEnd::Rounds);
+                    }
+                    sleep_interval();
+                }
+                Err(error) => return Err(error),
+            }
         };
-        ensure!(run.model.len() <= 1, "Codex run has conflicting models");
-        let model = run.model.first().map(String::as_str);
-        let (started, _, _) = self
-            .run_started(request.run)?
-            .context("Codex run has not started")?;
+        let cwd = cwd.as_str();
+        let effort = effort.as_str();
+        let model = model.as_deref();
         let handoff = Handoff::new(&self.launch.state_dir, &request.name);
         handoff.open(request.run, 0)?;
         // Every exit fences custody, including protocol/read/write errors.
@@ -59,7 +108,6 @@ impl Spawn {
             let mut written_at = 0;
             rpc::write(out, &rpc::initialize())?;
             let mut despawn_watch = crate::storage::ScopeWatch::default();
-            let mut round = 0;
             loop {
                 if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst)) {
                     return Ok(FeedEnd::Stopped);

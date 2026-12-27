@@ -37,8 +37,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "files_list",
-        description: "List imported files, optionally filtered by tags and MIME prefix.",
-        input_schema: r#"{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"default":[]},"mime":{"type":"string"}},"additionalProperties":false}"#,
+        description: "List imported files, optionally filtered by tags and MIME prefix. Defaults to 100 matching rows; pass limit=0 for all.",
+        input_schema: r#"{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"default":[]},"mime":{"type":"string"},"limit":{"type":"integer","minimum":0,"default":100,"description":"Maximum rows to return; 0 means unlimited."}},"additionalProperties":false}"#,
     },
     Tool { name: "files_show", description: "Inspect metadata for a stored file, directory, or import.", input_schema: ID_SCHEMA },
     Tool {
@@ -100,6 +100,11 @@ struct List {
     #[serde(default)]
     tags: Vec<String>,
     mime: Option<String>,
+    #[serde(default = "list_limit")]
+    limit: usize,
+}
+fn list_limit() -> usize {
+    100
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,7 +214,7 @@ impl Faculty for Files {
             }
             "files_list" => {
                 let args: List = decode_arguments(arguments)?;
-                out.noted_text(files.list(&args.tags, args.mime.as_deref())?)
+                out.noted_text(files.list_limited(&args.tags, args.mime.as_deref(), args.limit)?)
             }
             "files_show" => {
                 let args: Id = decode_arguments(arguments)?;

@@ -1829,28 +1829,27 @@ impl DiscordStorage<'_> {
             let (mut maintained_rank9, mut store_snapshot, mut facts, mut unread) =
                 read(writer.store())?;
             // Only what this read leaves out costs a strict session an
-            // upkeep pass and a second read; a complete read pays nothing.
-            let mut taken_up = None;
+            // explicit bounded Succinct+Rank9 preparation and a second read;
+            // a complete read pays nothing, and deferred search mappings
+            // (like Archive BM25 on a shared collection) are not required here.
+            let mut taken_up: Option<Result<()>> = None;
             if complete && take_up && !unread.is_empty() {
-                taken_up = Some(runtime.block_on(writer.ensure_downstream_report(collection)));
+                let budget = triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024);
+                taken_up = Some((|| {
+                    writer.prepare_fact_indexes(collection, budget)?;
+                    writer.store().flush()?;
+                    Ok(())
+                })());
                 (maintained_rank9, store_snapshot, facts, unread) = read(writer.store())?;
             }
             if complete && !unread.is_empty() {
                 let error = anyhow::Error::from(crate::storage::IncompleteAttachedRead { unread });
-                // Only on refusal: the upkeep's own failures, whole or
-                // per view, are named beside it.
-                let failures = match taken_up {
-                    Some(Err(upkeep)) => vec![format!("{upkeep:#}")],
-                    Some(Ok(failures)) => failures,
-                    None => Vec::new(),
-                };
-                let error = if failures.is_empty() {
-                    error
-                } else {
-                    error.context(format!(
-                        "taking up what arrived first failed too: {}",
-                        failures.join("; ")
-                    ))
+                // Only on refusal: the preparation's own failure is named beside it.
+                let error = match taken_up {
+                    Some(Err(upkeep)) => error.context(format!(
+                        "taking up what arrived first failed too: {upkeep:#}"
+                    )),
+                    Some(Ok(())) | None => error,
                 };
                 return Err(error.context("read maintained Discord fact collection"));
             }
@@ -7325,5 +7324,58 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn strict_session_takes_up_uncovered_commit_when_archive_bm25_is_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("discord-shared.pile");
+        let key_path = dir.path().join("discord.key");
+        std::fs::File::create(&pile_path).unwrap();
+        triblespace::core::signing_key_file::init_typed(
+            &key_path,
+            triblespace::core::signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+        let storage = crate::storage::Storage::shared_local(pile_path, Some(key_path));
+        let discord = DiscordStorage { storage: &storage };
+        let marker = genid();
+
+        let root = storage
+            .with_authored(|writer, runtime| {
+                let root = discord.open_collection(writer, runtime)?;
+                // Attach deferred Archive BM25 mapping onto the exact same root
+                // (unified D_private shape).
+                let _ = writer.store().attach(
+                    root,
+                    crate::archive_bm25::ArchiveTextBm25Mapping,
+                )?;
+                writer.commit(root, entity! { &marker @ metadata::name: "fresh commit" })?;
+                writer.store().flush()?;
+                Ok(root)
+            })
+            .unwrap();
+
+        let found = discord
+            .with_session(|session| {
+                assert!(session.unread.is_empty());
+                Ok(exists!(pattern!(&session.facts, [{ marker.id @ metadata::name: _?name }])))
+            })
+            .expect("strict session must prepare Succinct+Rank9 without failing on deferred Archive BM25");
+        assert!(found);
+
+        // Verify the index publication persisted on disk.
+        let persisted = storage
+            .with_authored(|writer, _| {
+                let facts = crate::storage::stored_canonical_facts_complete(
+                    &writer.store().snapshot()?,
+                    root,
+                )?;
+                let has_marker = exists!(pattern!(&facts, [{ marker.id @ metadata::name: _?name }]));
+                Ok(has_marker)
+            })
+            .unwrap();
+        assert!(persisted);
+        storage.close().unwrap();
     }
 }

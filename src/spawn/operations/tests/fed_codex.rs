@@ -495,3 +495,119 @@ fn codex_wake_uses_the_assembled_character_limit() {
         }
     }
 }
+
+#[test]
+fn codex_feeder_waits_through_incomplete_spawn_index_before_initial_prompt() {
+    let f = fixture();
+    let mut request = named(&f, "Scripted Codex retry", "codex-incomplete-start", true);
+    request.provider = Provider::Codex;
+    let launched = f.spawn.run(&request).unwrap();
+    let home = hosted::codex_home(&f.spawn.launch.state_dir, &launched.name, launched.run);
+    let fake = f.directory.path().join("codex");
+    std::fs::write(&fake, FAKE).unwrap();
+
+    // Commit a resident but unindexed foundation onto the Spawn collection
+    // right before the Codex feeder starts (exact D_private Zozar race).
+    let root = f
+        .spawn
+        .storage
+        .with_authored(|writer, runtime| {
+            let signer = writer.key().id();
+            let root = f.spawn.storage.open_collection_write_as(
+                writer.store(),
+                crate::schemas::spawn::DEFAULT_SCOPE_ID,
+                &signer,
+                runtime,
+            )?;
+            writer.commit(root, entity! { metadata::name: "concurrent health tick" })?;
+            writer.store().flush()?;
+            Ok(root)
+        })
+        .unwrap();
+    assert!(
+        f.spawn
+            .show(&launched.name)
+            .unwrap_err()
+            .chain()
+            .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+        "ordinary show must remain strictly read-only and report IncompleteAttachedRead"
+    );
+
+    let mut child = Command::new("/usr/bin/python3")
+        .arg(&fake)
+        .arg("app-server")
+        .arg(&home)
+        .arg("full")
+        .arg(f.directory.path().join("spawn.key"))
+        .stdin(Stdio::piped())
+        .stdout(File::create(&launched.report).unwrap())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed_spawn = f.spawn.clone();
+    let feed_stop = stop.clone();
+    let feed_name = launched.name.clone();
+    let run = launched.run;
+    let feeder = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let end = feed_spawn.feed_until_observed(
+            &FeedRequest {
+                name: feed_name,
+                run,
+                interval: Duration::from_millis(10),
+                rounds: Some(200),
+                claimed: true,
+                provider: Provider::Codex,
+                context_percent: 85,
+            },
+            &mut input,
+            &feed_stop,
+            &mut |run, conversation| {
+                seen.push((run, conversation.to_owned()));
+                Ok(())
+            },
+        );
+        drop(input);
+        (end, seen)
+    });
+
+    // While the Spawn index remains uncovered, the feeder must keep waiting
+    // rather than exiting before submitting the first turn.
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !feeder.is_finished(),
+        "Codex feeder exited early on transient IncompleteAttachedRead"
+    );
+
+    // Background maintainer catches up the single foundation durably.
+    f.spawn
+        .storage
+        .with_authored(|writer, _| {
+            writer.prepare_fact_indexes(
+                root,
+                triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024),
+            )?;
+            writer.store().flush()?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (end, seen) = feeder.join().unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "scripted provider protocol"
+    );
+    assert_eq!(end.unwrap(), FeedEnd::ContextOver);
+    assert_eq!(seen, vec![(run, THREAD.to_owned())]);
+    let calls: Vec<serde_json::Value> = std::fs::read_to_string(home.join("calls"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        calls.iter().filter(|q| q["method"] == "turn/start").count(),
+        1
+    );
+}

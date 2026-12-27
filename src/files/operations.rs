@@ -996,13 +996,19 @@ fn cmd_list<P: TriblePattern>(
     reader: &PileSnapshot,
     filter_tags: &[String],
     filter_mime: Option<&str>,
+    limit: usize,
 ) -> Result<String> {
     let mut entries: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    let mut truncated = false;
 
     for (eid, h) in find!(
         (eid: Id, h: FileHandle),
         pattern!(space, [{ ?eid @ metadata::tag: &KIND_FILE, file::content: ?h }])
     ) {
+        if limit > 0 && entries.len() >= limit {
+            truncated = true;
+            break;
+        }
         // Filter by content handle across the file, ancestor directories, and
         // enclosing imports, so a file the filter drops costs no blob fetch.
         let bearers = tag_bearers_of(space, eid);
@@ -1045,6 +1051,13 @@ fn cmd_list<P: TriblePattern>(
             format!("  [{}]", tags.join(", "))
         };
         writeln!(output, "{}  {}  {}{}", hash, fname, mime, tag_str)?;
+    }
+    if truncated {
+        writeln!(
+            output,
+            "(showing first {} matching file row(s); more exist — filter by tags/mime or pass limit=0 for all)",
+            entries.len()
+        )?;
     }
 
     Ok(output)
@@ -2112,9 +2125,18 @@ impl Files {
     }
 
     pub fn list(&self, tags: &[String], mime: Option<&str>) -> Result<Noted<String>> {
+        self.list_limited(tags, mime, 0)
+    }
+
+    pub fn list_limited(
+        &self,
+        tags: &[String],
+        mime: Option<&str>,
+        limit: usize,
+    ) -> Result<Noted<String>> {
         with_files_view_noted(&self.storage, |store, _, _, facts, snapshot, rt| {
             rt.block_on(read(store, snapshot, |reader| {
-                cmd_list(facts, reader, tags, mime)
+                cmd_list(facts, reader, tags, mime, limit)
             }))
         })
     }
@@ -2941,7 +2963,7 @@ mod tests {
 
         let listed = rt
             .block_on(read(&mut store, &snapshot, |reader| {
-                cmd_list(&facts, reader, &["chosen".to_owned()], None)
+                cmd_list(&facts, reader, &["chosen".to_owned()], None, 0)
             }))
             .unwrap();
 
@@ -3415,7 +3437,7 @@ mod tests {
             )
             .next()
             .is_none());
-            cmd_list(space, _reader, &[], None)
+            cmd_list(space, _reader, &[], None, 0)
         })
         .unwrap();
     }
@@ -3543,7 +3565,7 @@ mod tests {
                 .len(),
                 2
             );
-            cmd_list(space, reader, &[], None)?;
+            cmd_list(space, reader, &[], None, 0)?;
             cmd_show(space, reader, &format!("{first_id:x}"))?;
             cmd_show(space, reader, &format!("{second_id:x}"))?;
             prepare_extraction(
@@ -4206,6 +4228,48 @@ mod residual_tests {
             .unwrap()
             .value
             .contains("cyclic.txt"));
+        storage.close().unwrap();
+    }
+
+    #[test]
+    fn list_limited_bounds_output_and_states_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("files-limit.pile");
+        let key_path = dir.path().join("files.key");
+        std::fs::File::create(&pile_path).unwrap();
+        triblespace::core::signing_key_file::init_typed(
+            &key_path,
+            triblespace::core::signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+        let storage = Storage::shared_local(pile_path, Some(key_path));
+        let files = Files::with_storage(storage.clone());
+
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            files
+                .add_bytes(
+                    anybytes::Bytes::from(format!("body-{name}").into_bytes()),
+                    name,
+                    "text/plain",
+                    &[],
+                )
+                .unwrap();
+        }
+
+        let limited = files.list_limited(&[], None, 2).unwrap().value;
+        assert!(
+            limited.contains("showing first 2 matching file row(s); more exist"),
+            "{limited}"
+        );
+        let data_lines = limited
+            .lines()
+            .filter(|line| !line.starts_with("(showing first "))
+            .count();
+        assert_eq!(data_lines, 2, "{limited}");
+
+        let all = files.list_limited(&[], None, 0).unwrap().value;
+        assert!(!all.contains("showing first"), "{all}");
+        assert_eq!(all.lines().count(), 3, "{all}");
         storage.close().unwrap();
     }
 }
