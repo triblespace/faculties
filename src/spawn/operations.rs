@@ -5063,7 +5063,7 @@ impl Spawn {
             resumed_at,
             bound_claude_session,
             stopped_unexited,
-        ) = self.observe(|facts, reader| {
+        ) = self.observe_after_write(|facts, reader| {
                 Ok((
                 find!(at: IntervalValue, pattern!(facts, [{ run @ metadata::finished_at: ?at }]))
                     .next()
@@ -5342,7 +5342,7 @@ impl Spawn {
             }
         }
         let read_run = || {
-            self.observe(|facts, reader| {
+            self.observe_after_write(|facts, reader| {
                 let started = find!(
                     at: IntervalValue,
                     pattern!(facts, [{ run @ metadata::started_at: ?at }])
@@ -5493,13 +5493,12 @@ impl Spawn {
         // retires it only when the zooid's one standing declaration is at
         // rest (`zooid despawn`, whoever said it). No kind of zooid decides
         // it, and one whose declarations cannot be read is not retired.
-        let resident =
-            !self
-                .show(&request.name)
-                .is_ok_and(|view| match view.declared.heads.as_slice() {
-                    [head] => matches!(head.single_place(), Ok(super::Place::Rest)),
-                    _ => false,
-                });
+        let resident = !self.show_after_write(&request.name).is_ok_and(|view| {
+            match view.declared.heads.as_slice() {
+                [head] => matches!(head.single_place(), Ok(super::Place::Rest)),
+                _ => false,
+            }
+        });
         // A replayed settlement (to retry its archive import, say) must not
         // retire a persona that a newer run of the same zooid revived; one
         // that cannot tell does not retire it either.
@@ -5719,7 +5718,7 @@ impl Spawn {
         else {
             return String::new();
         };
-        let Ok(view) = self.show(name) else {
+        let Ok(view) = self.show_after_write(name) else {
             return String::new();
         };
         let Some(head) = view.declared.despawned_since(since) else {
@@ -5755,7 +5754,7 @@ impl Spawn {
     fn start_next_context(&self, name: &str, run: Id) -> String {
         let due = (|| -> Result<std::result::Result<Option<WaiterSpec>, String>> {
             let host = self.local_host()?;
-            let view = self.show(name)?;
+            let view = self.show_after_write(name)?;
             Ok(next_context_due(&view, run, host).and_then(|context| {
                 if context.parent_owned {
                     // Its node prepares and starts it ([`parent`]).
@@ -5856,7 +5855,7 @@ impl Spawn {
             // A node's run has no unit: its end is recorded once its parent
             // reaped it ([`Self::finish`]), and the end is what is waited for.
             let parented = self
-                .show(name)?
+                .show_after_write(name)?
                 .runs
                 .iter()
                 .any(|context| context.id == after && context.parent_owned);
@@ -5880,7 +5879,7 @@ impl Spawn {
                 }
                 std::thread::sleep(poll);
             }
-            let view = self.show(name)?;
+            let view = self.show_after_write(name)?;
             if let Some(newer) = view
                 .runs
                 .iter()
@@ -5986,7 +5985,7 @@ impl Spawn {
                 .context(format!("{name}'s next context was not started"));
             let blocker_key = failure.blocker_key.unwrap_or_else(|| format!("{error:#}"));
             let told = self
-                .show(name)
+                .show_after_write(name)
                 .ok()
                 .and_then(|view| view.runs.into_iter().find(|context| context.id == after))
                 .and_then(|context| context.spawner.first().copied())
@@ -6571,7 +6570,7 @@ impl Spawn {
 
     /// The runs of the same zooid that started after `run`, oldest first.
     fn newer_runs(&self, run: Id) -> Result<Vec<RunView>> {
-        self.observe(|facts, reader| {
+        self.observe_after_write(|facts, reader| {
             let start = |at: IntervalValue| {
                 at.try_from_inline::<(Epoch, Epoch)>()
                     .ok()
@@ -7263,15 +7262,25 @@ impl Spawn {
     }
 
     /// Fast path for `feed_held` and `feed_claimed_codex`'s 1-second despawn
-    /// check: skips `maintain_attached`, `acquire_facts`, and `show` when the
-    /// exact `Spawn` records, proofs, and blobs observed by the last `Ok(None)`
-    /// check are unchanged (even while unrelated blobs land in the pile).
+    /// check: skips `acquire_facts` and `show_in` when the exact `Spawn` and
+    /// canonical Rank9 records, proofs, and blobs observed by the last
+    /// `Ok(None)` check are unchanged (even while unrelated blobs land in the
+    /// pile).
+    ///
+    /// Reads the stored canonical Rank9 view directly rather than failing on
+    /// transient unindexed foundations in a shared multi-role collection:
+    /// despawn is monotone, so an already-indexed despawn is
+    /// observed immediately even while an unrelated commit awaits indexing,
+    /// and `ObservedStore` records the canonical Rank9 handle so the watch
+    /// invalidates as soon as background maintenance indexes any pending
+    /// foundation.
     pub(super) fn despawned_since_watched(
         &self,
         name: &str,
         since: hifitime::Epoch,
         watch: &mut crate::storage::ScopeWatch,
     ) -> Result<Option<Id>> {
+        use triblespace::core::collection::observed_store::ObservedStore;
         let unchanged = self.storage.with_authored(|authored, _| {
             let host = authored.key().id().host();
             let sampled = authored.store().snapshot()?;
@@ -7281,18 +7290,44 @@ impl Spawn {
             return Ok(None);
         }
         watch.clear();
-        let (found, sampled, host, deps) = observe_scope_watched(
-            &self.storage,
-            DEFAULT_SCOPE_ID,
-            "Spawn",
-            |facts, reader, _| {
-                Ok(show_in(facts, reader, name)?
+        let (found, sampled, host, deps, can_cache) =
+            self.storage.with_authored(|authored, runtime| {
+                let node = authored.key().id();
+                let host = node.host();
+                let source = self.storage.open_collection_read_as(
+                    authored.store(),
+                    DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                let sampled = authored.store().snapshot()?;
+                let observed = ObservedStore::new(sampled.clone());
+                let reader = AcquiringReader::new(observed.clone(), Arc::clone(runtime));
+                let (facts, can_cache) =
+                    match crate::storage::stored_canonical_facts(&reader, source)
+                        .context("read Spawn Rank9 collection")?
+                    {
+                        Some(attached) => (
+                            attached
+                                .view::<FactArchive>()
+                                .context("read Spawn Rank9 collection")?,
+                            true,
+                        ),
+                        None => (
+                            crate::storage::empty_facts()?,
+                            source
+                                .admitted(&reader)
+                                .context("resolve Spawn admitted foundations")?
+                                .is_empty(),
+                        ),
+                    };
+                let found = show_in(&facts, &reader, name)?
                     .declared
                     .despawned_since(since)
-                    .map(|head| head.id))
-            },
-        )?;
-        if found.is_none() {
+                    .map(|head| head.id);
+                Ok((found, sampled, host, observed.dependencies(), can_cache))
+            })?;
+        if found.is_none() && can_cache {
             watch.record_dependencies(sampled, host, deps);
         }
         Ok(found)
@@ -8328,6 +8363,52 @@ impl Spawn {
                     key.display(),
                 )
             })
+    }
+
+    /// Owning-caller strict Spawn observation for write-side lifecycle paths
+    /// (`settle`, `start_next_context`, `next_context`): runs a pure read
+    /// first, and if a freshly committed or synced foundation in a shared
+    /// collection has not been indexed yet, performs one bounded durable
+    /// `prepare_fact_indexes` pass on `Spawn` before retrying the strict read
+    /// once. Ordinary reads (`show`, `list`, `observe`) stay completely free
+    /// of maintenance.
+    fn observe_after_write<T>(
+        &self,
+        mut read: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>) -> Result<T>,
+    ) -> Result<T> {
+        const SETTLE_PREPARE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+        match self.observe(|facts, reader| read(facts, reader)) {
+            Ok(value) => Ok(value),
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()) =>
+            {
+                self.storage.with_authored(|writer, runtime| {
+                    let node = writer.key().id();
+                    let source = self.storage.open_collection_read_as(
+                        writer.store(),
+                        DEFAULT_SCOPE_ID,
+                        &node,
+                        runtime,
+                    )?;
+                    let _ = writer.prepare_fact_indexes(
+                        source,
+                        triblespace::core::budget::Budget::SourceBytes(
+                            SETTLE_PREPARE_SOURCE_BYTES,
+                        ),
+                    )?;
+                    triblespace::core::repo::StorageFlush::flush(writer.store())?;
+                    Ok(())
+                })?;
+                self.observe(|facts, reader| read(facts, reader))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn show_after_write(&self, name: &str) -> Result<SpawnView> {
+        self.observe_after_write(|facts, reader| show_in(facts, reader, name))
     }
 
     /// Spawn writes through the keyed writer: as the node, legacy or keyed,
@@ -10792,6 +10873,248 @@ mod tests {
         assert!(
             unchanged,
             "unrelated collection commit on SharedPile must not invalidate Spawn ScopeWatch"
+        );
+    }
+
+    #[test]
+    fn despawned_since_watched_survives_unindexed_foundations_and_invalidates_on_rank9_update() {
+        let f = fixture();
+        let before_start = hifitime::Epoch::now().unwrap();
+        let launched = f
+            .spawn
+            .run(&f.request("Resident watched across unindexed shared-collection commits."))
+            .unwrap();
+        let shared = f.storage.retained();
+        let shared_spawn = Spawn::new(shared.clone(), f.spawn.launch.clone());
+        let shown_before = shared_spawn.show(&launched.name).unwrap();
+        let spawner = shown_before.runs[0].spawner[0];
+        let prior_heads: Vec<Id> = shown_before
+            .declared
+            .heads
+            .iter()
+            .map(|head| head.id)
+            .collect();
+
+        // Plant a raw unindexed unrelated foundation in Spawn (simulating a
+        // concurrent shared-collection write awaiting background maintenance).
+        shared
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let source =
+                    shared.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                writer.commit(source, entity! { metadata::name: "unrelated-shared-commit" })?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        // Ordinary strict show still refuses while the foundation is unindexed.
+        let strict_err = shared_spawn.show(&launched.name).unwrap_err();
+        assert!(
+            strict_err
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "strict show must remain incomplete: {strict_err:#}"
+        );
+
+        let pile_path = f.directory.path().join("spawn.pile");
+        let bytes_before = std::fs::metadata(&pile_path).unwrap().len();
+        let mut watch = crate::storage::ScopeWatch::default();
+
+        // First watched check sees no despawn cleanly (no error, zero writes).
+        assert_eq!(
+            shared_spawn
+                .despawned_since_watched(&launched.name, before_start, &mut watch)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            std::fs::metadata(&pile_path).unwrap().len(),
+            bytes_before,
+            "despawned_since_watched must append zero bytes to the pile"
+        );
+        // Second call on the unchanged pile hits ScopeWatch directly.
+        assert_eq!(
+            shared_spawn
+                .despawned_since_watched(&launched.name, before_start, &mut watch)
+                .unwrap(),
+            None
+        );
+        assert_eq!(watch.hits, 1, "unchanged pile must hit ScopeWatch");
+
+        // Commit a raw unindexed despawn directly into Spawn (no ensure_downstream).
+        let (despawn_fragment, despawn_id) =
+            super::super::declaration::declaration_fragment(&super::super::declaration::DeclarationFacts {
+                zooid: shown_before.id,
+                place: super::super::Place::Rest,
+                model_spec: None,
+                follows: prior_heads,
+                launch: super::super::LaunchWish::default(),
+                cover: super::super::CoverWish::default(),
+                author: Some(spawner),
+                declared_at: Some(crate::clock::point_now().unwrap()),
+                host_label: None,
+                model_label: None,
+                reason: None,
+                despawn: true,
+                report: None,
+            });
+        shared
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let source =
+                    shared.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                writer.commit(source, despawn_fragment)?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        // Before Rank9 indexes it, despawned_since_watched returns Ok(None) cleanly and re-caches.
+        assert_eq!(
+            shared_spawn
+                .despawned_since_watched(&launched.name, before_start, &mut watch)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            shared_spawn
+                .despawned_since_watched(&launched.name, before_start, &mut watch)
+                .unwrap(),
+            None
+        );
+        assert_eq!(watch.hits, 2, "watch must cache while awaiting Rank9 update");
+
+        // Advance ONLY Rank9 (zero new Spawn source commits): ScopeWatch must invalidate
+        // on the Rank9 update and immediately observe the despawn.
+        shared
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let source =
+                    shared.open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                let _ = writer.prepare_fact_indexes(
+                    source,
+                    triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024),
+                )?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            shared_spawn
+                .despawned_since_watched(&launched.name, before_start, &mut watch)
+                .unwrap(),
+            Some(despawn_id),
+            "Rank9 update alone must invalidate ScopeWatch and surface the despawn"
+        );
+
+        // Even if another unrelated unindexed foundation lands afterwards, the
+        // already-indexed despawn remains immediately visible (monotone).
+        shared
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let source =
+                    shared.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                writer.commit(source, entity! { metadata::name: "later-shared-commit" })?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            shared_spawn
+                .despawned_since_watched(&launched.name, before_start, &mut watch)
+                .unwrap(),
+            Some(despawn_id),
+            "already-indexed despawn must not be masked by a later unindexed commit"
+        );
+    }
+
+    #[test]
+    fn settle_recovers_from_transient_unindexed_spawn_foundation_and_keeps_next_context_due() {
+        let f = fixture();
+        let spawn = f.relaunch(|launch| launch.parent_owned = true);
+        let mut request = f.request("Parent-owned resident rolling over on a shared collection.");
+        request.provider = Provider::Agy;
+        let launched = spawn.run(&request).unwrap();
+        // Mark the agy report as cleanly ended by the context-limit hook.
+        let report_json = serde_json::json!({
+            "status": "ERROR",
+            "error": super::super::agy::CONTEXT_LIMIT_MARKER,
+        })
+        .to_string();
+        std::fs::write(&launched.report, format!("{report_json}\n")).unwrap();
+
+        // Record that agy compacted the run, then commit a raw unindexed
+        // foundation into Spawn right before settle().
+        f.storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let source = f
+                    .storage
+                    .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                writer.commit(
+                    source,
+                    entity! { ExclusiveId::force_ref(&launched.run) @
+                        metadata::tag: TAG_COMPACTED_RUN,
+                    },
+                )?;
+                writer.commit(source, entity! { metadata::name: "concurrent-shared-write" })?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            spawn
+                .show(&launched.name)
+                .unwrap_err()
+                .chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "strict show must see the unindexed foundation before settle"
+        );
+
+        let settled = spawn
+            .settle(&SettleRequest {
+                name: launched.name.clone(),
+                run: launched.run,
+                exit: Exit::from_systemd("exited", "0", "success"),
+                report: Some(launched.report.clone()),
+                usage: None,
+            })
+            .unwrap();
+        assert!(settled.message.is_some());
+        let notice = f.told(&launched.name);
+        assert!(
+            notice.contains("Its next context is due; the node that parented this one starts it."),
+            "expected due next-context notice, got: {notice}"
+        );
+        assert!(
+            !notice.contains("whether it is due is unknown"),
+            "settle must not emit false unknown-due notice on transient unindexed foundation: {notice}"
+        );
+    }
+
+    #[test]
+    fn settle_still_refuses_when_spawn_foundation_blob_is_genuinely_missing() {
+        let f = fixture();
+        let launched = f
+            .spawn
+            .run(&f.request("Resident whose Spawn foundation is stranded away."))
+            .unwrap();
+        let away = plant_spawn(&f, |pile, source, signer| {
+            crate::storage::residual_fixture::strand(
+                pile,
+                source,
+                signer,
+                entity! { metadata::name: "away-before-settle" },
+            )
+        });
+        let err = f.settle(&launched.name, &launched).unwrap_err();
+        assert!(
+            err.chain()
+                .any(|cause| cause.is::<crate::storage::IncompleteAttachedRead>()),
+            "missing blob must still surface IncompleteAttachedRead honestly: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains(&away),
+            "error must name the stranded foundation {away}: {err:#}"
         );
     }
 
