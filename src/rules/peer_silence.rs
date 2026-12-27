@@ -114,17 +114,7 @@ fn zooid_for_brief(brief: crate::spawn::TextHandle) -> Id {
 }
 
 fn environment_reading(facts: &impl TriblePattern) -> Result<Option<Id>> {
-    let candidates = find!(id: Id, pattern!(facts, [
-        { ?id @ environment::reading_of: ENVIRONMENT_ANCHOR }
-    ]));
-    match sole(
-        &ObservationOrder::new(facts, metadata::supersedes.id()),
-        candidates,
-    ) {
-        Resolution::Empty => Ok(None),
-        Resolution::Sole(id) => Ok(Some(id)),
-        Resolution::Fork(_) => bail!("forked Rules reading, peer-silence watch disabled"),
-    }
+    super::environment_reading(facts, "peer-silence watch disabled")
 }
 
 fn active_watch(
@@ -257,85 +247,23 @@ pub fn install(
             );
         }
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
-        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = storage::stored_canonical_facts_complete(&reader, root)?;
+        let facts = super::prepare_and_read_complete(writer, runtime, root)?;
 
-        let previous_env = environment_reading(&facts)?;
         let programs = [PEER_SILENCE_REVISION, KEYED_PEER_SILENCE_REVISION];
-        let rule_selected = previous_env.is_some_and(|env_id| {
-            programs.iter().all(|&revision| {
-                exists!(pattern!(&facts, [
-                    { env_id @ environment::selects: revision }
-                ]))
-            })
-        });
+        let env_merge = super::merge_environment_reading(&facts, &programs, None);
         let previous_watch = active_watch(&facts, host)?;
         let watch_unchanged = previous_watch
             .as_ref()
             .is_some_and(|(_, current, _)| *current == desired);
-        if rule_selected && watch_unchanged {
+        if env_merge.is_none() && watch_unchanged {
             return Ok(());
         }
 
         let mut fragment = Fragment::empty();
         let now_point = crate::clock::point_now()?;
-        if !rule_selected {
+        if let Some(merged_env) = env_merge {
             fragment += program()?;
-            let mut revisions = programs.to_vec();
-            let mut prev_created_at: Option<Inline<inlineencodings::NsTAIInterval>> = None;
-            let mut prev_zooid = None;
-            let mut prev_under = None;
-            let mut prev_brief = None;
-            let mut prev_spawner = None;
-            let mut prev_host = None;
-            let mut prev_idle_seconds = None;
-            if let Some(env_id) = previous_env {
-                revisions.extend(find!(
-                    rev: Id,
-                    pattern!(&facts, [{ env_id @ environment::selects: ?rev }])
-                ));
-                prev_created_at = find!(
-                    at: Inline<inlineencodings::NsTAIInterval>,
-                    pattern!(&facts, [{ env_id @ metadata::created_at: ?at }])
-                )
-                .next();
-                prev_zooid =
-                    find!(z: Id, pattern!(&facts, [{ env_id @ placement::zooid: ?z }])).next();
-                prev_under =
-                    find!(u: Id, pattern!(&facts, [{ env_id @ placement::under: ?u }])).next();
-                prev_brief = find!(
-                    b: crate::spawn::TextHandle,
-                    pattern!(&facts, [{ env_id @ placement::brief: ?b }])
-                )
-                .next();
-                prev_spawner =
-                    find!(a: Id, pattern!(&facts, [{ env_id @ author::author: ?a }])).next();
-                prev_host = find!(
-                    h: HostKey,
-                    pattern!(&facts, [{ env_id @ placement::host: ?h }])
-                )
-                .next();
-                prev_idle_seconds = find!(
-                    s: u64,
-                    pattern!(&facts, [{ env_id @ rules::idle_seconds: ?s }])
-                )
-                .next();
-            }
-            // Inherit the predecessor reading's created_at (or omit it when no
-            // predecessor exists) so idle's activation clock is never reset and
-            // concurrent first installs converge on the same shared reading ID.
-            fragment += entity! {
-                environment::reading_of: ENVIRONMENT_ANCHOR,
-                environment::selects*: revisions,
-                metadata::supersedes?: previous_env,
-                metadata::created_at?: prev_created_at,
-                placement::zooid?: prev_zooid,
-                placement::under?: prev_under,
-                placement::brief?: prev_brief,
-                author::author?: prev_spawner,
-                placement::host?: prev_host,
-                rules::idle_seconds?: prev_idle_seconds,
-            };
+            fragment += merged_env;
         }
         if !watch_unchanged {
             fragment.put::<blobencodings::UTF8String, _>(brief.to_owned());

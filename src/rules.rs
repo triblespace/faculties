@@ -53,13 +53,16 @@ use crate::quota::{self, Pace};
 use crate::schemas::quota::PROVIDER_CLAUDE;
 use crate::schemas::rules::{
     rules, ASK_JP_REVISION, ENVIRONMENT_ANCHOR, IDLE_REVISION, IGNITE_REVISION, KIND_TICK,
-    PEER_SILENCE_REVISION, SCHEDULE_REVISION,
+    PEER_SILENCE_REVISION, SCHEDULE_REVISION, SENSOR_IDLE_REVISION,
 };
+use crate::schemas::archive::archive as author;
+use crate::schemas::spawn::spawn as placement;
 
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
+use crate::spawn::{HostKey, TextHandle};
 use crate::storage::{
-    stored_canonical_facts_complete, stored_canonical_facts_view, FactArchive, FacultySnapshot,
-    Storage,
+    stored_canonical_facts_complete, stored_canonical_facts_view, AcquiringReader, Authored,
+    FactArchive, FacultySnapshot, IncompleteAttachedRead, Storage,
 };
 
 /// Both front ends publish the same revision through the active node.
@@ -120,6 +123,183 @@ fn related_facts_read(
         stored_canonical_facts_view(reader, root)
     }
 }
+
+const RULES_INSTALL_PREPARE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Owning-writer strict Rank9 read for rule install paths: tries the pure
+/// stored-only read first, and on a transient unindexed foundation runs one
+/// bounded durable `prepare_fact_indexes` pass before retrying once.
+pub(crate) fn prepare_and_read_complete(
+    writer: &mut Authored<'_>,
+    runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+    root: Root,
+) -> Result<FactArchive> {
+    let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+    match stored_canonical_facts_complete(&reader, root) {
+        Ok(facts) => Ok(facts),
+        Err(error)
+            if error
+                .chain()
+                .any(|cause| cause.is::<IncompleteAttachedRead>()) =>
+        {
+            let _ = writer.prepare_fact_indexes(
+                root,
+                triblespace::core::budget::Budget::SourceBytes(RULES_INSTALL_PREPARE_SOURCE_BYTES),
+            )?;
+            writer.store().flush()?;
+            let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+            stored_canonical_facts_complete(&reader, root)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve the current `ENVIRONMENT_ANCHOR` DAG register heads.
+pub(crate) fn environment_reading_heads(facts: &impl TriblePattern) -> Resolution {
+    let candidates = find!(id: Id, pattern!(facts, [
+        { ?id @ environment::reading_of: ENVIRONMENT_ANCHOR }
+    ]));
+    sole(
+        &ObservationOrder::new(facts, metadata::supersedes.id()),
+        candidates,
+    )
+}
+
+/// Resolve the sole current `ENVIRONMENT_ANCHOR` reading, naming every fork
+/// head ID in the error if concurrent writes or workspace merges forked it.
+pub(crate) fn environment_reading(
+    facts: &impl TriblePattern,
+    disabled_label: &str,
+) -> Result<Option<Id>> {
+    match environment_reading_heads(facts) {
+        Resolution::Empty => Ok(None),
+        Resolution::Sole(id) => Ok(Some(id)),
+        Resolution::Fork(heads) => {
+            let listed: Vec<String> = heads.iter().map(|id| format!("{id:x}")).collect();
+            bail!(
+                "forked Rules reading, {disabled_label} (heads: {})",
+                listed.join(", ")
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleReadingAttrs {
+    pub created_at: Option<IntervalValue>,
+    pub zooid: Option<Id>,
+    pub under: Option<Id>,
+    pub brief: Option<TextHandle>,
+    pub spawner: Option<Id>,
+    pub host: Option<HostKey>,
+    pub idle_seconds: Option<u64>,
+}
+
+impl IdleReadingAttrs {
+    fn is_empty(&self) -> bool {
+        self.created_at.is_none()
+            && self.zooid.is_none()
+            && self.under.is_none()
+            && self.brief.is_none()
+            && self.spawner.is_none()
+            && self.host.is_none()
+            && self.idle_seconds.is_none()
+    }
+
+    fn from_head(facts: &impl TriblePattern, env_id: Id) -> Self {
+        Self {
+            created_at: find!(at: IntervalValue, pattern!(facts, [{ env_id @ metadata::created_at: ?at }])).next(),
+            zooid: find!(z: Id, pattern!(facts, [{ env_id @ placement::zooid: ?z }])).next(),
+            under: find!(u: Id, pattern!(facts, [{ env_id @ placement::under: ?u }])).next(),
+            brief: find!(b: TextHandle, pattern!(facts, [{ env_id @ placement::brief: ?b }])).next(),
+            spawner: find!(a: Id, pattern!(facts, [{ env_id @ author::author: ?a }])).next(),
+            host: find!(h: HostKey, pattern!(facts, [{ env_id @ placement::host: ?h }])).next(),
+            idle_seconds: find!(s: u64, pattern!(facts, [{ env_id @ rules::idle_seconds: ?s }])).next(),
+        }
+    }
+}
+
+/// Build a converged `ENVIRONMENT_ANCHOR` reading superseding every current
+/// head (resolving `Resolution::Fork` cleanly) and selecting the union of all
+/// prior `environment::selects` plus `required_revisions`.
+///
+/// Returns `None` only when a sole head already selects every required
+/// revision and `override_idle` is `None`. When `override_idle` is `None`,
+/// idle attributes are preserved verbatim if all predecessors carrying any
+/// idle attributes agree; conflicting multi-head idle configs are omitted so
+/// the merged reading stays unambiguous until explicitly re-installed.
+pub(crate) fn merge_environment_reading(
+    facts: &impl TriblePattern,
+    required_revisions: &[Id],
+    override_idle: Option<IdleReadingAttrs>,
+) -> Option<Fragment> {
+    let predecessors: Vec<Id> = match environment_reading_heads(facts) {
+        Resolution::Empty => Vec::new(),
+        Resolution::Sole(env_id) => {
+            if override_idle.is_none()
+                && required_revisions.iter().all(|&rev| {
+                    exists!(pattern!(facts, [{ env_id @ environment::selects: rev }]))
+                })
+            {
+                return None;
+            }
+            vec![env_id]
+        }
+        Resolution::Fork(heads) => heads.into_iter().collect(),
+    };
+
+    let mut revisions: BTreeSet<Id> = required_revisions.iter().copied().collect();
+    for &env_id in &predecessors {
+        for rev in find!(rev: Id, pattern!(facts, [{ env_id @ environment::selects: ?rev }])) {
+            if override_idle.is_some() && rev == SENSOR_IDLE_REVISION {
+                continue;
+            }
+            revisions.insert(rev);
+        }
+    }
+
+    let idle_attrs = match override_idle {
+        Some(explicit) => explicit,
+        None => {
+            let mut preserved: Vec<IdleReadingAttrs> = Vec::new();
+            for &env_id in &predecessors {
+                let attrs = IdleReadingAttrs::from_head(facts, env_id);
+                if !attrs.is_empty() && !preserved.contains(&attrs) {
+                    preserved.push(attrs);
+                }
+            }
+            if preserved.len() == 1 {
+                preserved[0]
+            } else {
+                IdleReadingAttrs {
+                    created_at: None,
+                    zooid: None,
+                    under: None,
+                    brief: None,
+                    spawner: None,
+                    host: None,
+                    idle_seconds: None,
+                }
+            }
+        }
+    };
+
+    let mut fragment = Fragment::empty();
+    fragment += entity! {
+        environment::reading_of: ENVIRONMENT_ANCHOR,
+        environment::selects*: revisions.into_iter(),
+        metadata::supersedes*: predecessors.into_iter(),
+        metadata::created_at?: idle_attrs.created_at,
+        placement::zooid?: idle_attrs.zooid,
+        placement::under?: idle_attrs.under,
+        placement::brief?: idle_attrs.brief,
+        author::author?: idle_attrs.spawner,
+        placement::host?: idle_attrs.host,
+        rules::idle_seconds?: idle_attrs.idle_seconds,
+    };
+    Some(fragment)
+}
+
 
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 

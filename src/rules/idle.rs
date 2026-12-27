@@ -5,11 +5,11 @@
 
 use crate::schemas::archive::archive as author;
 use anybytes::View;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use hifitime::Epoch;
 use triblespace::core::collection::{CollectionSnapshotExt, Cover};
 use triblespace::core::metadata;
-use triblespace::core::query::register::{sole, ObservationOrder, Resolution};
+use triblespace::core::query::register::Resolution;
 use triblespace::core::reactive::{collection::schema as environment, text};
 use triblespace::core::repo::{SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
@@ -17,7 +17,7 @@ use triblespace::prelude::*;
 use crate::goals::Goals;
 use crate::schemas::compass::DEFAULT_SCOPE_ID as GOALS;
 use crate::schemas::rules::{
-    rules, DEFAULT_SCOPE_ID as RULES, ENVIRONMENT_ANCHOR, IDLE_REVISION, SENSOR_IDLE_REVISION,
+    rules, DEFAULT_SCOPE_ID as RULES, IDLE_REVISION,
 };
 use crate::schemas::spawn::spawn as placement;
 use crate::spawn::{declaration::standing_on, HostKey, OccurrenceWish, Spawn};
@@ -43,17 +43,7 @@ struct Activation {
 }
 
 fn reading(facts: &impl TriblePattern) -> Result<Option<Id>> {
-    let candidates = find!(id: Id, pattern!(facts, [
-        { ?id @ environment::reading_of: ENVIRONMENT_ANCHOR }
-    ]));
-    match sole(
-        &ObservationOrder::new(facts, metadata::supersedes.id()),
-        candidates,
-    ) {
-        Resolution::Empty => Ok(None),
-        Resolution::Sole(id) => Ok(Some(id)),
-        Resolution::Fork(_) => bail!("forked Rules reading, idle wake disabled"),
-    }
+    super::environment_reading(facts, "idle wake disabled")
 }
 
 fn active(facts: &impl TriblePattern) -> Result<Option<(Id, Activation, Epoch)>> {
@@ -176,18 +166,11 @@ fn install_config(storage: &Storage, config: Activation, brief_text: Option<&str
             .to_inline();
         ensure!(local == host, "install on the designated host");
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
-        let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
-        if active(&facts)?.is_some_and(|(_, installed, _)| installed == config) {
+        let facts = super::prepare_and_read_complete(writer, runtime, root)?;
+        if matches!(super::environment_reading_heads(&facts), Resolution::Sole(_))
+            && active(&facts)?.is_some_and(|(_, installed, _)| installed == config)
+        {
             return Ok(());
-        }
-        let previous = reading(&facts)?;
-        let mut revisions = vec![IDLE_REVISION];
-        if let Some(id) = previous {
-            revisions.extend(
-                find!(rev: Id, pattern!(&facts, [{ id @ environment::selects: ?rev }]))
-                    .filter(|rev| *rev != SENSOR_IDLE_REVISION),
-            );
         }
         let mut fragment = program()?;
         let (zooid, declaration, brief, spawner) = match recipient {
@@ -199,18 +182,21 @@ fn install_config(storage: &Storage, config: Activation, brief_text: Option<&str
         if let Some(text) = brief_text {
             fragment.put::<blobencodings::UTF8String, _>(text.to_owned());
         }
-        fragment += entity! {
-            environment::reading_of: ENVIRONMENT_ANCHOR,
-            environment::selects*: revisions,
-            metadata::supersedes?: previous,
-            metadata::created_at: crate::clock::point_now()?,
-            placement::zooid?: zooid,
-            placement::under?: declaration,
-            placement::brief?: brief,
-            author::author?: spawner,
-            placement::host: host,
-            rules::idle_seconds: seconds,
-        };
+        if let Some(merged) = super::merge_environment_reading(
+            &facts,
+            &[IDLE_REVISION],
+            Some(super::IdleReadingAttrs {
+                created_at: Some(crate::clock::point_now()?),
+                zooid,
+                under: declaration,
+                brief,
+                spawner,
+                host: Some(host),
+                idle_seconds: Some(seconds),
+            }),
+        ) {
+            fragment += merged;
+        }
         writer.commit(root, fragment)?;
         writer.ensure_downstream(root)?;
         writer.store().flush()?;

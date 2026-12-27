@@ -363,17 +363,7 @@ pub struct ScheduleStatus {
 }
 
 fn environment_reading(facts: &impl TriblePattern) -> Result<Option<Id>> {
-    let candidates = find!(id: Id, pattern!(facts, [
-        { ?id @ environment::reading_of: ENVIRONMENT_ANCHOR }
-    ]));
-    match sole(
-        &ObservationOrder::new(facts, metadata::supersedes.id()),
-        candidates,
-    ) {
-        Resolution::Empty => Ok(None),
-        Resolution::Sole(id) => Ok(Some(id)),
-        Resolution::Fork(_) => bail!("forked Rules reading, scheduled occurrences disabled"),
-    }
+    super::environment_reading(facts, "scheduled occurrences disabled")
 }
 
 fn read_text<R: BlobStoreGet + ?Sized>(reader: &R, handle: TextHandle) -> Result<String> {
@@ -649,15 +639,10 @@ pub fn install(storage: &Storage, spec: &ScheduleSpec) -> Result<Id> {
             .to_inline();
         ensure!(local == spec.host, "install on the designated host");
         let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
+        let facts = super::prepare_and_read_complete(writer, runtime, root)?;
         let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
-        let facts = crate::storage::stored_canonical_facts_complete(&reader, root)?;
 
-        let previous_env = environment_reading(&facts)?;
-        let rule_selected = previous_env.is_some_and(|env_id| {
-            exists!(pattern!(&facts, [
-                { env_id @ environment::selects: SCHEDULE_REVISION }
-            ]))
-        });
+        let env_merge = super::merge_environment_reading(&facts, &[SCHEDULE_REVISION], None);
         let prev_head_id = resolve_head_for_anchor(&facts, spec.host, anchor)?;
         let prev_active = prev_head_id
             .map(|id| decode_schedule(&facts, &reader, id, spec.host, anchor))
@@ -666,66 +651,15 @@ pub fn install(storage: &Storage, spec: &ScheduleSpec) -> Result<Id> {
         let config_unchanged = prev_active
             .as_ref()
             .is_some_and(|(_, current, _)| *current == desired);
-        if rule_selected && config_unchanged {
+        if env_merge.is_none() && config_unchanged {
             return Ok(anchor);
         }
 
         let mut fragment = Fragment::empty();
         let now_point = crate::clock::point_now()?;
-        if !rule_selected {
+        if let Some(merged_env) = env_merge {
             fragment += program()?;
-            let mut revisions = vec![SCHEDULE_REVISION];
-            let mut prev_created_at: Option<Inline<inlineencodings::NsTAIInterval>> = None;
-            let mut prev_zooid = None;
-            let mut prev_under = None;
-            let mut prev_brief = None;
-            let mut prev_spawner = None;
-            let mut prev_host = None;
-            let mut prev_idle_seconds = None;
-            if let Some(env_id) = previous_env {
-                revisions.extend(find!(
-                    rev: Id,
-                    pattern!(&facts, [{ env_id @ environment::selects: ?rev }])
-                ));
-                prev_created_at = find!(
-                    at: Inline<inlineencodings::NsTAIInterval>,
-                    pattern!(&facts, [{ env_id @ metadata::created_at: ?at }])
-                )
-                .next();
-                prev_zooid =
-                    find!(z: Id, pattern!(&facts, [{ env_id @ placement::zooid: ?z }])).next();
-                prev_under =
-                    find!(u: Id, pattern!(&facts, [{ env_id @ placement::under: ?u }])).next();
-                prev_brief = find!(
-                    b: TextHandle,
-                    pattern!(&facts, [{ env_id @ placement::brief: ?b }])
-                )
-                .next();
-                prev_spawner =
-                    find!(a: Id, pattern!(&facts, [{ env_id @ author::author: ?a }])).next();
-                prev_host = find!(
-                    h: HostKey,
-                    pattern!(&facts, [{ env_id @ placement::host: ?h }])
-                )
-                .next();
-                prev_idle_seconds = find!(
-                    s: u64,
-                    pattern!(&facts, [{ env_id @ rules::idle_seconds: ?s }])
-                )
-                .next();
-            }
-            fragment += entity! {
-                environment::reading_of: ENVIRONMENT_ANCHOR,
-                environment::selects*: revisions,
-                metadata::supersedes?: previous_env,
-                metadata::created_at?: prev_created_at,
-                placement::zooid?: prev_zooid,
-                placement::under?: prev_under,
-                placement::brief?: prev_brief,
-                author::author?: prev_spawner,
-                placement::host?: prev_host,
-                rules::idle_seconds?: prev_idle_seconds,
-            };
+            fragment += merged_env;
         }
 
         if !config_unchanged {
@@ -2219,6 +2153,199 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        storage.close().unwrap();
+    }
+
+    #[test]
+    fn install_merges_forked_environment_reading_and_preserves_selected_revisions_and_idle_config() {
+        use crate::schemas::rules::{
+            IDLE_REVISION, KEYED_PEER_SILENCE_REVISION, PEER_SILENCE_REVISION,
+        };
+        let (_dir, storage, _spawn, host, spawner) = schedule_fixture(true);
+        add_spawner(&storage, "worker-a");
+        let quiet_goal = crate::goals::Goals::with_storage(storage.clone())
+            .add(
+                "Quiet goal surviving Rules fork merge",
+                crate::goals::AddOptions {
+                    status: "doing",
+                    persona: Some(&spawner),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let read_rules_facts = |storage: &Storage| {
+            storage
+                .with_authored(|writer, runtime| {
+                    let node = writer.key().id();
+                    let root =
+                        storage.open_collection_read_as(writer.store(), RULES, &node, runtime)?;
+                    let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
+                    crate::storage::stored_canonical_facts_complete(&reader, root)
+                })
+                .unwrap()
+        };
+        let now_point = crate::clock::point_now().unwrap();
+        let idle_brief = crate::spawn::text_handle("idle-brief");
+        let idle_spawner: Id = *ufoid();
+
+        // Simulate two hosts independently installing rules into separate
+        // collections that later merged into one shared collection, leaving
+        // two concurrent ENVIRONMENT_ANCHOR heads: head_a with schedule + idle,
+        // head_b with peer-silence only.
+        let (head_a, head_b) = storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
+                let mut f1 = program()?;
+                let ea = entity! {
+                    environment::reading_of: ENVIRONMENT_ANCHOR,
+                    environment::selects*: [SCHEDULE_REVISION, IDLE_REVISION],
+                    metadata::created_at: now_point,
+                    placement::brief: idle_brief,
+                    author::author: idle_spawner,
+                    placement::host: host,
+                    rules::idle_seconds: 600u64,
+                };
+                let head_a = ea.root().unwrap();
+                f1 += ea;
+                writer.commit(root, f1)?;
+
+                let mut f2 = Fragment::empty();
+                let eb = entity! {
+                    environment::reading_of: ENVIRONMENT_ANCHOR,
+                    environment::selects*: [PEER_SILENCE_REVISION, KEYED_PEER_SILENCE_REVISION],
+                };
+                let head_b = eb.root().unwrap();
+                f2 += eb;
+                writer.commit(root, f2)?;
+                writer.ensure_downstream(root)?;
+                writer.store().flush()?;
+                Ok((head_a, head_b))
+            })
+            .unwrap();
+
+        // Before merge, observers fail loudly AND name both fork head IDs.
+        let err = super::super::environment_reading(&read_rules_facts(&storage), "scheduled occurrences disabled")
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("forked Rules reading, scheduled occurrences disabled"), "{msg}");
+        assert!(msg.contains(&format!("{head_a:x}")), "{msg}");
+        assert!(msg.contains(&format!("{head_b:x}")), "{msg}");
+
+        // Installing a schedule converges the fork into ONE reading selecting
+        // the exact union of all four revisions while preserving head_a's
+        // unambiguous idle configuration and created_at clock.
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "daily-check".into(),
+                cadence: "daily 08:00 Europe/Berlin".parse().unwrap(),
+                host,
+                spawner: spawner.clone(),
+                name: Some("worker-a".into()),
+                brief: Some("Check things daily.".into()),
+                provider: Provider::Auto,
+                effort: Some("low".into()),
+                relative_workdir: None,
+                scheduled: true,
+                reason: Some("Daily check".into()),
+            },
+        )
+        .unwrap();
+
+        let facts = read_rules_facts(&storage);
+        let merged = environment_reading(&facts)
+            .unwrap()
+            .expect("merged sole ENVIRONMENT_ANCHOR head");
+        assert_ne!(merged, head_a);
+        assert_ne!(merged, head_b);
+        for expected_sup in [head_a, head_b] {
+            assert!(
+                exists!(pattern!(&facts, [{ merged @ metadata::supersedes: expected_sup }])),
+                "merged head must supersede {expected_sup:x}"
+            );
+        }
+        for expected_rev in [
+            SCHEDULE_REVISION,
+            IDLE_REVISION,
+            PEER_SILENCE_REVISION,
+            KEYED_PEER_SILENCE_REVISION,
+        ] {
+            assert!(
+                exists!(pattern!(&facts, [{ merged @ environment::selects: expected_rev }])),
+                "merged head must retain revision {expected_rev:x}"
+            );
+        }
+        assert!(
+            exists!(pattern!(&facts, [{ merged @
+                metadata::created_at: now_point,
+                placement::brief: idle_brief,
+                author::author: idle_spawner,
+                placement::host: host,
+                rules::idle_seconds: 600u64,
+            }])),
+            "unambiguous idle attributes and clock must survive merge"
+        );
+        // Idle list must no longer report a fork and must still see the quiet goal
+        // using head_a's preserved 600s threshold and created_at clock.
+        let after_idle = crate::clock::now().unwrap() + HifiDuration::from_seconds(601.0);
+        assert_eq!(
+            super::super::idle::list(&storage, after_idle).unwrap(),
+            vec![quiet_goal.goal]
+        );
+
+        // Also test conflicting idle configs across two fork heads: merging
+        // via schedule::install must resolve the fork without emitting
+        // multi-valued conflicting idle_seconds on the merged head.
+        storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root = storage.open_collection_write_as(writer.store(), RULES, &node, runtime)?;
+                let mut f_alt = Fragment::empty();
+                f_alt += entity! {
+                    environment::reading_of: ENVIRONMENT_ANCHOR,
+                    environment::selects*: [IDLE_REVISION],
+                    metadata::created_at: now_point,
+                    placement::brief: idle_brief,
+                    author::author: idle_spawner,
+                    placement::host: host,
+                    rules::idle_seconds: 900u64,
+                };
+                writer.commit(root, f_alt)?;
+                writer.ensure_downstream(root)?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(environment_reading(&read_rules_facts(&storage)).is_err());
+
+        // Re-installing the exact same unchanged schedule still resolves the fork!
+        install(
+            &storage,
+            &ScheduleSpec {
+                key: "daily-check".into(),
+                cadence: "daily 08:00 Europe/Berlin".parse().unwrap(),
+                host,
+                spawner: spawner.clone(),
+                name: Some("worker-a".into()),
+                brief: Some("Check things daily.".into()),
+                provider: Provider::Auto,
+                effort: Some("low".into()),
+                relative_workdir: None,
+                scheduled: true,
+                reason: Some("Daily check".into()),
+            },
+        )
+        .unwrap();
+        let facts2 = read_rules_facts(&storage);
+        let merged2 = environment_reading(&facts2).unwrap().expect("converged head");
+        let idle_secs: Vec<u64> =
+            find!(s: u64, pattern!(&facts2, [{ merged2 @ rules::idle_seconds: ?s }])).collect();
+        assert!(
+            idle_secs.is_empty(),
+            "conflicting idle configs across fork heads must be omitted, got {idle_secs:?}"
+        );
+        assert!(super::super::idle::list(&storage, after_idle).unwrap().is_empty());
         storage.close().unwrap();
     }
 }
