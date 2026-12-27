@@ -682,17 +682,33 @@ fn views_in_with_search<T>(
     let latest_beyond_facts = unread_latest
         .members()
         .any(|member| !unread_facts.contains(member));
-    keep(unread_facts, "Knowledge")?;
+    keep(unread_facts.clone(), "Knowledge")?;
     if latest_beyond_facts || notes.is_none() {
         keep(unread_latest, "Knowledge supersession index")?;
     }
+    let mut seen_aux: HashMap<
+        _,
+        (
+            FactArchive,
+            triblespace::core::collection::Support<blobencodings::SimpleArchive>,
+        ),
+    > = HashMap::new();
     let mut auxiliary_facts = Vec::with_capacity(auxiliaries.len());
     for (rank9, label) in &auxiliaries {
-        let (facts, unread) = crate::storage::acquire_facts_read(&acquiring, *rank9)
-            .with_context(|| format!("read {label} fact collection"))?
-            .into_parts();
-        keep(unread, label)?;
-        auxiliary_facts.push(facts);
+        if *rank9 == knowledge_rank9 {
+            keep(unread_facts.clone(), label)?;
+            auxiliary_facts.push(facts.clone());
+        } else if let Some((cached_facts, cached_unread)) = seen_aux.get(rank9) {
+            keep(cached_unread.clone(), label)?;
+            auxiliary_facts.push(cached_facts.clone());
+        } else {
+            let (aux_facts, unread) = crate::storage::acquire_facts_read(&acquiring, *rank9)
+                .with_context(|| format!("read {label} fact collection"))?
+                .into_parts();
+            keep(unread.clone(), label)?;
+            seen_aux.insert(*rank9, (aux_facts.clone(), unread));
+            auxiliary_facts.push(aux_facts);
+        }
     }
     if let Some(sink) = notes {
         let mut sink = sink.borrow_mut();
@@ -832,12 +848,13 @@ fn tag_ids_named<P: TriblePattern>(
     wanted: &str,
 ) -> Result<BTreeSet<Id>> {
     let wanted = wanted.trim();
+    let used_tags = knowledge_model::used_revision_tag_ids(facts);
     let mut ids = BTreeSet::new();
     for (id, handle) in find!(
         (id: Id, handle: schema::TextHandle),
         pattern!(facts, [{ ?id @ metadata::name: ?handle }])
     ) {
-        if !knowledge_model::is_tag_entity(facts, id, handle) {
+        if !knowledge_model::is_tag_entity_in_used(&used_tags, id, handle) {
             continue;
         }
         if read_string(reader, handle)?.eq_ignore_ascii_case(wanted) {
@@ -847,20 +864,35 @@ fn tag_ids_named<P: TriblePattern>(
     Ok(ids)
 }
 
+fn format_tags_cached<P: TriblePattern>(
+    facts: &P,
+    reader: &PileSnapshot,
+    tags: &BTreeSet<Id>,
+    cache: &mut HashMap<Id, String>,
+) -> Result<String> {
+    if tags.is_empty() {
+        return Ok(String::new());
+    }
+    let mut names = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if let Some(cached) = cache.get(tag) {
+            names.push(cached.clone());
+        } else {
+            let resolved = tag_name(facts, reader, *tag)?;
+            cache.insert(*tag, resolved.clone());
+            names.push(resolved);
+        }
+    }
+    Ok(format!(" [{}]", names.join(", ")))
+}
+
 fn format_tags<P: TriblePattern>(
     facts: &P,
     reader: &PileSnapshot,
     tags: &BTreeSet<Id>,
 ) -> Result<String> {
-    let mut names = Vec::new();
-    for tag in tags {
-        names.push(tag_name(facts, reader, *tag)?);
-    }
-    Ok(if names.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", names.join(", "))
-    })
+    let mut cache = HashMap::new();
+    format_tags_cached(facts, reader, tags, &mut cache)
 }
 
 fn resolve_tags<P: TriblePattern>(
@@ -872,12 +904,13 @@ fn resolve_tags<P: TriblePattern>(
     if names.is_empty() {
         return Ok(BTreeSet::new());
     }
+    let used_tags = knowledge_model::used_revision_tag_ids(facts);
     let mut by_name: BTreeMap<String, BTreeSet<Id>> = BTreeMap::new();
     for (id, handle) in find!(
         (id: Id, handle: schema::TextHandle),
         pattern!(facts, [{ ?id @ metadata::name: ?handle }])
     ) {
-        if !knowledge_model::is_tag_entity(facts, id, handle) {
+        if !knowledge_model::is_tag_entity_in_used(&used_tags, id, handle) {
             continue;
         }
         by_name
@@ -2017,6 +2050,7 @@ fn cmd_list(
             });
         }
         let mut report = String::new();
+        let mut tag_names_cache = HashMap::new();
         for entry in entries {
             if !wanted.is_empty()
                 && !entry
@@ -2068,7 +2102,7 @@ fn cmd_list(
                     "  {:x}  {}{}",
                     head.id,
                     revision_title(&view.reader, head)?,
-                    format_tags(&view.facts, &view.reader, &head.tags)?
+                    format_tags_cached(&view.facts, &view.reader, &head.tags, &mut tag_names_cache)?
                 )
                 .unwrap();
             }
@@ -2124,20 +2158,14 @@ fn cmd_history(storage: KnowledgeStorage<'_>, id: String) -> Result<String> {
 
 fn cmd_tag_list(storage: KnowledgeStorage<'_>, out: &mut Out<'_>) -> Result<()> {
     let rows = storage.view(|view| {
-        let mut counts = HashMap::new();
-        for id in knowledge_model::revision_ids(&view.facts) {
-            for revision in knowledge_model::revision_records(&view.facts, id) {
-                for tag in &revision.tags {
-                    *counts.entry(*tag).or_insert(0usize) += 1;
-                }
-            }
-        }
+        let counts = knowledge_model::revision_tag_counts(&view.facts);
+        let used_tags = knowledge_model::used_revision_tag_ids(&view.facts);
         let mut rows = Vec::new();
         for (id, handle) in find!(
             (id: Id, handle: schema::TextHandle),
             pattern!(&view.facts, [{ ?id @ metadata::name: ?handle }])
         ) {
-            if !knowledge_model::is_tag_entity(&view.facts, id, handle) {
+            if !knowledge_model::is_tag_entity_in_used(&used_tags, id, handle) {
                 continue;
             }
             rows.push((

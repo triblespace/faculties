@@ -332,6 +332,49 @@ fn query_authorships<P: TriblePattern>(space: &P, revision: Id) -> Vec<Authorshi
     records
 }
 
+/// Count tag occurrences across every typed revision interpretation in `space`,
+/// matching `revision_ids` + `revision_records` multiplicity without scanning
+/// authorship, supersession, or timestamp facts.
+pub fn revision_tag_counts<P: TriblePattern>(space: &P) -> std::collections::HashMap<Id, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for id in revision_ids(space) {
+        let title_content_len = find!(
+            (title: TextHandle, content: TextHandle),
+            pattern!(space, [{ id @ attrs::title: ?title, attrs::content: ?content }])
+        )
+        .collect::<BTreeSet<_>>()
+        .len();
+        if title_content_len == 0 {
+            continue;
+        }
+        let native = exists!(
+            (),
+            pattern!(space, [{ id @ metadata::tag: &KIND_REVISION }])
+        );
+        let legacy = exists!(
+            (),
+            pattern!(space, [{ id @ metadata::tag: &KIND_VERSION_ID }])
+        );
+        let mut multiplicity = 0usize;
+        if native {
+            multiplicity += title_content_len * id_values(space, id, &attrs::author).len();
+        }
+        if legacy {
+            multiplicity += title_content_len;
+        }
+        if multiplicity == 0 {
+            continue;
+        }
+        let mut tags = id_values(space, id, &metadata::tag);
+        tags.remove(&KIND_REVISION);
+        tags.remove(&KIND_VERSION_ID);
+        for tag in tags {
+            *counts.entry(tag).or_insert(0usize) += multiplicity;
+        }
+    }
+    counts
+}
+
 /// Project every typed interpretation of one Knowledge revision directly from a
 /// query substrate.
 ///
@@ -486,14 +529,63 @@ pub fn entry<P: TriblePattern>(space: &P, latest: &LatestIndex, seed: Id) -> Opt
     })
 }
 
+fn entry_with_known_revisions<P: TriblePattern>(
+    space: &P,
+    latest: &LatestIndex,
+    known_revisions: &BTreeSet<Id>,
+    seed: Id,
+) -> Option<EntryRecord> {
+    if !known_revisions.contains(&seed) {
+        return None;
+    }
+    let mut members = BTreeSet::from([seed]);
+    let mut pending = vec![seed];
+    while let Some(current) = pending.pop() {
+        let predecessors = find!(
+            id: Id,
+            pattern!(space, [{ current @ metadata::supersedes: ?id }])
+        );
+        let successors = find!(
+            id: Id,
+            pattern!(space, [{ ?id @ metadata::supersedes: &current }])
+        );
+        for adjacent in predecessors
+            .chain(successors)
+            .filter(|id| known_revisions.contains(id))
+        {
+            if members.insert(adjacent) {
+                pending.push(adjacent);
+            }
+        }
+    }
+    let roots = members
+        .iter()
+        .copied()
+        .filter(|id| id_values(space, *id, &metadata::supersedes).is_disjoint(&members))
+        .collect();
+    let members: Vec<Id> = members.into_iter().collect();
+    let frontier =
+        find!(id: Id, and!(latest.has(id), SortedSlice::new_unchecked(&members).has(id)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .flat_map(|id| revision_records(space, id))
+            .collect();
+    Some(EntryRecord {
+        roots,
+        members,
+        frontier,
+    })
+}
+
 /// Every connected Knowledge entry, discovered from typed revision rows and
 /// projected independently. This is intended only for commands whose answer
 /// genuinely ranges over the whole Knowledge (list, search, audits, export).
 pub fn entries<P: TriblePattern>(space: &P, latest: &LatestIndex) -> Vec<EntryRecord> {
-    let mut remaining = revision_ids(space);
+    let known_revisions = revision_ids(space);
+    let mut remaining = known_revisions.clone();
     let mut entries = Vec::new();
     while let Some(seed) = remaining.pop_first() {
-        if let Some(entry) = entry(space, latest, seed) {
+        if let Some(entry) = entry_with_known_revisions(space, latest, &known_revisions, seed) {
             for member in &entry.members {
                 remaining.remove(member);
             }
@@ -614,6 +706,39 @@ pub fn intrinsic_tag_id(handle: TextHandle) -> Id {
 /// Recognizes built-in [`TAG_SPECS`] entries, intrinsic tag entities
 /// (`entity! { metadata::name: handle }`), and legacy non-intrinsic tag IDs
 /// already attached to a Knowledge revision.
+/// Every non-kind tag entity ID attached to any Knowledge revision (`KIND_REVISION`
+/// or `KIND_VERSION_ID`). Precomputing this small set once avoids per-entity
+/// `exists!(pattern!(...))` scans when filtering `metadata::name` on unified workspaces.
+pub fn used_revision_tag_ids<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
+    let mut tags = BTreeSet::new();
+    for tag in find!(
+        tag: Id,
+        pattern!(facts, [{ _?rev @ metadata::tag: &KIND_REVISION, metadata::tag: ?tag }])
+    ) {
+        tags.insert(tag);
+    }
+    for tag in find!(
+        tag: Id,
+        pattern!(facts, [{ _?rev @ metadata::tag: &KIND_VERSION_ID, metadata::tag: ?tag }])
+    ) {
+        tags.insert(tag);
+    }
+    tags.remove(&KIND_REVISION);
+    tags.remove(&KIND_VERSION_ID);
+    tags
+}
+
+/// Equivalent to [`is_tag_entity`] using a precomputed [`used_revision_tag_ids`] set.
+pub fn is_tag_entity_in_used(used_tags: &BTreeSet<Id>, id: Id, handle: TextHandle) -> bool {
+    if TAG_SPECS.iter().any(|(spec_id, _)| *spec_id == id) || id == intrinsic_tag_id(handle) {
+        return true;
+    }
+    if id == KIND_REVISION || id == KIND_VERSION_ID {
+        return false;
+    }
+    used_tags.contains(&id)
+}
+
 pub fn is_tag_entity<P: TriblePattern>(facts: &P, id: Id, handle: TextHandle) -> bool {
     if TAG_SPECS.iter().any(|(spec_id, _)| *spec_id == id) || id == intrinsic_tag_id(handle) {
         return true;
@@ -990,11 +1115,12 @@ impl FrontierModel {
         for (id, _) in TAG_SPECS {
             kinds.insert(id, OtherKind::Tag);
         }
+        let used_tags = used_revision_tag_ids(facts);
         for (id, handle) in find!(
             (id: Id, handle: TextHandle),
             pattern!(facts, [{ ?id @ metadata::name: ?handle }])
         ) {
-            if is_tag_entity(facts, id, handle) {
+            if is_tag_entity_in_used(&used_tags, id, handle) {
                 kinds.insert(id, OtherKind::Tag);
             }
         }
@@ -2858,4 +2984,67 @@ mod tests {
         pile.close().unwrap();
     }
 
+    #[test]
+    fn used_tag_precompute_and_counts_match_per_entity_queries_with_foreign_names() {
+        let mut facts = TribleSet::new();
+        let author = ufoid();
+        let title_h: TextHandle = "Title".to_owned().to_blob().get_handle();
+        let body_h: TextHandle = "Body".to_owned().to_blob().get_handle();
+        let legacy_tag = ufoid();
+        let legacy_tag_name: TextHandle = "legacy-custom".to_owned().to_blob().get_handle();
+        let intrinsic_name: TextHandle = "fresh-tag".to_owned().to_blob().get_handle();
+        let intrinsic_id = intrinsic_tag_id(intrinsic_name);
+        let foreign_id = ufoid();
+        let foreign_name: TextHandle = "foreign-code-symbol".to_owned().to_blob().get_handle();
+        let rev1 = ufoid();
+        let rev2 = ufoid();
+        let author2 = ufoid();
+
+        facts += entity! { ExclusiveId::force_ref(&legacy_tag) @ metadata::name: legacy_tag_name };
+        facts += entity! { metadata::name: intrinsic_name };
+        facts += entity! { ExclusiveId::force_ref(&foreign_id) @ metadata::name: foreign_name };
+        facts += entity! { ExclusiveId::force_ref(&KIND_REVISION) @ metadata::name: "rev-kind".to_owned().to_blob().get_handle() };
+        facts += entity! { ExclusiveId::force_ref(&rev1) @
+            metadata::tag: &KIND_REVISION,
+            metadata::tag: &legacy_tag,
+            metadata::tag: &intrinsic_id,
+            attrs::title: title_h,
+            attrs::content: body_h,
+            attrs::author: &author,
+            attrs::author: &author2,
+        };
+        facts += entity! { ExclusiveId::force_ref(&rev2) @
+            metadata::tag: &KIND_VERSION_ID,
+            metadata::tag: &legacy_tag,
+            attrs::title: title_h,
+            attrs::content: body_h,
+        };
+
+        let used = used_revision_tag_ids(&facts);
+        for (id, handle) in find!(
+            (id: Id, handle: TextHandle),
+            pattern!(&facts, [{ ?id @ metadata::name: ?handle }])
+        ) {
+            assert_eq!(
+                is_tag_entity_in_used(&used, id, handle),
+                is_tag_entity(&facts, id, handle),
+                "mismatch for entity {id:x}"
+            );
+        }
+        assert!(is_tag_entity_in_used(&used, *legacy_tag, legacy_tag_name));
+        assert!(is_tag_entity_in_used(&used, intrinsic_id, intrinsic_name));
+        assert!(!is_tag_entity_in_used(&used, *foreign_id, foreign_name));
+
+        let mut expected = std::collections::HashMap::new();
+        for id in revision_ids(&facts) {
+            for rec in revision_records(&facts, id) {
+                for tag in &rec.tags {
+                    *expected.entry(*tag).or_insert(0usize) += 1;
+                }
+            }
+        }
+        assert_eq!(revision_tag_counts(&facts), expected);
+        assert_eq!(expected.get(&*legacy_tag), Some(&3));
+        assert_eq!(expected.get(&intrinsic_id), Some(&2));
+    }
 }

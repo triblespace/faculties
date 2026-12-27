@@ -825,10 +825,17 @@ fn recollection_class_observations<P: TriblePattern>(
     raw_spans: &[(i128, i128, Id)],
     classes: &[Vec<usize>],
 ) -> (Vec<i128>, usize) {
+    let mut raw_ids: Vec<Id> = raw_spans.iter().map(|&(_, _, id)| id).collect();
+    raw_ids.sort_unstable();
+    raw_ids.dedup();
+    let raw_id_set = triblespace::core::query::sortedsliceconstraint::SortedSlice::new_unchecked(&raw_ids);
     let mut first_by_id: HashMap<Id, i128> = HashMap::new();
     for (id, observed) in find!(
         (id: Id, observed: Inline<NsTAIInterval>),
-        pattern!(space, [{ ?id @ metadata::created_at: ?observed }])
+        and!(
+            raw_id_set.has(id),
+            pattern!(space, [{ ?id @ metadata::created_at: ?observed }])
+        )
     ) {
         let observed = interval_key(observed);
         first_by_id
