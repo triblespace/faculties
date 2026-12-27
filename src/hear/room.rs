@@ -1962,6 +1962,111 @@ pub mod silero_room {
     };
     use std::collections::VecDeque;
 
+    /// Strictly causal, bounded pre-gain for the samples shown to Silero.
+    ///
+    /// [`SileroRoomSegmenter`] always retains the original PCM in its ring, so
+    /// downstream transcription and speaker encoding never see this transform.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct CausalRoomAgcConfig {
+        pub max_gain_db: f32,
+        pub target_rms_dbfs: f32,
+        pub noise_gate_dbfs: f32,
+        pub attack_ms: f32,
+        pub release_ms: f32,
+        pub limiter: f32,
+    }
+
+    impl Default for CausalRoomAgcConfig {
+        fn default() -> Self {
+            Self {
+                max_gain_db: 24.0,
+                target_rms_dbfs: -24.0,
+                noise_gate_dbfs: -64.0,
+                attack_ms: 100.0,
+                release_ms: 4_000.0,
+                limiter: 0.95,
+            }
+        }
+    }
+
+    impl CausalRoomAgcConfig {
+        fn validate(self) -> Result<Self> {
+            anyhow::ensure!(
+                self.max_gain_db.is_finite() && (0.0..=48.0).contains(&self.max_gain_db),
+                "max_gain_db must be finite and inside [0, 48]"
+            );
+            anyhow::ensure!(
+                self.target_rms_dbfs.is_finite() && self.target_rms_dbfs <= 0.0,
+                "target_rms_dbfs must be finite and nonpositive"
+            );
+            anyhow::ensure!(
+                self.noise_gate_dbfs.is_finite() && self.noise_gate_dbfs <= 0.0,
+                "noise_gate_dbfs must be finite and nonpositive"
+            );
+            anyhow::ensure!(
+                self.attack_ms.is_finite() && self.attack_ms > 0.0,
+                "attack_ms must be finite and positive"
+            );
+            anyhow::ensure!(
+                self.release_ms.is_finite() && self.release_ms > 0.0,
+                "release_ms must be finite and positive"
+            );
+            anyhow::ensure!(
+                self.limiter.is_finite() && self.limiter > 0.0 && self.limiter <= 1.0,
+                "limiter must be finite and inside (0, 1]"
+            );
+            Ok(self)
+        }
+    }
+
+    struct CausalRoomAgc {
+        config: CausalRoomAgcConfig,
+        envelope: f32,
+    }
+
+    impl CausalRoomAgc {
+        fn new(config: CausalRoomAgcConfig) -> Result<Self> {
+            Ok(Self {
+                config: config.validate()?,
+                envelope: 0.0,
+            })
+        }
+
+        fn reset(&mut self) {
+            self.envelope = 0.0;
+        }
+
+        fn process_512(&mut self, frame: &mut [f32; CHUNK_SAMPLES]) {
+            let rms = (frame.iter().map(|sample| sample * sample).sum::<f32>()
+                / CHUNK_SAMPLES as f32)
+                .sqrt();
+            let gate = 10.0f32.powf(self.config.noise_gate_dbfs / 20.0);
+            let chunk_ms = CHUNK_SAMPLES as f32 * 1_000.0 / SAMPLE_RATE as f32;
+            if rms <= gate {
+                self.envelope *= (-chunk_ms / self.config.release_ms).exp();
+                return;
+            }
+            let tau_ms = if rms > self.envelope {
+                self.config.attack_ms
+            } else {
+                self.config.release_ms
+            };
+            let alpha = (-chunk_ms / tau_ms).exp();
+            self.envelope = if self.envelope == 0.0 {
+                rms
+            } else {
+                alpha * self.envelope + (1.0 - alpha) * rms
+            };
+            let target = 10.0f32.powf(self.config.target_rms_dbfs / 20.0);
+            let max_gain = 10.0f32.powf(self.config.max_gain_db / 20.0);
+            let gain = (target / self.envelope.max(1.0e-9)).clamp(1.0, max_gain);
+            let limit = self.config.limiter;
+            for sample in frame {
+                *sample = limit * ((*sample * gain) / limit).tanh();
+            }
+        }
+    }
+
     pub struct SileroRoomSegmenter<B: mary::models::campplus::Backend> {
         vad: SileroVad<B>,
         state: SileroVadState<B>,
@@ -1971,6 +2076,7 @@ pub mod silero_room {
         ring_start_sample: u64,
         ring_cap_samples: usize,
         in_speech: bool,
+        agc: Option<CausalRoomAgc>,
     }
 
     impl<B: mary::models::campplus::Backend> SileroRoomSegmenter<B> {
@@ -1994,7 +2100,15 @@ pub mod silero_room {
                 ring_start_sample: 0,
                 ring_cap_samples: ring_cap_samples.max(CHUNK_SAMPLES * 4),
                 in_speech: false,
+                agc: None,
             })
+        }
+
+        /// Apply bounded causal pre-gain only to the 512-sample frames passed
+        /// into Silero. The raw samples retained for emitted segments are unchanged.
+        pub fn with_agc(mut self, config: CausalRoomAgcConfig) -> Result<Self> {
+            self.agc = Some(CausalRoomAgc::new(config)?);
+            Ok(self)
         }
 
         pub fn reset(&mut self) {
@@ -2004,6 +2118,9 @@ pub mod silero_room {
             self.ring_16k.clear();
             self.ring_start_sample = 0;
             self.in_speech = false;
+            if let Some(agc) = &mut self.agc {
+                agc.reset();
+            }
         }
 
         /// Feed 16 kHz mono PCM directly (used both internally after 24k->16k
@@ -2020,7 +2137,11 @@ pub mod silero_room {
                     *slot = self.pending_16k.pop_front().expect("chunk len checked");
                 }
                 self.push_ring(&chunk);
-                let prob = self.vad.step_512(&mut self.state, &chunk)?;
+                let mut vad_chunk = chunk;
+                if let Some(agc) = &mut self.agc {
+                    agc.process_512(&mut vad_chunk);
+                }
+                let prob = self.vad.step_512(&mut self.state, &vad_chunk)?;
                 if prob >= self.segmenter.config().prob_on {
                     self.in_speech = true;
                 }
@@ -2087,7 +2208,11 @@ pub mod silero_room {
                     *slot = self.pending_16k.pop_front().expect("pending len checked");
                 }
                 self.push_ring(&padded[..rem]);
-                let prob = self.vad.step_512(&mut self.state, &padded)?;
+                let mut vad_chunk = padded;
+                if let Some(agc) = &mut self.agc {
+                    agc.process_512(&mut vad_chunk);
+                }
+                let prob = self.vad.step_512(&mut self.state, &vad_chunk)?;
                 if let Some(seg) = self.segmenter.step(prob)? {
                     self.in_speech = false;
                     if let Some(emitted) = self.slice_segment(seg) {
@@ -2104,10 +2229,69 @@ pub mod silero_room {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn rms(samples: &[f32]) -> f32 {
+            (samples.iter().map(|sample| sample * sample).sum::<f32>()
+                / samples.len() as f32)
+                .sqrt()
+        }
+
+        #[test]
+        fn causal_agc_bypasses_frames_below_its_noise_gate() {
+            let mut agc = CausalRoomAgc::new(CausalRoomAgcConfig::default()).unwrap();
+            let mut frame = [0.0003; CHUNK_SAMPLES];
+            let original = frame;
+            agc.process_512(&mut frame);
+            assert_eq!(frame, original);
+        }
+
+        #[test]
+        fn causal_agc_amplifies_low_speech_without_touching_the_source_copy() {
+            let mut agc = CausalRoomAgc::new(CausalRoomAgcConfig::default()).unwrap();
+            let source = std::array::from_fn::<_, CHUNK_SAMPLES, _>(|index| {
+                if index % 2 == 0 { 0.003 } else { -0.003 }
+            });
+            let mut vad_frame = source;
+            agc.process_512(&mut vad_frame);
+            assert!((rms(&source) - 0.003).abs() < 1.0e-8);
+            assert!(rms(&vad_frame) > 0.03);
+            assert!(rms(&vad_frame) < 0.06);
+        }
+
+        #[test]
+        fn causal_agc_releases_envelope_during_below_gate_silence() {
+            let mut agc = CausalRoomAgc::new(CausalRoomAgcConfig::default()).unwrap();
+            let mut loud = [0.2f32; CHUNK_SAMPLES];
+            agc.process_512(&mut loud);
+            let after_loud = agc.envelope;
+            assert!(after_loud > 0.15);
+
+            // 10 seconds of silence below -64 dBFS must decay the envelope
+            // without modifying below-gate samples.
+            for _ in 0..312 {
+                let mut quiet = [0.0002f32; CHUNK_SAMPLES];
+                let original = quiet;
+                agc.process_512(&mut quiet);
+                assert_eq!(quiet, original);
+            }
+            assert!(agc.envelope < after_loud * 0.15);
+
+            let mut soft_speech = std::array::from_fn::<_, CHUNK_SAMPLES, _>(|i| {
+                if i % 2 == 0 { 0.003 } else { -0.003 }
+            });
+            agc.process_512(&mut soft_speech);
+            // Envelope decayed from 0.2 to ~0.0165 over 10 s silence, lifting 0.003 RMS > 3.5x.
+            assert!(rms(&soft_speech) > 0.010);
+        }
+    }
 }
 
 #[cfg(feature = "discord-hearing")]
-pub use silero_room::SileroRoomSegmenter;
+pub use silero_room::{CausalRoomAgcConfig, SileroRoomSegmenter};
 
 #[cfg(test)]
 mod tests {
