@@ -137,11 +137,19 @@ pub(crate) fn prepare_and_read_complete(
     let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
     match stored_canonical_facts_complete(&reader, root) {
         Ok(facts) => Ok(facts),
-        Err(error)
-            if error
+        Err(error) => {
+            let Some(incomplete) = error
                 .chain()
-                .any(|cause| cause.is::<IncompleteAttachedRead>()) =>
-        {
+                .find_map(|cause| cause.downcast_ref::<IncompleteAttachedRead>())
+            else {
+                return Err(error);
+            };
+            let _ = writer.acquire_unread_foundations(
+                runtime,
+                &incomplete.unread,
+                16,
+                std::time::Duration::from_secs(5),
+            )?;
             let _ = writer.prepare_fact_indexes(
                 root,
                 triblespace::core::budget::Budget::SourceBytes(RULES_INSTALL_PREPARE_SOURCE_BYTES),
@@ -150,7 +158,6 @@ pub(crate) fn prepare_and_read_complete(
             let reader = AcquiringReader::new(writer.store().snapshot()?, runtime.clone());
             stored_canonical_facts_complete(&reader, root)
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -1198,5 +1205,161 @@ rule @r_dyn {{
             .unwrap_err()
             .to_string();
         assert!(err.contains("forked reading"), "{err}");
+    }
+
+    #[test]
+    fn prepare_and_read_complete_acquires_remote_foundation_and_fails_closed_when_absent() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+        use triblespace::core::blob::encodings::UnknownBlob;
+        use triblespace::core::blob::Blob;
+        use triblespace::core::collection::{empty_metadata_handle, KeyedCommit};
+        use triblespace::core::inline::Inline;
+        use triblespace::core::repo::memoryrepo::MemoryRepo;
+        use triblespace::core::repo::{BlobStorePut, KeyedCommitStore, StorageClose};
+        use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+        use triblespace_net::owner::{OwnerAcquisition, OwnerAnswer};
+
+        type Answer = Pin<Box<dyn Future<Output = OwnerAnswer> + Send>>;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("rules-remote.pile");
+        let key_path = dir.path().join("rules.key");
+        let socket = dir.path().join("run").join("acquire.sock");
+        std::fs::File::create(&pile_path).unwrap();
+        let signer = triblespace::core::signing_key_file::init_typed(
+            &key_path,
+            triblespace::core::signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+        let keyed_handle = signer.public_key().get_handle();
+        let host = crate::storage::NodeKey::Keyed(
+            crate::storage::KeyedNode::new(signer, None).unwrap(),
+        )
+        .id()
+        .host();
+        let opened =
+            triblespace::core::repo::pile::Pile::open_as_keyed(&pile_path, keyed_handle).unwrap();
+        let shared_pile = crate::storage::SharedPile::new(opened);
+        let storage = crate::storage::Storage::shared_from_pile(
+            pile_path.clone(),
+            Some(key_path),
+            shared_pile.clone(),
+            host,
+        )
+        .with_owner_socket(socket.clone());
+
+        let marker = genid();
+        let readable_frag = entity! { &marker @ metadata::name: "remote rule foundation" };
+        let readable_blob: Blob<SimpleArchive> = readable_frag.facts().to_blob();
+        let readable_bytes = readable_blob.bytes.clone();
+        let mut remote_mem = MemoryRepo::default();
+        let readable_handle = remote_mem.put::<SimpleArchive, _>(readable_blob).unwrap();
+
+        let root = storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root = storage.open_collection_write_as(writer.store(), RULES_SCOPE_ID, &node, runtime)?;
+                let crate::storage::NodeKey::Keyed(keyed) = writer.key() else {
+                    anyhow::bail!("expected keyed node");
+                };
+                let (record, pub_blob, sig_blob) = KeyedCommit::sign(
+                    keyed.signer(),
+                    root.handle(),
+                    Inline::new(readable_handle.raw),
+                    empty_metadata_handle(),
+                )?;
+                writer.store().put::<SigningPublicKey, _>(pub_blob)?;
+                writer.store().put::<SigningSignature, _>(sig_blob)?;
+                writer.store().insert_keyed_commit(&record)?;
+                writer.store().flush()?;
+                Ok(root)
+            })
+            .unwrap();
+
+        let requested = Arc::new(std::sync::Mutex::new(Vec::<[u8; 32]>::new()));
+        let owner_pile = shared_pile.clone();
+        let owner_requested = Arc::clone(&requested);
+        let expected_hash = readable_handle.raw;
+        let owner_bytes = readable_bytes.clone();
+        let owner = OwnerAcquisition::serve_at(&pile_path, &socket, move |hash: [u8; 32]| -> Answer {
+            owner_requested.lock().unwrap().push(hash);
+            let answer = if hash == expected_hash {
+                let mut pile = owner_pile.clone();
+                pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(owner_bytes.clone()))
+                    .unwrap();
+                OwnerAnswer::Readable
+            } else {
+                OwnerAnswer::NoProvider {
+                    contacted: vec![[0x88; 32]],
+                }
+            };
+            Box::pin(async move { answer })
+        })
+        .unwrap();
+
+        let found = storage
+            .with_authored(|writer, runtime| {
+                let facts = prepare_and_read_complete(writer, runtime, root)?;
+                let matched = exists!(pattern!(&facts, [{ marker.id @ metadata::name: _?name }]));
+                Ok(matched)
+            })
+            .expect("prepare_and_read_complete must acquire and index remote foundation");
+        assert!(found);
+        assert_eq!(
+            requested
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|h| **h == readable_handle.raw)
+                .count(),
+            1
+        );
+
+        let absent_marker = genid();
+        let absent_frag = entity! { &absent_marker @ metadata::name: "missing rule foundation" };
+        let absent_blob: Blob<SimpleArchive> = absent_frag.facts().to_blob();
+        let absent_handle = remote_mem.put::<SimpleArchive, _>(absent_blob).unwrap();
+        storage
+            .with_authored(|writer, _| {
+                let crate::storage::NodeKey::Keyed(keyed) = writer.key() else {
+                    anyhow::bail!("expected keyed node");
+                };
+                let (record, pub_blob, sig_blob) = KeyedCommit::sign(
+                    keyed.signer(),
+                    root.handle(),
+                    Inline::new(absent_handle.raw),
+                    empty_metadata_handle(),
+                )?;
+                writer.store().put::<SigningPublicKey, _>(pub_blob)?;
+                writer.store().put::<SigningSignature, _>(sig_blob)?;
+                writer.store().insert_keyed_commit(&record)?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = storage
+            .with_authored(|writer, runtime| prepare_and_read_complete(writer, runtime, root))
+            .err().expect("absent remote foundation must still fail closed");
+        assert!(
+            err.chain().any(|c| c.is::<IncompleteAttachedRead>()),
+            "{err:#}"
+        );
+        assert_eq!(
+            requested
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|h| **h == absent_handle.raw)
+                .count(),
+            1
+        );
+
+        drop(owner);
+        storage.close().unwrap();
+        shared_pile.close().unwrap();
     }
 }

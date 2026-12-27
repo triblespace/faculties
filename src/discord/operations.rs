@@ -1836,6 +1836,12 @@ impl DiscordStorage<'_> {
             if complete && take_up && !unread.is_empty() {
                 let budget = triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024);
                 taken_up = Some((|| {
+                    let _ = writer.acquire_unread_foundations(
+                        runtime,
+                        &unread,
+                        16,
+                        std::time::Duration::from_secs(5),
+                    )?;
                     writer.prepare_fact_indexes(collection, budget)?;
                     writer.store().flush()?;
                     Ok(())
@@ -7377,5 +7383,165 @@ mod tests {
             .unwrap();
         assert!(persisted);
         storage.close().unwrap();
+    }
+
+    #[test]
+    fn strict_session_acquires_remote_unresident_foundation_and_fails_closed_when_absent() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+        use triblespace::core::blob::encodings::UnknownBlob;
+        use triblespace::core::blob::Blob;
+        use triblespace::core::collection::{empty_metadata_handle, KeyedCommit};
+        use triblespace::core::repo::memoryrepo::MemoryRepo;
+        use triblespace::core::repo::{BlobStorePut, KeyedCommitStore, StorageClose};
+        use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+        use triblespace_net::owner::{OwnerAcquisition, OwnerAnswer};
+
+        type Answer = Pin<Box<dyn Future<Output = OwnerAnswer> + Send>>;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("discord-remote.pile");
+        let key_path = dir.path().join("discord.key");
+        let socket = dir.path().join("run").join("acquire.sock");
+        std::fs::File::create(&pile_path).unwrap();
+        let signer = triblespace::core::signing_key_file::init_typed(
+            &key_path,
+            triblespace::core::signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+        let keyed_handle = signer.public_key().get_handle();
+        let host = crate::storage::NodeKey::Keyed(
+            crate::storage::KeyedNode::new(signer, None).unwrap(),
+        )
+        .id()
+        .host();
+        let opened =
+            triblespace::core::repo::pile::Pile::open_as_keyed(&pile_path, keyed_handle).unwrap();
+        let shared_pile = crate::storage::SharedPile::new(opened);
+        let storage = crate::storage::Storage::shared_from_pile(
+            pile_path.clone(),
+            Some(key_path.clone()),
+            shared_pile.clone(),
+            host,
+        )
+        .with_owner_socket(socket.clone());
+        let discord = DiscordStorage { storage: &storage };
+
+        let marker_readable = genid();
+        let readable_frag = entity! { &marker_readable @ metadata::name: "remote say commit" };
+        let readable_blob: Blob<SimpleArchive> = readable_frag.facts().to_blob();
+        let readable_bytes = readable_blob.bytes.clone();
+        let mut remote_mem = MemoryRepo::default();
+        let readable_handle = remote_mem.put::<SimpleArchive, _>(readable_blob).unwrap();
+
+        let root = storage
+            .with_authored(|writer, runtime| {
+                let root = discord.open_collection(writer, runtime)?;
+                let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                    anyhow::bail!("expected keyed node");
+                };
+                let (record, pub_blob, sig_blob) = KeyedCommit::sign(
+                    node.signer(),
+                    root.handle(),
+                    Inline::new(readable_handle.raw),
+                    empty_metadata_handle(),
+                )?;
+                writer.store().put::<SigningPublicKey, _>(pub_blob)?;
+                writer.store().put::<SigningSignature, _>(sig_blob)?;
+                writer.store().insert_keyed_commit(&record)?;
+                writer.store().flush()?;
+                Ok(root)
+            })
+            .unwrap();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let owner_pile = shared_pile.clone();
+        let owner_requests = Arc::clone(&requests);
+        let expected_hash = readable_handle.raw;
+        let owner_bytes = readable_bytes.clone();
+        let owner = OwnerAcquisition::serve_at(&pile_path, &socket, move |hash: [u8; 32]| -> Answer {
+            owner_requests.fetch_add(1, Ordering::SeqCst);
+            let answer = if hash == expected_hash {
+                let mut pile = owner_pile.clone();
+                pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(owner_bytes.clone()))
+                    .unwrap();
+                OwnerAnswer::Readable
+            } else {
+                OwnerAnswer::NoProvider {
+                    contacted: vec![[0x77; 32]],
+                }
+            };
+            Box::pin(async move { answer })
+        })
+        .unwrap();
+
+        // Read-only strict session (take_up = false) must fail closed without acquiring.
+        let stored_err = discord
+            .with_session_stored(|_| Ok(()))
+            .expect_err("stored strict session must fail closed on unresident remote foundation");
+        assert!(
+            stored_err
+                .chain()
+                .any(|c| c.is::<crate::storage::IncompleteAttachedRead>()),
+            "{stored_err:#}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // Owning strict session (take_up = true) acquires the missing remote blob and indexes it.
+        let found = discord
+            .with_session(|session| {
+                assert!(session.unread.is_empty());
+                Ok(exists!(pattern!(&session.facts, [{ marker_readable.id @ metadata::name: _?name }])))
+            })
+            .expect("strict session must acquire and index remote foundation via owner socket");
+        assert!(found);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Now insert a second remote commit whose payload has no provider: must still fail closed.
+        let marker_absent = genid();
+        let absent_frag = entity! { &marker_absent @ metadata::name: "unreachably absent" };
+        let absent_blob: Blob<SimpleArchive> = absent_frag.facts().to_blob();
+        let absent_handle = remote_mem.put::<SimpleArchive, _>(absent_blob).unwrap();
+        storage
+            .with_authored(|writer, _| {
+                let crate::storage::NodeKey::Keyed(node) = writer.key() else {
+                    anyhow::bail!("expected keyed node");
+                };
+                let (record, pub_blob, sig_blob) = KeyedCommit::sign(
+                    node.signer(),
+                    root.handle(),
+                    Inline::new(absent_handle.raw),
+                    empty_metadata_handle(),
+                )?;
+                writer.store().put::<SigningPublicKey, _>(pub_blob)?;
+                writer.store().put::<SigningSignature, _>(sig_blob)?;
+                writer.store().insert_keyed_commit(&record)?;
+                writer.store().flush()?;
+                Ok(())
+            })
+            .unwrap();
+
+        let absent_err = discord
+            .with_session(|_| Ok(()))
+            .expect_err("missing remote foundation with no provider must still fail closed");
+        assert!(
+            absent_err
+                .chain()
+                .any(|c| c.is::<crate::storage::IncompleteAttachedRead>()),
+            "{absent_err:#}"
+        );
+        assert!(
+            absent_err.to_string().contains(&hex::encode(absent_handle.raw))
+                || format!("{absent_err:#}").contains(&hex::encode(absent_handle.raw)),
+            "{absent_err:#}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        drop(owner);
+        storage.close().unwrap();
+        shared_pile.close().unwrap();
     }
 }

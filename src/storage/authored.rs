@@ -692,6 +692,69 @@ impl Authored<'_> {
         Ok(progress)
     }
 
+    /// Boundedly ask the pile's owner acquisition socket for a small batch of
+    /// missing remote foundation payload blobs (`unread`) before a
+    /// resident-only [`Self::prepare_fact_indexes`] pass.
+    ///
+    /// Returns the number of missing foundations newly acquired locally. Does
+    /// nothing and returns `Ok(0)` when the store does not acquire remotely,
+    /// `unread` is empty, `unread` is too large for an inline burst, more than
+    /// `max_foundations` payloads are non-resident, or every listed foundation
+    /// is already resident.
+    pub fn acquire_unread_foundations(
+        &mut self,
+        runtime: &std::sync::Arc<tokio::runtime::Runtime>,
+        unread: &triblespace::core::collection::Support<SimpleArchive>,
+        max_foundations: usize,
+        timeout: std::time::Duration,
+    ) -> Result<usize> {
+        use triblespace::core::blob::encodings::UnknownBlob;
+        use triblespace::core::inline::encodings::hash::Handle;
+        use triblespace::core::inline::Inline;
+        use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
+        use triblespace::core::repo::BlobStoreList;
+
+        let max_scan = max_foundations.saturating_mul(64);
+        if !self.store.acquires_remotely()
+            || max_foundations == 0
+            || unread.is_empty()
+            || unread.len() > max_scan
+        {
+            return Ok(0);
+        }
+        let snapshot = self.store.snapshot()?;
+        let mut missing: Vec<Inline<Handle<UnknownBlob>>> = Vec::new();
+        for handle in unread.members() {
+            let unknown: Inline<Handle<UnknownBlob>> = Inline::new(handle.raw);
+            if !snapshot.contains_blob(unknown)? {
+                missing.push(unknown);
+                if missing.len() > max_foundations {
+                    return Ok(0);
+                }
+            }
+        }
+        drop(snapshot);
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut acquired = 0usize;
+        for handle in missing {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if let Ok(Ok(Some(_))) = runtime.block_on(async {
+                tokio::time::timeout(remaining, self.store.acquire(handle)).await
+            }) {
+                acquired += 1;
+            }
+        }
+        Ok(acquired)
+    }
+
     /// Explicitly advance the canonical Succinct and Rank9 fact indexes for
     /// `source` with one bounded, resident-only durable pass.
     pub fn prepare_fact_indexes(
