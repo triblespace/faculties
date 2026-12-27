@@ -1005,13 +1005,17 @@ fn speaker_matches_floor(
         if cand.is_overlap() || target.is_overlap() {
             return false;
         }
-        if target.same_speaker_as(cand) {
+        if !matches!(target, RoomSpeakerLabel::Unattributed { .. })
+            && !matches!(cand, RoomSpeakerLabel::Unattributed { .. })
+            && target.same_speaker_as(cand)
+        {
             return true;
         }
-        // Only anonymous Guest clusters may fall back to seat-bearing matching
-        // across split guest IDs; distinct Known people never match by angle.
-        if matches!(target, RoomSpeakerLabel::Guest { .. })
-            && matches!(cand, RoomSpeakerLabel::Guest { .. })
+        // Anonymous Guest or Unattributed utterances may fall back to seat-bearing
+        // matching across split IDs; distinct Known people never match by angle,
+        // and two bearing-less Unattributed turns never hijack follow-up.
+        if !matches!(target, RoomSpeakerLabel::Known { .. })
+            && !matches!(cand, RoomSpeakerLabel::Known { .. })
         {
             if let (Some(tb), Some(cb)) = (target_bearing, utt.bearing) {
                 return (tb.angle_radians - cb.angle_radians).abs() <= bearing_tol_rad;
@@ -1828,6 +1832,44 @@ pub mod campplus_room {
             })
         }
 
+        /// Match an utterance against enrolled Voice profiles or existing anonymous
+        /// guests without mutating prototypes or creating a new guest cluster.
+        pub fn match_existing(
+            &self,
+            clip: &Embedding,
+            bearing: Option<AudioBearing>,
+        ) -> Result<Option<RoomSpeakerLabel>> {
+            let bank = self.voice.load_campplus_bank()?;
+            for note in bank.notes {
+                eprintln!("[hear::room] {note}");
+            }
+            if let Some((person, score, margin)) = bank.value.identify(clip) {
+                let label =
+                    crate::relations::Relations::with_storage(self.voice.storage_handle().clone())
+                        .label(person)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("{person:x}")[..8].to_owned());
+                return Ok(Some(RoomSpeakerLabel::Known {
+                    person,
+                    label,
+                    score: score.into(),
+                    margin: margin.map(f64::from),
+                }));
+            }
+            match self
+                .guests
+                .match_existing(clip, bearing.map(|b| b.angle_radians))
+            {
+                Some((Speaker::Guest(guest_id), score)) => Ok(Some(RoomSpeakerLabel::Guest {
+                    guest_id,
+                    score,
+                    is_new_guest: false,
+                })),
+                _ => Ok(None),
+            }
+        }
+
         /// Publish the exact cluster center before dropping the anonymous label.
         /// Only Voice owns known identities, so retirement takes effect immediately.
         pub fn promote_guest_to_person(
@@ -1865,6 +1907,8 @@ pub mod campplus_room {
         encoder: C,
         engine: CampPlusRoomDiarizerEngine,
         overlap: Option<Box<dyn super::RoomOverlapGate>>,
+        skip_empty_transcript_diarization: bool,
+        min_guest_enroll_dur_s: f32,
     }
 
     impl<E, C> CampPlusRoomBackend<E, C> {
@@ -1874,6 +1918,8 @@ pub mod campplus_room {
                 encoder,
                 engine,
                 overlap: None,
+                skip_empty_transcript_diarization: true,
+                min_guest_enroll_dur_s: 0.0,
             }
         }
 
@@ -1884,6 +1930,26 @@ pub mod campplus_room {
         ) -> Self {
             self.overlap = Some(Box::new(detector));
             self
+        }
+
+        /// Control whether utterances whose ASR transcript is empty skip CAM++
+        /// encoding and guest creation when `ears` is attached (default: `true`).
+        pub fn with_skip_empty_transcript_diarization(mut self, skip: bool) -> Self {
+            self.skip_empty_transcript_diarization = skip;
+            self
+        }
+
+        /// Require at least `secs` seconds of 16 kHz audio before minting a new
+        /// anonymous guest cluster or mutating an existing guest prototype.
+        /// Shorter utterances still match existing Known/Guest speakers read-only,
+        /// falling back to `Unattributed` while preserving their transcript.
+        pub fn with_min_guest_enroll_dur_s(mut self, secs: f32) -> Result<Self> {
+            ensure!(
+                secs.is_finite() && secs >= 0.0,
+                "min_guest_enroll_dur_s must be finite and nonnegative"
+            );
+            self.min_guest_enroll_dur_s = secs;
+            Ok(self)
         }
 
         pub fn engine_mut(&mut self) -> &mut CampPlusRoomDiarizerEngine {
@@ -1900,6 +1966,23 @@ pub mod campplus_room {
             bearing: Option<AudioBearing>,
         ) -> Result<RoomUtteranceAnalysis> {
             ensure!(!pcm_16k.is_empty(), "room utterance PCM cannot be empty");
+            let dur_s = pcm_16k.len() as f32 / super::HEAR_RATE as f32;
+            let assign_speaker = |encoder: &CampPlus<B>,
+                                  engine: &mut CampPlusRoomDiarizerEngine,
+                                  min_enroll_s: f32|
+             -> Result<RoomSpeakerLabel> {
+                let clip = encoder.encode_pcm(pcm_16k)?;
+                if min_enroll_s > 0.0 && dur_s < min_enroll_s {
+                    Ok(engine.match_existing(&clip, bearing)?.unwrap_or_else(|| {
+                        RoomSpeakerLabel::Unattributed {
+                            reason: "short utterance".to_owned(),
+                        }
+                    }))
+                } else {
+                    engine.assign(&clip, bearing)
+                }
+            };
+
             if let (Some(ears), Some(gate)) = (&self.ears, &self.overlap) {
                 let (text, pf) =
                     super::voxtral_room::transcribe_with_prosody(ears.borrow(), pcm_16k);
@@ -1912,8 +1995,17 @@ pub mod campplus_room {
                         sub_turns: Vec::new(),
                     });
                 }
-                let clip = self.encoder.encode_pcm(pcm_16k)?;
-                let speaker = self.engine.assign(&clip, bearing)?;
+                if self.skip_empty_transcript_diarization && text.trim().is_empty() {
+                    return Ok(RoomUtteranceAnalysis {
+                        text,
+                        speaker: RoomSpeakerLabel::Unattributed {
+                            reason: "empty transcript".to_owned(),
+                        },
+                        sub_turns: Vec::new(),
+                    });
+                }
+                let speaker =
+                    assign_speaker(&self.encoder, &mut self.engine, self.min_guest_enroll_dur_s)?;
                 return Ok(RoomUtteranceAnalysis {
                     text,
                     speaker,
@@ -1921,8 +2013,6 @@ pub mod campplus_room {
                 });
             }
 
-            let clip = self.encoder.encode_pcm(pcm_16k)?;
-            let speaker = self.engine.assign(&clip, bearing)?;
             let mut text = String::new();
             if let Some(ears) = &self.ears {
                 let mut remaining = pcm_16k;
@@ -1934,9 +2024,21 @@ pub mod campplus_room {
                     text.push_str(&stream.finish());
                     remaining = &remaining[count..];
                 }
+                text = text.trim().to_owned();
+                if self.skip_empty_transcript_diarization && text.is_empty() {
+                    return Ok(RoomUtteranceAnalysis {
+                        text,
+                        speaker: RoomSpeakerLabel::Unattributed {
+                            reason: "empty transcript".to_owned(),
+                        },
+                        sub_turns: Vec::new(),
+                    });
+                }
             }
+            let speaker =
+                assign_speaker(&self.encoder, &mut self.engine, self.min_guest_enroll_dur_s)?;
             Ok(RoomUtteranceAnalysis {
-                text: text.trim().to_owned(),
+                text,
                 speaker,
                 sub_turns: Vec::new(),
             })
@@ -2911,6 +3013,37 @@ mod tests {
     }
 
     #[test]
+    fn unattributed_short_turn_wakes_on_name_and_requires_bearing_for_followup() {
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Klara".to_owned()];
+        cfg.follow_up_window_s = 10.0;
+        let mut collector = RoomTableCollector::new(cfg).unwrap();
+
+        let unknown = RoomSpeakerLabel::Unattributed {
+            reason: "short utterance".to_owned(),
+        };
+        let u1 = make_test_utterance(1_000, unknown.clone(), "Klara?", None);
+        assert!(matches!(
+            collector.observe(u1),
+            RoomTableAction::Wake(b) if matches!(b.trigger, RoomWakeTrigger::DirectName { .. })
+        ));
+
+        // Bearing-less Unattributed bystander must NOT hijack follow-up.
+        let u2 = make_test_utterance(3_000, unknown.clone(), "Yeah.", None);
+        assert_eq!(collector.observe(u2), RoomTableAction::NoteOnly);
+
+        // Same chair bearing on an anonymous floor DOES follow up cleanly.
+        let u3 = make_test_utterance(5_000, unknown.clone(), "Klara!", Some(0.7));
+        assert!(matches!(collector.observe(u3), RoomTableAction::Wake(_)));
+
+        let u4 = make_test_utterance(7_000, unknown, "Over here.", Some(0.7));
+        assert!(matches!(
+            collector.observe(u4),
+            RoomTableAction::Wake(b) if matches!(b.trigger, RoomWakeTrigger::FollowUp { .. })
+        ));
+    }
+
+    #[test]
     fn room_listener_propagates_forced_split_and_accepts_custom_segmenter() {
         struct SingleForcedSegmenter {
             emitted: bool,
@@ -3360,6 +3493,32 @@ mod campplus_tests {
         std::fs::File::create(&pile)?;
         initialize_signer(&pile, Some(&key))?;
         Ok(Storage::new(pile, Some(key)))
+    }
+
+    #[test]
+    fn match_existing_identifies_guest_without_minting_new_cluster() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = scratch(&dir)?;
+        let mut room = CampPlusRoomDiarizerEngine::new(storage);
+        let a = clip(1.0);
+        let b = clip(-1.0);
+
+        assert!(room.match_existing(&a, None)?.is_none());
+        assert!(matches!(
+            room.assign(&a, None)?,
+            RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: true, .. }
+        ));
+        assert!(matches!(
+            room.match_existing(&a, None)?,
+            Some(RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: false, .. })
+        ));
+        // Distant clip must return None and leave next guest ID untouched.
+        assert!(room.match_existing(&b, None)?.is_none());
+        assert!(matches!(
+            room.assign(&b, None)?,
+            RoomSpeakerLabel::Guest { guest_id: 2, is_new_guest: true, .. }
+        ));
+        Ok(())
     }
 
     #[test]
