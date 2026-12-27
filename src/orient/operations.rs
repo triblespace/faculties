@@ -1955,7 +1955,16 @@ async fn observe_snapshot_acquiring(
     sources: &OrientSources,
     receipts: bool,
 ) -> Result<OrientObservation> {
-    start_observation(snapshot, sources, receipts, None, None)
+    observe_snapshot_acquiring_seeded(snapshot, sources, receipts, None).await
+}
+
+async fn observe_snapshot_acquiring_seeded(
+    snapshot: FacultySnapshot,
+    sources: &OrientSources,
+    receipts: bool,
+    seed_fact: Option<(CollectionHandle, OrientFact)>,
+) -> Result<OrientObservation> {
+    start_observation(snapshot, sources, receipts, None, None, seed_fact)
         .await
         .context("join frozen Orient input selection")?
 }
@@ -1966,6 +1975,7 @@ fn start_observation(
     receipts: bool,
     previous: Option<PreviousObservation>,
     control: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+    seed_fact: Option<(CollectionHandle, OrientFact)>,
 ) -> tokio::task::JoinHandle<Result<OrientObservation>> {
     #[cfg(test)]
     sources
@@ -2005,6 +2015,20 @@ fn start_observation(
             &'static str,
             triblespace::core::collection::Support<SimpleArchive>,
         )>::new());
+        // Ephemeral per-snapshot deduplication so roles sharing one unified
+        // collection (e.g. `D_private`) attach and materialize its Rank9 view once.
+        let rank9_cache = std::cell::RefCell::new(BTreeMap::<
+            CollectionHandle,
+            (
+                OrientFact,
+                Option<triblespace::core::collection::Support<SimpleArchive>>,
+            ),
+        >::new());
+        if let Some((handle, fact)) = seed_fact {
+            if fact.is_reusable(&snapshot) {
+                rank9_cache.borrow_mut().insert(handle, (fact, None));
+            }
+        }
         // The stage lines are the refresh probe's evidence of which targets a
         // refresh attached again; the acquiring reader must keep emitting them.
         let observe =
@@ -2014,6 +2038,13 @@ fn start_observation(
                 }
                 if let Some(prev) = previous.filter(|prev| prev.is_reusable(&snapshot)) {
                     return Ok((prev, true));
+                }
+                let key = source.rank9.handle();
+                if let Some((cached, missing)) = rank9_cache.borrow().get(&key) {
+                    if let Some(missing) = missing {
+                        unread.borrow_mut().push((source.label, missing.clone()));
+                    }
+                    return Ok((cached.clone(), false));
                 }
                 #[cfg(test)]
                 refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2025,17 +2056,21 @@ fn start_observation(
                 })?
                 .into_parts();
                 let has_unread = !missing.is_empty();
-                if has_unread {
-                    unread.borrow_mut().push((source.label, missing));
-                }
-                Ok((
-                    OrientFact {
-                        collection: collection.into_frozen(),
-                        view,
-                        has_unread,
-                    },
-                    false,
-                ))
+                let missing_opt = if has_unread {
+                    unread.borrow_mut().push((source.label, missing.clone()));
+                    Some(missing)
+                } else {
+                    None
+                };
+                let fact = OrientFact {
+                    collection: collection.into_frozen(),
+                    view,
+                    has_unread,
+                };
+                rank9_cache
+                    .borrow_mut()
+                    .insert(key, (fact.clone(), missing_opt));
+                Ok((fact, false))
             };
         let (
             prev_messages,
@@ -2064,32 +2099,55 @@ fn start_observation(
             None => (None, None, None, None, None, None, None, None, None, None),
         };
         let [messages, mail, teams, discord, goals, relations] = fact_sources;
+        let (messages_fact, reused_messages) = observe(messages, prev_messages)?;
+        let (mail_fact, reused_mail) = observe(mail, prev_mail)?;
+        let (teams_fact, reused_teams) = observe(teams, prev_teams)?;
+        let (discord_fact, reused_discord) = observe(discord, prev_discord)?;
+        let (goals_fact, reused_goals) = observe(goals, prev_goals)?;
+        let (relations_fact, reused_relations) = observe(relations, prev_relations)?;
+        let habits_fact = habits
+            .map(|source| observe(source, prev_habits).map(|(fact, _)| fact))
+            .transpose()?;
         let presentations =
             match prev_presentations.filter(|prev| receipts && prev.is_current(&snapshot)) {
                 Some(prev) => prev,
-                None => {
-                    #[cfg(test)]
-                    refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let collection = trace_refresh_call("Orient receipts", "attach", || {
-                        reader.attached(receipts_target)
-                    })?
-                    .into_frozen();
-                    let view = if receipts {
-                        // Receipt history is advisory: absence can repeat an event but
-                        // cannot suppress readable attention behind a network wait. Read
-                        // these already-selected coordinates resident-only, as before.
-                        collection.facts()?
-                    } else {
-                        // Wake presents an overview, not unseen-news membership. Do not
-                        // demand historical receipt payloads it will never consult.
-                        FactArchive::new(vec![
-                        triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
-                            &TribleSet::new(),
-                        ),
-                    ])
-                    };
-                    ReceiptObservation { collection, view }
-                }
+                None => match rank9_cache.borrow().get(&receipts_target.handle()) {
+                    Some((cached, _)) => ReceiptObservation {
+                        collection: cached.collection.clone(),
+                        view: if receipts {
+                            cached.view.clone()
+                        } else {
+                            FactArchive::new(vec![
+                                triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
+                                    &TribleSet::new(),
+                                ),
+                            ])
+                        },
+                    },
+                    None => {
+                        #[cfg(test)]
+                        refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let collection = trace_refresh_call("Orient receipts", "attach", || {
+                            reader.attached(receipts_target)
+                        })?
+                        .into_frozen();
+                        let view = if receipts {
+                            // Receipt history is advisory: absence can repeat an event but
+                            // cannot suppress readable attention behind a network wait. Read
+                            // these already-selected coordinates resident-only, as before.
+                            collection.facts()?
+                        } else {
+                            // Wake presents an overview, not unseen-news membership. Do not
+                            // demand historical receipt payloads it will never consult.
+                            FactArchive::new(vec![
+                                triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
+                                    &TribleSet::new(),
+                                ),
+                            ])
+                        };
+                        ReceiptObservation { collection, view }
+                    }
+                },
             };
         let (status_collection, goals_status, unread_status, reused_goals_status) =
             match prev_goals_status
@@ -2116,15 +2174,6 @@ fn start_observation(
                     )
                 }
             };
-        let (messages_fact, reused_messages) = observe(messages, prev_messages)?;
-        let (mail_fact, reused_mail) = observe(mail, prev_mail)?;
-        let (teams_fact, reused_teams) = observe(teams, prev_teams)?;
-        let (discord_fact, reused_discord) = observe(discord, prev_discord)?;
-        let (goals_fact, reused_goals) = observe(goals, prev_goals)?;
-        let (relations_fact, reused_relations) = observe(relations, prev_relations)?;
-        let habits_fact = habits
-            .map(|source| observe(source, prev_habits).map(|(fact, _)| fact))
-            .transpose()?;
         let facts = OrientFacts {
             messages: messages_fact,
             mail: mail_fact,
@@ -6090,7 +6139,10 @@ async fn cmd_show(
         }
         let sources = OrientSources::open(routing, pile, signer, true).await?;
         let instant = clock::now()?;
-        let observation = observe_current_sources_acquiring(pile, &sources).await?;
+        let snapshot = pile.snapshot()?;
+        let seed_fact = health.reusable_rank9_fact(health_sources.health_rank9_handle(), &snapshot);
+        let observation =
+            observe_snapshot_acquiring_seeded(snapshot, &sources, true, seed_fact).await?;
         let (persona_id, messages, mail, habits, goals, shown) =
             read(pile, &observation.snapshot, |reader| {
                 let query = observation.query(reader);
@@ -7332,7 +7384,10 @@ async fn cmd_poll_claimed(
             return Ok(());
         }
         let sources = OrientSources::open(routing, pile, signer, false).await?;
-        let observation = match observe_current_sources_acquiring(pile, &sources).await {
+        let snapshot = pile.snapshot()?;
+        let seed_fact = health.reusable_rank9_fact(&snapshot);
+        let observation =
+            match observe_snapshot_acquiring_seeded(snapshot, &sources, true, seed_fact).await {
             Ok(observation) => observation,
             Err(error) if is_preparation_pending(&error) => return Ok(()),
             Err(error) => return Err(error),
@@ -7473,11 +7528,22 @@ struct WaitSelection {
 }
 
 impl WaitSelection {
+    #[cfg(test)]
     fn start(
         snapshot: FacultySnapshot,
         sources: &OrientSources,
         previous: Option<&OrientObservation>,
         parent: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+    ) -> Self {
+        Self::start_seeded(snapshot, sources, previous, parent, None)
+    }
+
+    fn start_seeded(
+        snapshot: FacultySnapshot,
+        sources: &OrientSources,
+        previous: Option<&OrientObservation>,
+        parent: Option<triblespace::core::repo::async_store::AcquiringReadControl>,
+        seed_fact: Option<(CollectionHandle, OrientFact)>,
     ) -> Self {
         use triblespace::core::repo::async_store::AcquiringReadControl;
         // The wait already races the frame against its absolute deadline.
@@ -7496,6 +7562,7 @@ impl WaitSelection {
                 true,
                 previous,
                 Some(control.clone()),
+                seed_fact,
             ),
             snapshot,
             control,
@@ -7635,6 +7702,7 @@ impl WaitFrameLoad {
     }
 }
 
+#[cfg(test)]
 async fn load_wait_frame(
     pile: &mut impl FacultyAccess,
     sources: &OrientSources,
@@ -7646,10 +7714,37 @@ async fn load_wait_frame(
     persona_input: &str,
     evaluated_at: Epoch,
 ) -> Result<WaitFrameLoad> {
+    load_wait_frame_seeded(
+        pile,
+        sources,
+        snapshot,
+        pending,
+        selection,
+        current,
+        None,
+        place,
+        persona_input,
+        evaluated_at,
+    )
+    .await
+}
+
+async fn load_wait_frame_seeded(
+    pile: &mut impl FacultyAccess,
+    sources: &OrientSources,
+    snapshot: FacultySnapshot,
+    pending: &mut Option<PendingWaitFrame>,
+    selection: &mut Option<WaitSelection>,
+    current: Option<&OrientObservation>,
+    seed_fact: Option<(CollectionHandle, OrientFact)>,
+    place: &habits::ConditionPlace,
+    persona_input: &str,
+    evaluated_at: Epoch,
+) -> Result<WaitFrameLoad> {
     // The observation and polling baseline are the same immutable prefix.
     // Later selected-payload acquisition cannot swallow a concurrent append.
     let selected = selection.get_or_insert_with(|| {
-        WaitSelection::start(snapshot, sources, current, pile.read_control())
+        WaitSelection::start_seeded(snapshot, sources, current, pile.read_control(), seed_fact)
     });
     let result = (&mut selected.task)
         .await
@@ -7850,13 +7945,43 @@ fn sweep_wait_habits<'a>(
 /// Selected payload acquisition yields at a local health
 /// validity boundary. Completed cache work remains reusable when the caller
 /// re-observes health before resuming this attention view.
+#[cfg(test)]
 async fn load_wait_frame_before_health_deadline(
+    pile: &mut impl FacultyAccess,
+    sources: &OrientSources,
+    snapshot: FacultySnapshot,
+    pending: &mut Option<PendingWaitFrame>,
+    selection: &mut Option<WaitSelection>,
+    current: Option<&OrientObservation>,
+    place: &habits::ConditionPlace,
+    persona_input: &str,
+    next_health_change: Option<Epoch>,
+    evaluated_at: Epoch,
+) -> Result<Option<WaitFrameLoad>> {
+    load_wait_frame_before_health_deadline_seeded(
+        pile,
+        sources,
+        snapshot,
+        pending,
+        selection,
+        current,
+        None,
+        place,
+        persona_input,
+        next_health_change,
+        evaluated_at,
+    )
+    .await
+}
+
+async fn load_wait_frame_before_health_deadline_seeded(
     pile: &mut impl FacultyAccess,
     sources: &OrientSources,
     mut snapshot: FacultySnapshot,
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
     current: Option<&OrientObservation>,
+    seed_fact: Option<(CollectionHandle, OrientFact)>,
     place: &habits::ConditionPlace,
     persona_input: &str,
     next_health_change: Option<Epoch>,
@@ -7923,7 +8048,7 @@ async fn load_wait_frame_before_health_deadline(
             boundary?;
             Ok(None)
         }
-        frame = load_wait_frame(pile, sources, snapshot, pending, selection, current, place, persona_input, evaluated_at) => frame.map(Some),
+        frame = load_wait_frame_seeded(pile, sources, snapshot, pending, selection, current, seed_fact, place, persona_input, evaluated_at) => frame.map(Some),
     }
 }
 
@@ -7941,6 +8066,7 @@ async fn prepare_wait_frame_before_health_deadline(
     pending: &mut Option<PendingWaitFrame>,
     selection: &mut Option<WaitSelection>,
     current: Option<&OrientObservation>,
+    seed_fact: Option<(CollectionHandle, OrientFact)>,
     place: &habits::ConditionPlace,
     persona_input: &str,
     next_health_change: Option<Epoch>,
@@ -7953,8 +8079,8 @@ async fn prepare_wait_frame_before_health_deadline(
     }
     tokio::select! {
         _ = wait_timeout_deadline(timeout_at) => Ok(None),
-        frame = load_wait_frame_before_health_deadline(
-            pile, sources, snapshot, pending, selection, current, place, persona_input,
+        frame = load_wait_frame_before_health_deadline_seeded(
+            pile, sources, snapshot, pending, selection, current, seed_fact, place, persona_input,
             next_health_change, evaluated_at,
         ) => frame,
     }
@@ -8201,6 +8327,7 @@ async fn observe_wait(
                 }
                 None => next_health_change,
             };
+            let seed_fact = health.reusable_rank9_fact(&sampled);
             let attempt = prepare_wait_frame_before_health_deadline(
                 pile,
                 &sources,
@@ -8208,6 +8335,7 @@ async fn observe_wait(
                 &mut pending_frame,
                 &mut selection,
                 None,
+                seed_fact,
                 place,
                 persona_input,
                 boundary,
@@ -8601,6 +8729,7 @@ async fn observe_wait(
                             .map(|secs| Epoch::from_tai_seconds(secs as f64)),
                     ),
                 );
+                let seed_fact = health.reusable_rank9_fact(&sampled);
                 let attempt = prepare_wait_frame_before_health_deadline(
                     pile,
                     &sources,
@@ -8608,6 +8737,7 @@ async fn observe_wait(
                     &mut pending_frame,
                     &mut selection,
                     Some(&current),
+                    seed_fact,
                     place,
                     persona_input,
                     boundary,
@@ -9414,6 +9544,7 @@ async fn wake_selection(
                 false,
                 None,
                 storage.read_control(),
+                None,
             )
             .await
             .context("join frozen Orient input selection")??;
@@ -12804,6 +12935,90 @@ mod tests {
                 initial + 2
             );
             assert!(obs3.facts.presentations.contains(receipt_event));
+            pile.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn single_collection_wait_selection_deduplicates_shared_rank9_and_accepts_health_seed() {
+        runtime().unwrap().block_on(async {
+            let fixture = TestPile::new();
+            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
+            let mut sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), true)
+                .await
+                .unwrap();
+            // Point every Rank9 role and receipts at one unified collection (D_private shape).
+            let shared = sources.messages;
+            sources.mail = OrientSource { label: "Mail", ..shared };
+            sources.teams = OrientSource { label: "Teams", ..shared };
+            sources.discord = OrientSource { label: "Discord", ..shared };
+            sources.goals = OrientSource { label: "Goals", ..shared };
+            sources.relations = OrientSource { label: "Relations", ..shared };
+            sources.habits = Some(OrientSource { label: "Habits", ..shared });
+            sources.presentations = ReceiptSource {
+                source: shared.source,
+                succinct: shared.succinct,
+                rank9: shared.rank9,
+            };
+            sources.goals_status =
+                goals::status_register_for_source(&mut pile, shared.source).unwrap();
+
+            // 1. Unseeded initial observation attaches the shared Rank9 ONCE + Goals status LWW ONCE (= 2, not 9).
+            let snap1 = pile.snapshot().unwrap();
+            let obs1 = WaitSelection::start(snap1.clone(), &sources, None, None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sources
+                    .refreshed_targets
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
+
+            // 2. Seeded with a reusable Rank9 fact (e.g. from HealthSources on the same snapshot),
+            // WaitSelection attaches ZERO Rank9 targets and only Goals status LWW (+1 -> 3).
+            let obs_seeded = WaitSelection::start_seeded(
+                snap1,
+                &sources,
+                None,
+                None,
+                Some((shared.rank9.handle(), obs1.facts.messages.clone())),
+            )
+            .task
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                sources
+                    .refreshed_targets
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                3
+            );
+
+            // 3. One commit into the shared collection + maintenance refreshes Rank9 ONCE + LWW ONCE (+2 -> 5),
+            // and is visible through both messages and presentations without stale reuse.
+            let receipt_event = *genid();
+            let receipt = entity! {
+                metadata::tag: &crate::schemas::orient::KIND_PRESENTED,
+                presentation::event: receipt_event,
+            };
+            pile.commit(shared.source, &fixture.signer, receipt).unwrap();
+            shared.maintain(&mut pile, &fixture.signer).await.unwrap();
+            let snap2 = pile.snapshot().unwrap();
+            let obs2 = WaitSelection::start(snap2, &sources, Some(&obs_seeded), None)
+                .task
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sources
+                    .refreshed_targets
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                5
+            );
+            assert!(obs2.facts.presentations.contains(receipt_event));
             pile.close().unwrap();
         });
     }

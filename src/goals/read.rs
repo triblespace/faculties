@@ -655,29 +655,31 @@ where
         });
     }
 
-    // Bulk queries for titles, creation timestamps, and distinct note counts
-    // (one scan each, filtered to surviving goals so dropped goals cost no blob fetch).
+    // Anchor title, creation timestamp, and note-count queries on `active_set`
+    // directly inside the join so shared multi-faculty collections (such as a
+    // unified workspace pile) never scan unrelated `metadata::created_at` facts.
     let mut title_handles_by_goal: HashMap<Id, BTreeSet<TextHandle>> = HashMap::new();
     for (goal, handle) in find!(
         (goal: Id, handle: TextHandle),
-        pattern!(space, [{ ?goal @ board::title: ?handle }])
+        and!(
+            active_set.has(goal),
+            pattern!(space, [{ ?goal @ board::title: ?handle }])
+        )
     ) {
-        if active_set.contains(&goal) {
-            title_handles_by_goal
-                .entry(goal)
-                .or_default()
-                .insert(handle);
-        }
+        title_handles_by_goal
+            .entry(goal)
+            .or_default()
+            .insert(handle);
     }
 
     let mut created_at_by_goal: HashMap<Id, (i128, IntervalValue)> = HashMap::new();
     for (goal, at) in find!(
         (goal: Id, at: IntervalValue),
-        pattern!(space, [{ ?goal @ metadata::created_at: ?at }])
+        and!(
+            active_set.has(goal),
+            pattern!(space, [{ ?goal @ metadata::created_at: ?at }])
+        )
     ) {
-        if !active_set.contains(&goal) {
-            continue;
-        }
         let Some(key) = interval_key(at) else {
             continue;
         };
@@ -696,11 +698,12 @@ where
     let mut notes_by_goal: HashMap<Id, HashSet<Id>> = HashMap::new();
     for (goal, note) in find!(
         (goal: Id, note: Id),
-        pattern!(space, [{ ?note @ metadata::tag: &KIND_NOTE_ID, board::task: ?goal, board::note: _?body }])
+        and!(
+            active_set.has(goal),
+            pattern!(space, [{ ?note @ metadata::tag: &KIND_NOTE_ID, board::task: ?goal, board::note: _?body }])
+        )
     ) {
-        if active_set.contains(&goal) {
-            notes_by_goal.entry(goal).or_default().insert(note);
-        }
+        notes_by_goal.entry(goal).or_default().insert(note);
     }
 
     let mut word_cache: HashMap<TextHandle, String> = HashMap::new();

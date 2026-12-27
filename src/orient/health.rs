@@ -198,14 +198,19 @@ impl HealthSources {
         let latest_target = self.latest;
         let presentations_target = self.presentations.rank9;
         let max_age = self.max_age;
-        // Service observations remain resident-only even for a requested
-        // health dashboard. Missing code bytes are not evidence of a cause.
-        let service_events = self
-            .service_events
+        let service_events_source = self.service_events;
+        let spawn_source = self.spawn.clone();
+        // Service observations and Spawn remain resident-only when they live in
+        // distinct collections; when they share `health.rank9` in a unified
+        // workspace collection, they reuse the single attached cover below.
+        let service_events_separate = service_events_source
+            .filter(|source| source.rank9 != health.rank9)
             .map(|source| source.observe(&snapshot))
             .transpose()?;
-        // Resident only, like the passive render: rest is read as it is here.
-        let spawn = spawn_read(&self.spawn, &snapshot);
+        let spawn_separate = match &spawn_source {
+            Ok(source) if source.rank9 == health.rank9 => None,
+            _ => Some(spawn_read(&spawn_source, &snapshot)),
+        };
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let reader = crate::storage::AcquiringReader::with_handle(snapshot.clone(), runtime);
@@ -213,7 +218,24 @@ impl HealthSources {
             // naming each foundation it could not load beside the report.
             let notes = std::cell::RefCell::new(Vec::new());
             let unread_health = std::cell::RefCell::new(None);
+            let cache = std::cell::RefCell::new(BTreeMap::<
+                CollectionHandle,
+                (
+                    OrientFact,
+                    triblespace::core::collection::Support<SimpleArchive>,
+                ),
+            >::new());
             let observe = |source: OrientSource| -> Result<OrientFact> {
+                let key = source.rank9.handle();
+                if let Some((cached, unread)) = cache.borrow().get(&key) {
+                    notes
+                        .borrow_mut()
+                        .extend(crate::storage::unread_foundations_note(
+                            source.label,
+                            unread,
+                        ));
+                    return Ok(cached.clone());
+                }
                 let collection = reader.attached_acquiring(source.rank9)?;
                 let (view, unread) =
                     crate::storage::acquire_attached_facts_read(&collection)?.into_parts();
@@ -225,16 +247,41 @@ impl HealthSources {
                     ));
                 let has_unread = !unread.is_empty();
                 if source.rank9 == health.rank9 {
-                    *unread_health.borrow_mut() = Some(unread);
+                    *unread_health.borrow_mut() = Some(unread.clone());
                 }
-                Ok(OrientFact {
+                let fact = OrientFact {
                     collection: collection.into_frozen(),
                     view,
                     has_unread,
-                })
+                };
+                cache.borrow_mut().insert(key, (fact.clone(), unread));
+                Ok(fact)
             };
             let facts = observe(health)?;
             let relations = observe(relations)?;
+            let service_events = match (service_events_source, service_events_separate) {
+                (_, Some(fact)) => Some(fact),
+                (Some(source), None) => Some(
+                    cache
+                        .borrow()
+                        .get(&source.rank9.handle())
+                        .expect("shared service_events handle matches health.rank9")
+                        .0
+                        .clone(),
+                ),
+                (None, None) => None,
+            };
+            let spawn = match spawn_separate {
+                Some(spawn) => spawn,
+                None => {
+                    let (fact, unread) = cache
+                        .borrow()
+                        .get(&health.rank9.handle())
+                        .expect("shared spawn handle matches health.rank9")
+                        .clone();
+                    Ok(SpawnRead { fact, unread })
+                }
+            };
             let latest_collection = reader.attached_acquiring(latest_target)?;
             let latest = latest_collection.view::<LwwIndex>()?;
             let unread_latest = latest_collection.residual();
@@ -254,7 +301,10 @@ impl HealthSources {
                     ));
             }
             let latest = latest.query()?;
-            let presentations = reader.attached(presentations_target)?;
+            let presentations_collection = match cache.borrow().get(&presentations_target.handle()) {
+                Some((cached, _)) => cached.collection.clone(),
+                None => reader.attached(presentations_target)?.into_frozen(),
+            };
             Ok(HealthObservation {
                 snapshot,
                 evaluated_at: now,
@@ -266,7 +316,7 @@ impl HealthSources {
                 // Show presents this dashboard regardless of old receipts.
                 // Do not fetch historical receipt bytes it never consults.
                 presentations: ReceiptObservation {
-                    collection: presentations.into_frozen(),
+                    collection: presentations_collection,
                     view: FactArchive::new(vec![
                         triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
                             &TribleSet::new(),
@@ -592,20 +642,79 @@ impl HealthSources {
         self.at_reusing(snapshot, now, None)
     }
 
+    pub(super) fn health_rank9_handle(&self) -> CollectionHandle {
+        self.health.rank9.handle()
+    }
+
+    /// Reusable Rank9 fact observation from the newest health poll when it is
+    /// still complete and current on `snapshot`.
+    pub(super) fn reusable_rank9_fact(
+        &self,
+        snapshot: &FacultySnapshot,
+    ) -> Option<(CollectionHandle, OrientFact)> {
+        let (_, obs) = self.poll_view.as_ref()?;
+        obs.reusable_rank9_fact(self.health.rank9.handle(), snapshot)
+    }
+
     fn at_reusing(
         &self,
         snapshot: FacultySnapshot,
         now: Epoch,
         previous: Option<&HealthObservation>,
     ) -> Result<HealthObservation> {
+        // Ephemeral per-snapshot deduplication so roles sharing one unified
+        // collection (e.g. `D_private`) attach and materialize its Rank9 view once.
+        let mut rank9_cache: BTreeMap<
+            CollectionHandle,
+            (
+                OrientFact,
+                triblespace::core::collection::Support<SimpleArchive>,
+            ),
+        > = BTreeMap::new();
+        let observe_cached = |source: OrientSource,
+                              cache: &mut BTreeMap<
+                                  CollectionHandle,
+                                  (
+                                      OrientFact,
+                                      triblespace::core::collection::Support<SimpleArchive>,
+                                  ),
+                              >|
+         -> Result<(
+            OrientFact,
+            triblespace::core::collection::Support<SimpleArchive>,
+        )> {
+            let key = source.rank9.handle();
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached.clone());
+            }
+            #[cfg(test)]
+            self.target_refreshes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let collection = trace_refresh_call(source.label, "attach", || {
+                snapshot.attached(source.rank9)
+            })
+            .with_context(|| format!("observe resident {} Rank9 projection", source.label))?;
+            let (view, unread) = trace_refresh_call(source.label, "view", || {
+                crate::storage::attached_facts_read(&collection)
+            })
+            .with_context(|| format!("read resident {} Rank9 projection", source.label))?
+            .into_parts();
+            let has_unread = !unread.is_empty();
+            let entry = (
+                OrientFact {
+                    collection,
+                    view,
+                    has_unread,
+                },
+                unread,
+            );
+            cache.insert(key, entry.clone());
+            Ok(entry)
+        };
+
         let facts = match previous.filter(|prev| prev.facts.is_reusable(&snapshot)) {
             Some(prev) => prev.facts.clone(),
-            None => {
-                #[cfg(test)]
-                self.target_refreshes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.health.observe(&snapshot)?
-            }
+            None => observe_cached(self.health, &mut rank9_cache)?.0,
         };
         let (latest_collection, latest) = match previous
             .filter(|prev| prev.latest_collection.is_current(&snapshot))
@@ -631,12 +740,7 @@ impl HealthSources {
         };
         let relations = match previous.filter(|prev| prev.relations.is_reusable(&snapshot)) {
             Some(prev) => prev.relations.clone(),
-            None => {
-                #[cfg(test)]
-                self.target_refreshes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.relations.observe(&snapshot)?
-            }
+            None => observe_cached(self.relations, &mut rank9_cache)?.0,
         };
         let spawn = match previous.and_then(|prev| {
             prev.spawn
@@ -645,33 +749,49 @@ impl HealthSources {
                 .filter(|spawn| spawn.unread.is_empty() && spawn.fact.is_reusable(&snapshot))
         }) {
             Some(prev) => Ok(prev.clone()),
-            None => {
-                #[cfg(test)]
-                self.target_refreshes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                spawn_read(&self.spawn, &snapshot)
-            }
+            None => match &self.spawn {
+                Ok(source) if rank9_cache.contains_key(&source.rank9.handle()) => {
+                    let (fact, unread) = rank9_cache
+                        .get(&source.rank9.handle())
+                        .expect("checked contains_key")
+                        .clone();
+                    Ok(SpawnRead { fact, unread })
+                }
+                _ => {
+                    #[cfg(test)]
+                    self.target_refreshes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let res = spawn_read(&self.spawn, &snapshot);
+                    if let (Ok(source), Ok(read)) = (&self.spawn, &res) {
+                        rank9_cache
+                            .entry(source.rank9.handle())
+                            .or_insert_with(|| (read.fact.clone(), read.unread.clone()));
+                    }
+                    res
+                }
+            },
         };
         let presentations = match previous.filter(|prev| prev.presentations.is_current(&snapshot)) {
             Some(prev) => prev.presentations.clone(),
-            None => {
-                #[cfg(test)]
-                self.target_refreshes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.presentations.observe(&snapshot)?
-            }
+            None => match rank9_cache.get(&self.presentations.rank9.handle()) {
+                Some((cached, _)) => ReceiptObservation {
+                    collection: cached.collection.clone(),
+                    view: cached.view.clone(),
+                },
+                None => {
+                    #[cfg(test)]
+                    self.target_refreshes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.presentations.observe(&snapshot)?
+                }
+            },
         };
         let service_events = match (
             self.service_events,
             previous.and_then(|prev| prev.service_events.as_ref()),
         ) {
             (Some(_), Some(prev)) if prev.is_reusable(&snapshot) => Some(prev.clone()),
-            (Some(source), _) => {
-                #[cfg(test)]
-                self.target_refreshes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(source.observe(&snapshot)?)
-            }
+            (Some(source), _) => Some(observe_cached(source, &mut rank9_cache)?.0),
             (None, _) => None,
         };
         Ok(HealthObservation {
@@ -1937,6 +2057,16 @@ impl HealthObservation {
                 .service_events
                 .as_ref()
                 .is_none_or(|source| source.is_current(snapshot))
+    }
+
+    pub(super) fn reusable_rank9_fact(
+        &self,
+        rank9: CollectionHandle,
+        snapshot: &FacultySnapshot,
+    ) -> Option<(CollectionHandle, OrientFact)> {
+        self.facts
+            .is_reusable(snapshot)
+            .then(|| (rank9, self.facts.clone()))
     }
 
     fn is_current(&self, snapshot: &FacultySnapshot) -> bool {
@@ -7177,5 +7307,73 @@ mod tests {
             initial_targets + 2
         );
         assert_eq!(f.sources.report_renders, 2);
+    }
+
+    #[test]
+    fn single_collection_health_deduplicates_shared_rank9_target() {
+        let mut f = Fixture::new();
+        let shared = f.sources.health;
+        f.sources.relations = OrientSource {
+            label: "Relations",
+            ..shared
+        };
+        f.sources.spawn = Ok(OrientSource {
+            label: "Spawn",
+            ..shared
+        });
+        f.sources.presentations = ReceiptSource {
+            source: shared.source,
+            succinct: shared.succinct,
+            rank9: shared.rank9,
+        };
+        f.sources.service_events = Some(OrientSource {
+            label: "Service events",
+            ..shared
+        });
+        let node_key = NodeKey::Legacy(f.signer.clone());
+        let mut recorder = Recorder::new(f.signer.verifying_key());
+        f.publish(recorder.record(at(100.0), []).unwrap());
+
+        let persona_id = *genid();
+        let persona = format!("{persona_id:x}");
+        let mut out_buf = Vec::<String>::new();
+        let mut sink = |part| match part {
+            crate::out::Part::Text { text } => {
+                out_buf.push(text);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let mut output = Out::new(&mut sink);
+
+        // Initial poll across 5 shared Rank9 roles + 1 LWW register attaches Rank9 ONCE (+1 LWW = 2).
+        let (news, next) = f
+            .sources
+            .prepare_at(&mut f.store, &node_key, &persona, at(110.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(next, Some(at(160.0)));
+        assert_eq!(
+            f.sources
+                .target_refreshes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        let snap1 = f.store.snapshot().unwrap();
+        assert!(f.sources.reusable_rank9_fact(&snap1).is_some());
+
+        // One fresh commit in the shared collection refreshes Rank9 ONCE + LWW ONCE (+2 total, not +6).
+        f.publish(recorder.record(at(120.0), []).unwrap());
+        let (news, _) = f
+            .sources
+            .prepare_at(&mut f.store, &node_key, &persona, at(125.0), &mut output)
+            .unwrap();
+        assert!(matches!(news, News::Quiet));
+        assert_eq!(
+            f.sources
+                .target_refreshes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
     }
 }

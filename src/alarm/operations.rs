@@ -985,26 +985,34 @@ pub(crate) fn observe(
             .context("freeze the Alarm observation")?,
         Arc::clone(runtime),
     );
-    let (facts, unread) = if strict {
+    let (facts, unread, alarm_unread_support) = if strict {
         (
             crate::storage::acquire_facts(&reader, alarm).context("read Alarm facts")?,
             0,
+            None,
         )
     } else {
-        let read = crate::storage::acquire_facts_read(&reader, alarm)?;
-        let unread = read.unread().len();
-        (read.into_value(), unread)
+        let (facts, missing) = crate::storage::acquire_facts_read(&reader, alarm)?.into_parts();
+        let unread = missing.len();
+        (facts, unread, Some(missing))
     };
     let mut notes = Vec::new();
-    let relations = if strict {
-        crate::storage::acquire_facts(&reader, relation)
+    let relations = if relation == alarm {
+        if let Some(missing) = &alarm_unread_support {
+            notes.extend(crate::storage::unread_foundations_note("Relations", missing));
+        }
+        facts.clone()
+    } else if strict {
+        crate::storage::acquire_facts(&reader, relation).context("read Relations facts")?
     } else {
         crate::storage::acquire_facts_noted(&reader, relation, "Relations", &mut notes)
-    }
-    .context("read Relations facts")?;
+            .context("read Relations facts")?
+    };
     // Discord is read tolerantly: a message still in flight is one the next
     // read will see, and nothing here counts or ranks by absence.
     let discord = match discord {
+        Some(discord) if discord == alarm => Some(facts.clone()),
+        Some(discord) if discord == relation => Some(relations.clone()),
         Some(discord) => Some(crate::storage::acquire_facts_read(&reader, discord)?.into_value()),
         None => None,
     };

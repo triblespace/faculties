@@ -1020,16 +1020,20 @@ async fn message_views(
         // operation that does not find what it looks for says so with it.
         let acquiring = storage::AcquiringReader::with_handle(acquiring_snapshot, runtime);
         let mut notes = Vec::new();
-        let (relations, unread) = storage::acquire_facts_read(&acquiring, relations_rank9)
+        let (relations, relations_unread) = storage::acquire_facts_read(&acquiring, relations_rank9)
             .context("read Relations Rank9 projection")?
             .into_parts();
-        notes.extend(storage::unread_foundations_note("Relations", &unread));
+        notes.extend(storage::unread_foundations_note("Relations", &relations_unread));
         let messages = match read {
             MessageRead::Skip => FactArchive::new(vec![
                 triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
                     &triblespace::core::trible::TribleSet::new(),
                 ),
             ]),
+            MessageRead::Resident if message_rank9 == relations_rank9 => {
+                notes.extend(storage::unread_foundations_note("Message", &relations_unread));
+                relations.clone()
+            }
             MessageRead::Resident => {
                 let (messages, unread) = storage::acquire_facts_read(&acquiring, message_rank9)
                     .context("read Message Rank9 projection")?
