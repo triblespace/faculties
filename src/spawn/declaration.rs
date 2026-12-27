@@ -833,7 +833,7 @@ pub fn placed_observed(
     triblespace::core::repo::StoreDependencies,
 )> {
     use triblespace::core::collection::observed_store::ObservedStore;
-    let ((spawn, mut zooids, ended, settled), sampled_spawn, host_id, mut deps) =
+    let ((spawn, mut zooids, ended, settled, mut archive), sampled_spawn, host_id, mut deps) =
         super::operations::observe_scope_watched(
             storage,
             DEFAULT_SCOPE_ID,
@@ -848,7 +848,7 @@ pub fn placed_observed(
                 )
                 .collect();
                 let mut settled = BTreeSet::new();
-                let zooids = declared
+                let mut zooids = declared
                     .into_iter()
                     .map(|zooid| {
                         let heads = declared_view(facts, reader, zooid).heads;
@@ -881,23 +881,53 @@ pub fn placed_observed(
                         }
                     })
                     .collect::<Vec<_>>();
-                let ended: std::collections::BTreeMap<Id, Vec<Id>> = zooids
-                    .iter()
-                    .map(|zooid: &DeclaredZooid| {
-                        (
+                // Only unsettled zooids placed on this host that need an
+                // archive tip consult `predecessor_ends`.
+                let mut ended: std::collections::BTreeMap<Id, Vec<Id>> =
+                    std::collections::BTreeMap::new();
+                for zooid in &zooids {
+                    if !settled.contains(&zooid.zooid)
+                        && matches!(&zooid.standing, Standing::Here(placement) if needs_archive_tip(placement))
+                    {
+                        ended.insert(
                             zooid.zooid,
                             super::operations::predecessor_ends(facts, zooid.zooid),
-                        )
-                    })
-                    .collect();
-                Ok((spawn, zooids, ended, settled))
+                        );
+                    }
+                }
+                let archive_is_spawn = storage
+                    .collection_routes()
+                    .and_then(|routes| routes.get(&crate::schemas::blockdag::DEFAULT_SCOPE_ID))
+                    .copied()
+                    == Some(spawn);
+                let mut archive = None;
+                if archive_is_spawn && !ended.is_empty() {
+                    for zooid in &mut zooids {
+                        if settled.contains(&zooid.zooid) {
+                            continue;
+                        }
+                        let Standing::Here(placement) = &mut zooid.standing else {
+                            continue;
+                        };
+                        if !needs_archive_tip(placement) {
+                            continue;
+                        }
+                        let ends = ended.get(&zooid.zooid).map(Vec::as_slice).unwrap_or(&[]);
+                        match super::continuation::zooid_tail_past(facts, &placement.name, ends) {
+                            Ok(tip) => placement.tip = tip,
+                            Err(why) => {
+                                zooid.standing = Standing::Nothing {
+                                    reason: format!("{why:#}"),
+                                }
+                            }
+                        }
+                    }
+                    archive = Some(spawn);
+                }
+                Ok((spawn, zooids, ended, settled, archive))
             },
         )?;
-    let mut archive = None;
-    if zooids.iter().any(|zooid| {
-        matches!(&zooid.standing, Standing::Here(placement) if needs_archive_tip(placement))
-            && !settled.contains(&zooid.zooid)
-    }) {
+    if archive.is_none() && !ended.is_empty() {
         let (archive_handle, _sampled_archive, _archive_host, archive_deps) =
             super::operations::observe_scope_watched(
                 storage,

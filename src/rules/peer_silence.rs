@@ -330,86 +330,94 @@ fn latest_peer_reports(storage: &Storage) -> Result<BTreeMap<HealthEndpoint, (Id
             runtime.clone(),
         );
         let facts = storage::stored_facts_complete(&reader, source)?;
-        let expected_coords = (health_attrs::node.id(), metadata::created_at.id());
-        let empty_parent = Fragment::empty();
-        let mut best_latest: Option<AttachedSnapshot<_, LwwRegisterBlob>> = None;
-        for attached in attached_to(&reader, source.handle())
-            .map_err(|error| anyhow::anyhow!("list swarm_health attachments: {error}"))?
-        {
-            if attached.algorithm != Some(REGISTER_COORDINATES_MAPPING_V1) {
-                continue;
-            }
-            let Ok(col) = Collection::<LwwRegisterBlob>::open(&reader, attached.handle) else {
-                continue;
-            };
-            let Ok(desc_facts) =
-                reader.get::<TribleSet, blobencodings::SimpleArchive>(attached.handle)
-            else {
-                continue;
-            };
-            let desc = Fragment::new([], desc_facts);
-            if LwwRegisterBlob::bind(&empty_parent, &desc).ok() != Some(expected_coords) {
-                continue;
-            }
-            let selected = reader
-                .attached_acquiring(col)
-                .context("select stored swarm_health latest register")?;
-            if best_latest
-                .as_ref()
-                .is_none_or(|best| selected.residual().len() < best.residual().len())
-            {
-                best_latest = Some(selected);
-            }
-        }
-        let Some(selected_latest) = best_latest else {
-            let unread = source
-                .admitted(&reader)
-                .context("resolve swarm_health admitted foundations")?;
-            if unread.is_empty() {
-                return Ok(BTreeMap::new());
-            }
-            return Err(storage::IncompleteAttachedRead { unread }.into());
-        };
-        if !selected_latest.residual().is_empty() {
-            return Err(storage::IncompleteAttachedRead {
-                unread: selected_latest.residual().clone(),
-            }
-            .into());
-        }
-        let latest = selected_latest.view::<LwwIndex>()?.query()?;
-        let mut by_peer: BTreeMap<HealthEndpoint, (Id, Epoch)> = BTreeMap::new();
-        macro_rules! reports {
-            ($attr:ident, $ty:ty, $kind:ident) => {
-                find!(
-                    (report: Id, node: Id, endpoint: $ty, created: (Epoch, Epoch)),
-                    and!(
-                        latest.has(report),
-                        pattern!(&facts, [
-                            { ?report @
-                                metadata::tag: &health_schema::KIND_REPORT,
-                                health_attrs::node: ?node,
-                                metadata::created_at: ?created,
-                            },
-                            { ?node @ health_attrs::$attr: ?endpoint },
-                        ])
-                    )
-                ).map(|(report, _, endpoint, created)| (report, HealthEndpoint::$kind(endpoint), created))
-            };
-        }
-        for (report, endpoint, created) in
-            reports!(endpoint, HostKey, Legacy).chain(reports!(endpoint_key, Principal, Keyed))
-        {
-            let reported_at = created.1;
-            match by_peer.get(&endpoint) {
-                Some((prev_report, prev_at))
-                    if (*prev_at, *prev_report) >= (reported_at, report) => {}
-                _ => {
-                    by_peer.insert(endpoint, (report, reported_at));
-                }
-            }
-        }
-        Ok(by_peer)
+        latest_peer_reports_in(&reader, source, &facts)
     })
+}
+
+fn latest_peer_reports_in<R: triblespace::core::repo::StoreRead + Clone>(
+    reader: &R,
+    source: super::Root,
+    facts: &crate::storage::FactArchive,
+) -> Result<BTreeMap<HealthEndpoint, (Id, Epoch)>> {
+    let expected_coords = (health_attrs::node.id(), metadata::created_at.id());
+    let empty_parent = Fragment::empty();
+    let mut best_latest: Option<AttachedSnapshot<_, LwwRegisterBlob>> = None;
+    for attached in attached_to(reader, source.handle())
+        .map_err(|error| anyhow::anyhow!("list swarm_health attachments: {error}"))?
+    {
+        if attached.algorithm != Some(REGISTER_COORDINATES_MAPPING_V1) {
+            continue;
+        }
+        let Ok(col) = Collection::<LwwRegisterBlob>::open(reader, attached.handle) else {
+            continue;
+        };
+        let Ok(desc_facts) =
+            reader.get::<TribleSet, blobencodings::SimpleArchive>(attached.handle)
+        else {
+            continue;
+        };
+        let desc = Fragment::new([], desc_facts);
+        if LwwRegisterBlob::bind(&empty_parent, &desc).ok() != Some(expected_coords) {
+            continue;
+        }
+        let selected = reader
+            .attached_acquiring(col)
+            .context("select stored swarm_health latest register")?;
+        if best_latest
+            .as_ref()
+            .is_none_or(|best| selected.residual().len() < best.residual().len())
+        {
+            best_latest = Some(selected);
+        }
+    }
+    let Some(selected_latest) = best_latest else {
+        let unread = source
+            .admitted(reader)
+            .context("resolve swarm_health admitted foundations")?;
+        if unread.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        return Err(storage::IncompleteAttachedRead { unread }.into());
+    };
+    if !selected_latest.residual().is_empty() {
+        return Err(storage::IncompleteAttachedRead {
+            unread: selected_latest.residual().clone(),
+        }
+        .into());
+    }
+    let latest = selected_latest.view::<LwwIndex>()?.query()?;
+    let mut by_peer: BTreeMap<HealthEndpoint, (Id, Epoch)> = BTreeMap::new();
+    macro_rules! reports {
+        ($attr:ident, $ty:ty, $kind:ident) => {
+            find!(
+                (report: Id, node: Id, endpoint: $ty, created: (Epoch, Epoch)),
+                and!(
+                    latest.has(report),
+                    pattern!(facts, [
+                        { ?report @
+                            metadata::tag: &health_schema::KIND_REPORT,
+                            health_attrs::node: ?node,
+                            metadata::created_at: ?created,
+                        },
+                        { ?node @ health_attrs::$attr: ?endpoint },
+                    ])
+                )
+            ).map(|(report, _, endpoint, created)| (report, HealthEndpoint::$kind(endpoint), created))
+        };
+    }
+    for (report, endpoint, created) in
+        reports!(endpoint, HostKey, Legacy).chain(reports!(endpoint_key, Principal, Keyed))
+    {
+        let reported_at = created.1;
+        match by_peer.get(&endpoint) {
+            Some((prev_report, prev_at))
+                if (*prev_at, *prev_report) >= (reported_at, report) => {}
+            _ => {
+                by_peer.insert(endpoint, (report, reported_at));
+            }
+        }
+    }
+    Ok(by_peer)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -469,7 +477,15 @@ fn read_warning_ledger(
         };
         Ok((messages, spawn_facts))
     })?;
+    read_warning_ledger_from(rules_facts, &messages, spawn_facts.as_ref(), host)
+}
 
+fn read_warning_ledger_from(
+    rules_facts: &impl TriblePattern,
+    messages: &crate::storage::FactArchive,
+    spawn_facts: Option<&crate::storage::FactArchive>,
+    host: HostKey,
+) -> Result<WarningLedger> {
     let mut ledger = WarningLedger::default();
     let mut seen: BTreeSet<(HealthEndpoint, Id, Id)> = BTreeSet::new();
     macro_rules! warnings {
@@ -522,7 +538,7 @@ fn read_warning_ledger(
             placement::zooid: zooid,
         }]));
         if !rec_sent {
-            let placement_applied = spawn_facts.as_ref().is_none_or(|sf| {
+            let placement_applied = spawn_facts.is_none_or(|sf| {
                 crate::spawn::demand::applied_declarations(sf, zooid, w_ev)
                     .next()
                     .is_some()
@@ -535,7 +551,7 @@ fn read_warning_ledger(
                 zooid,
                 placement_applied,
             });
-        } else if let Some(sf) = &spawn_facts {
+        } else if let Some(sf) = spawn_facts {
             let rec_applied = crate::spawn::demand::applied_declarations(sf, zooid, r_ev)
                 .next()
                 .is_some();
@@ -721,7 +737,11 @@ impl Observer {
             }
             let mut frame_for = |scope| -> Result<Frame> {
                 let col = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
-                Ok(reader.collection_acquiring(col)?.cover().clone())
+                if col.handle() == root.handle() {
+                    Ok(rules_frame.clone())
+                } else {
+                    Ok(reader.collection_acquiring(col)?.cover().clone())
+                }
             };
             let mut frames = None;
             if let Some((_, Some((old_health, old_msg, old_spawn)))) = same {
@@ -773,6 +793,25 @@ impl Observer {
             let brief_text = reader
                 .get::<View<str>, blobencodings::UTF8String>(watch.brief)?
                 .to_string();
+            // Reuse `facts` when SWARM_HEALTH / MESSAGE / SPAWN share `root`
+            // (unified `D_private`) on a plain snapshot reader so `observed`
+            // keeps its exact scope-local watch dependencies.
+            let plain_reader = AcquiringReader::new(sampled.clone(), runtime.clone());
+            let health_root =
+                storage.open_collection_read_as(writer.store(), SWARM_HEALTH, &node, runtime)?;
+            let health_facts = if health_root.handle() == root.handle() {
+                facts.clone()
+            } else {
+                storage::stored_facts_complete(&plain_reader, health_root)?
+            };
+            let reports = latest_peer_reports_in(&plain_reader, health_root, &health_facts)?;
+            let msg_root =
+                storage.open_collection_read_as(writer.store(), MESSAGE, &node, runtime)?;
+            let spawn_root =
+                storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?;
+            let msg_facts = super::related_facts(&plain_reader, msg_root, root, &facts)?;
+            let spawn_facts = super::related_facts(&plain_reader, spawn_root, root, &facts)?;
+            let ledger = read_warning_ledger_from(&facts, &msg_facts, Some(&spawn_facts), host)?;
             Ok(Some((
                 rules_frame,
                 health_frame,
@@ -783,6 +822,8 @@ impl Observer {
                 watch,
                 installed_at,
                 brief_text,
+                reports,
+                ledger,
             )))
         })?;
         let Some((
@@ -795,13 +836,12 @@ impl Observer {
             watch,
             installed_at,
             brief_text,
+            reports,
+            ledger,
         )) = changed
         else {
             return Ok(());
         };
-
-        let reports = latest_peer_reports(storage)?;
-        let ledger = read_warning_ledger(storage, &facts, host, true)?;
         let now_ns = nanos(now);
         let mut sensed = Fragment::empty();
         let mut raise_candidates = Vec::new();

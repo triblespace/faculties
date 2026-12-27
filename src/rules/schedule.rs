@@ -1016,8 +1016,11 @@ impl Observer {
             if let Some((_, Some(old_spawn))) = same {
                 let spawn_root =
                     storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?;
-                let selected_spawn = reader.collection_acquiring(spawn_root)?;
-                let cur_spawn = selected_spawn.cover().clone();
+                let cur_spawn = if spawn_root.handle() == rules_root.handle() {
+                    rules_frame.clone()
+                } else {
+                    reader.collection_acquiring(spawn_root)?.cover().clone()
+                };
                 if *old_spawn == cur_spawn && self.recheck_at.is_none_or(|at| now_ns < at) {
                     self.watch
                         .record_dependencies(sampled, key, observed.dependencies());
@@ -1046,8 +1049,12 @@ impl Observer {
                 None => {
                     let spawn_root =
                         storage.open_collection_read_as(writer.store(), SPAWN, &node, runtime)?;
-                    let selected_spawn = reader.collection_acquiring(spawn_root)?;
-                    (selected_spawn.cover().clone(), spawn_root)
+                    let spawn_frame = if spawn_root.handle() == rules_root.handle() {
+                        rules_frame.clone()
+                    } else {
+                        reader.collection_acquiring(spawn_root)?.cover().clone()
+                    };
+                    (spawn_frame, spawn_root)
                 }
             };
             let spawn_facts = super::related_facts(&reader, spawn_root, rules_root, &rules_facts)?;

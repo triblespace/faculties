@@ -315,7 +315,11 @@ impl Observer {
             }
             let mut frame_for = |scope| -> Result<Frame> {
                 let col = storage.open_collection_read_as(writer.store(), scope, &node, runtime)?;
-                Ok(reader.collection_acquiring(col)?.cover().clone())
+                if col.handle() == root.handle() {
+                    Ok(frame.clone())
+                } else {
+                    Ok(reader.collection_acquiring(col)?.cover().clone())
+                }
             };
             let mut goals = None;
             if let Some((_, Some(old))) = same {
@@ -370,14 +374,37 @@ impl Observer {
             } else {
                 None
             };
+            let goals_root = storage.open_collection_read_as(writer.store(), GOALS, &node, runtime)?;
+            let status_target = crate::goals::status_register_for_source(writer.store(), goals_root)?;
+            let plain_reader = AcquiringReader::new(sampled.clone(), runtime.clone());
+            let goals_facts = super::related_facts(&plain_reader, goals_root, root, &facts)?;
+            let selected_status = plain_reader.attached_acquiring(status_target)?;
+            if !selected_status.residual().is_empty() {
+                return Err(crate::storage::IncompleteAttachedRead {
+                    unread: selected_status.residual().clone(),
+                }
+                .into());
+            }
+            let status_query = selected_status
+                .view::<triblespace::core::collection::lww_register::LwwIndex>()?
+                .query()?;
+            let current: Vec<(Id, Id, i128)> =
+                Goals::doing_activity_in(&goals_facts, &status_query)?
+                    .into_iter()
+                    .map(|(goal, last, event)| {
+                        let deadline =
+                            nanos(last.max(at)) + i128::from(config.seconds) * 1_000_000_000;
+                        (goal, event, deadline)
+                    })
+                    .collect();
             Ok(Some((
-                frame, goals, facts, id, config, at, brief_text, placement,
+                frame, goals, facts, id, config, at, brief_text, placement, current,
             )))
         })?;
-        let Some((frame, goals, facts, id, config, at, brief_text, placement)) = changed else {
+        let Some((frame, goals, facts, id, config, at, brief_text, placement, current)) = changed
+        else {
             return Ok(());
         };
-        let current = candidates(storage, config.seconds, at)?;
         let mut sensed = Fragment::empty();
         let mut requests = Vec::new();
         let mut recheck_at: Option<i128> = None;
