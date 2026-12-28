@@ -835,6 +835,131 @@ fn only_a_live_run_of_this_node_can_be_recorded_as_stopped_by_it() {
     assert!(node.parent_stopped("unit-stopped-test", unit.run).is_err());
 }
 
+/// Goal d2078513, note 3447a8bb: on Stars v11 and v12 a node going down
+/// could not record stopping its own live run while a Spawn foundation
+/// synced from elsewhere was still unread, so the run ended lost and its
+/// zooid did not come back by itself. The record is read over what is
+/// here: the run's own commit is, and the foundation it cannot read holds
+/// nothing of this run.
+#[test]
+fn a_node_records_stopping_its_run_while_an_unrelated_spawn_foundation_is_unread() {
+    use super::prewrite::bytes_arrive;
+    use crate::storage::residual_fixture::{strand_in, unrelated_fragment};
+    use crate::storage::IncompleteAttachedRead;
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "unread-stop");
+    let node = node(&f, &agy);
+    let host = node.local_host().unwrap();
+    let name = "unread-stop-test";
+    let first = living(&node, &f, name);
+    let outliving = living(&node, &f, "unread-outlived-test");
+    let late = unrelated_fragment();
+    let away = strand_in(&f.storage, DEFAULT_SCOPE_ID, late.clone());
+    // A decision's complete view refuses while the foundation is unread.
+    let refused = node.show(name).unwrap_err();
+    assert!(
+        refused.downcast_ref::<IncompleteAttachedRead>().is_some(),
+        "{refused:#}"
+    );
+
+    node.parent_stopped(name, first.run).unwrap();
+    let shown = node.show_read(name).unwrap();
+    assert!(
+        shown.notes.iter().any(|note| note.contains(&away)),
+        "{:?}",
+        shown.notes
+    );
+    let context = shown.value.runs.iter().find(|run| run.id == first.run);
+    assert!(context.unwrap().parent_stopped, "the stop is recorded");
+    // Its record of a child that outlived its closed input reads the same way.
+    node.outlived_input("unread-outlived-test", outliving.run)
+        .unwrap();
+    let outlived = node.show_read("unread-outlived-test").unwrap().value;
+    assert!(outlived.runs[0].stopped_unexited);
+
+    // The owner went down before it could reap the child. Once the
+    // foundation is read, the next owner finishes the run as lost, and the
+    // zooid comes back with the node.
+    bytes_arrive(&f.storage, DEFAULT_SCOPE_ID, &late);
+    node.publish(unrelated_fragment()).unwrap();
+    node.finish(name, first.run, ChildExit::Lost).unwrap();
+    let view = node.show(name).unwrap();
+    let (_, cause) = next_context_due_with_cause(&view, first.run, host)
+        .unwrap_or_else(|why| panic!("not due: {why}"));
+    assert_eq!(cause, NextContextCause::HostStopped);
+}
+
+/// With a Spawn foundation unread, the stop record still refuses what the
+/// facts it can read prove: a run whose end is recorded, one a unit
+/// launched, and one another host's node parents. A run it cannot find
+/// while foundations are unread is that incomplete read, attested as
+/// pending before anything was written, never a stop recorded blind.
+#[test]
+fn an_unread_spawn_foundation_leaves_the_stop_record_refusing_what_it_can_read() {
+    use crate::spawn::PendingBeforeWrite;
+    use crate::storage::residual_fixture::{strand_in, unrelated_fragment};
+    use crate::storage::IncompleteAttachedRead;
+    let f = fixture();
+    let (agy, _) = fake_agy(&f, "unread-guard");
+    let node = node(&f, &agy);
+    let ended = living(&node, &f, "unread-ended-test");
+    node.finish(
+        "unread-ended-test",
+        ended.run,
+        ChildExit::Exited {
+            code: Some(1),
+            signal: None,
+        },
+    )
+    .unwrap();
+    let unit = f.spawn.run(&agy_request(&f, "unread-unit-test")).unwrap();
+    // A live run of the same zooid that another host's node parents.
+    let elsewhere = genid().id;
+    let other = ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+        .verifying_key()
+        .to_inline();
+    let zooid = node.show("unread-ended-test").unwrap().id;
+    let started: IntervalValue = crate::clock::point_now().unwrap();
+    node.publish(entity! { ExclusiveId::force_ref(&elsewhere) @
+        metadata::tag: KIND_RUN,
+        attrs::of: zooid,
+        attrs::host: other,
+        metadata::tag: TAG_PARENT_OWNED_RUN,
+        metadata::started_at: started,
+    })
+    .unwrap();
+    strand_in(&f.storage, DEFAULT_SCOPE_ID, unrelated_fragment());
+
+    let proven = |name: &str, run: Id| {
+        let error = node.parent_stopped(name, run).unwrap_err();
+        assert!(
+            error.downcast_ref::<IncompleteAttachedRead>().is_none(),
+            "{name}: refused on what it read, not on what it could not: {error:#}"
+        );
+    };
+    proven("unread-ended-test", ended.run);
+    proven("unread-unit-test", unit.run);
+    proven("unread-ended-test", elsewhere);
+    let error = node
+        .parent_stopped("unread-ended-test", genid().id)
+        .unwrap_err();
+    assert!(
+        error.downcast_ref::<IncompleteAttachedRead>().is_some(),
+        "{error:#}"
+    );
+    assert!(
+        error.downcast_ref::<PendingBeforeWrite>().is_some(),
+        "{error:#}"
+    );
+    let shown = node.show_read("unread-ended-test").unwrap().value;
+    assert!(
+        shown.runs.iter().all(|run| !run.parent_stopped),
+        "nothing was recorded"
+    );
+    let unit_shown = node.show_read("unread-unit-test").unwrap().value;
+    assert!(!unit_shown.runs[0].parent_stopped);
+}
+
 /// A first-only realisation of `name`'s standing declaration on agy, as a
 /// node's placement pass asks for it.
 fn first_only(f: &Fixture, name: &str) -> crate::spawn::RealiseRequest {

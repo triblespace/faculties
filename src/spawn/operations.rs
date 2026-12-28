@@ -8595,6 +8595,31 @@ pub(super) fn observe_scope_read<T>(
     label: &str,
     read: impl FnOnce(&FactArchive, &AcquiringReader<FacultySnapshot>, CollectionHandle) -> Result<T>,
 ) -> Result<crate::storage::Noted<T>> {
+    observe_scope_partial(storage, scope, label, |facts, reader, source, unread| {
+        let notes: Vec<String> = crate::storage::unread_foundations_note(label, unread)
+            .into_iter()
+            .collect();
+        let value = read(facts, reader, source)
+            .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
+        Ok(crate::storage::Noted { value, notes })
+    })
+}
+
+/// One scope's facts as its stored index has them now, with the source
+/// foundations that index does not reach yet. Nothing is maintained; with
+/// no index stored, every admitted foundation is unread. What the caller may
+/// conclude from what it does not find is its own to decide.
+pub(super) fn observe_scope_partial<T>(
+    storage: &Storage,
+    scope: Id,
+    label: &str,
+    read: impl FnOnce(
+        &FactArchive,
+        &AcquiringReader<FacultySnapshot>,
+        CollectionHandle,
+        &triblespace::core::collection::Support<blobencodings::SimpleArchive>,
+    ) -> Result<T>,
+) -> Result<T> {
     storage.with_authored(|authored, runtime| {
         let node = authored.key().id();
         let source = storage.open_collection_read_as(authored.store(), scope, &node, runtime)?;
@@ -8615,12 +8640,7 @@ pub(super) fn observe_scope_read<T>(
                     .with_context(|| format!("resolve {label} admitted foundations"))?,
             ),
         };
-        let notes: Vec<String> = crate::storage::unread_foundations_note(label, &unread)
-            .into_iter()
-            .collect();
-        let value = read(&facts, &snapshot, source.handle())
-            .map_err(|error| crate::storage::with_unread_notes(error, &notes))?;
-        Ok(crate::storage::Noted { value, notes })
+        read(&facts, &snapshot, source.handle(), &unread)
     })
 }
 

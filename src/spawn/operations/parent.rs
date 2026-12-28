@@ -377,17 +377,7 @@ impl Spawn {
     /// unit stopped: however fast the child then ends, its finish finds the
     /// tag. Nothing is stopped here.
     pub fn outlived_input(&self, name: &str, run: Id) -> Result<()> {
-        let host = self.local_host()?;
-        let view = self.show(name)?;
-        let context = view
-            .runs
-            .iter()
-            .find(|context| context.id == run)
-            .ok_or_else(|| anyhow!("run {run:x} is not one of {name}'s"))?;
-        ensure!(
-            context.parent_owned && context.parent_host == [host],
-            "run {run:x} of {name} is not parented by this host's node"
-        );
+        self.own_child(name, run, false, "reading the run that outlived its input")?;
         self.publish(entity! { ExclusiveId::force_ref(&run) @
             metadata::tag: TAG_STOPPED_UNEXITED_RUN,
         })
@@ -399,25 +389,67 @@ impl Spawn {
     /// back with the node. Only for a run this node parents that has no
     /// recorded end; a stop that follows a declaration is not this.
     pub fn parent_stopped(&self, name: &str, run: Id) -> Result<()> {
-        let host = self.local_host()?;
-        let view = self.show(name)?;
-        let context = view
-            .runs
-            .iter()
-            .find(|context| context.id == run)
-            .ok_or_else(|| anyhow!("run {run:x} is not one of {name}'s"))?;
-        ensure!(
-            context.parent_owned && context.parent_host == [host],
-            "run {run:x} of {name} is not parented by this host's node"
-        );
-        ensure!(
-            !context.ended(),
-            "run {run:x} of {name} has already ended ({}): its node did not stop it",
-            describe_end(context)
-        );
+        self.own_child(name, run, true, "reading the run its node stops")?;
         self.publish(entity! { ExclusiveId::force_ref(&run) @
             metadata::tag: TAG_PARENT_STOPPED_RUN,
         })
+    }
+
+    /// That run `run` of `name` is one this host's node parents, and, when
+    /// `live`, that it has no recorded end: what the node checks before it
+    /// records something about its own child ([`Self::parent_stopped`],
+    /// [`Self::outlived_input`]).
+    ///
+    /// Read over what is here ([`observe_scope_partial`]), not over a
+    /// complete Spawn view. The node makes these records on its way down or
+    /// past a grace, while a foundation synced from elsewhere may not be
+    /// readable yet, and a record it cannot make then is never made: on
+    /// Stars such runs ended lost and did not come back by themselves (goal
+    /// d2078513, note 3447a8bb). For a run whose own commit is read, no
+    /// unread foundation can change the answer: its parentage is committed
+    /// with the run itself ([`Self::commit`]), and its end only by the node
+    /// that parents it when it finishes the run ([`Self::finish`]), which it
+    /// has not done for a child it still holds. So the facts read decide. A
+    /// zooid or run the read does not find while foundations are unread is
+    /// that incomplete read, attested as pending before anything was written.
+    fn own_child(&self, name: &str, run: Id, live: bool, stage: &'static str) -> Result<()> {
+        let host = self.local_host()?;
+        observe_scope_partial(
+            &self.storage,
+            DEFAULT_SCOPE_ID,
+            "Spawn",
+            |facts, reader, _, unread| {
+                let unfound = |why: anyhow::Error| {
+                    if unread.is_empty() {
+                        return why;
+                    }
+                    let incomplete = crate::storage::IncompleteAttachedRead {
+                        unread: unread.clone(),
+                    };
+                    super::super::declaration::attest_prewrite_incomplete(
+                        anyhow::Error::new(incomplete).context(format!("{why:#}")),
+                        false,
+                        stage,
+                    )
+                };
+                let view = show_in(facts, reader, name).map_err(unfound)?;
+                let context = view
+                    .runs
+                    .iter()
+                    .find(|context| context.id == run)
+                    .ok_or_else(|| unfound(anyhow!("run {run:x} is not one of {name}'s")))?;
+                ensure!(
+                    context.parent_owned && context.parent_host == [host],
+                    "run {run:x} of {name} is not parented by this host's node"
+                );
+                ensure!(
+                    !live || !context.ended(),
+                    "run {run:x} of {name} has already ended ({}): its node did not stop it",
+                    describe_end(context)
+                );
+                Ok(())
+            },
+        )
     }
 
     /// This host's node-owned runs with no recorded end: what a node
