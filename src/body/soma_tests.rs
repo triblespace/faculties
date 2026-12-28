@@ -709,3 +709,62 @@ fn feel_under_soma_errors_when_soma_returns_no_samples() {
     assert!(error.contains("Soma"), "{error}");
     assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
 }
+
+/// When `/audio/direction` returns readings while
+/// `/state` fails throughout, `feel` refuses instead of reporting 0 mrad head
+/// stillness with zero head data.
+#[test]
+fn feel_under_soma_refuses_when_state_fails_even_if_audio_direction_answers() {
+    let soma = fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, LIVE.to_owned()),
+        ("GET", "/audio/direction") => (
+            200,
+            json!({
+                "angle_radians": 1.1_f32,
+                "speech_detected": false,
+                "read_unix_s": 1700000000.0,
+            })
+            .to_string(),
+        ),
+        ("GET", "/state") => (503, r#"{"error":"motors unreadable"}"#.to_owned()),
+        _ => (404, r#"{"error":"no route"}"#.to_owned()),
+    });
+    let daemon = pollen(false);
+    let device = super::device::Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), super::device::Motion::Soma);
+    let error = format!("{:#}", device.feel(std::time::Duration::from_millis(160)).unwrap_err());
+    assert!(
+        error.contains("Soma") && error.contains("0 head samples"),
+        "{error}"
+    );
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
+}
+
+/// A single `/state` reading cannot establish head
+/// displacement, so `feel` refuses cleanly.
+#[test]
+fn feel_under_soma_refuses_single_head_sample() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_srv = Arc::clone(&polls);
+    let soma = fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, LIVE.to_owned()),
+        ("GET", "/audio/direction") => (200, "null".to_owned()),
+        ("GET", "/state") => {
+            if polls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                (200, state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true))
+            } else {
+                (503, r#"{"error":"lost state"}"#.to_owned())
+            }
+        }
+        _ => (404, r#"{"error":"no route"}"#.to_owned()),
+    });
+    let daemon = pollen(false);
+    let device = super::device::Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), super::device::Motion::Soma);
+    let error = format!("{:#}", device.feel(std::time::Duration::from_millis(160)).unwrap_err());
+    assert!(
+        error.contains("Soma") && error.contains("1 head sample,") && error.contains("0 DOA samples"),
+        "{error}"
+    );
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
+}

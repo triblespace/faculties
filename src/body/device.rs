@@ -289,14 +289,24 @@ impl Device {
                     })
                 },
             );
-            if felt.samples == 0 {
-                bail!("felt nothing back from Soma — is Soma running?");
+            if felt.head_samples < 2 {
+                bail!(
+                    "felt too few head pose samples from Soma ({} head sample{}, {} DOA sample{}) — need at least 2 head samples to measure deflection",
+                    felt.head_samples,
+                    if felt.head_samples == 1 { "" } else { "s" },
+                    felt.doa_samples,
+                    if felt.doa_samples == 1 { "" } else { "s" }
+                );
             }
             return Ok(felt);
         }
         let felt = feel_window(&self.daemon, duration);
-        if felt.samples == 0 {
-            bail!("felt nothing back from the daemon — is the Reachy Mini running?");
+        if felt.head_samples < 2 {
+            bail!(
+                "felt too few head pose samples from the daemon ({} head sample{}) — is the Reachy Mini running?",
+                felt.head_samples,
+                if felt.head_samples == 1 { "" } else { "s" }
+            );
         }
         Ok(felt)
     }
@@ -620,6 +630,8 @@ fn read_state(daemon: &str) -> Result<[f64; 9]> {
 #[derive(Clone, Debug)]
 pub struct Felt {
     pub samples: usize,
+    pub head_samples: usize,
+    pub doa_samples: usize,
     pub sweeps: usize,  // count of >SWEEP_DEG moves within a ~SWEEP_WIN window
     pub angle_min: f64, // degrees
     pub angle_max: f64,
@@ -793,6 +805,8 @@ where
 
     Felt {
         samples,
+        head_samples,
+        doa_samples: a_series.len(),
         sweeps,
         angle_min: if angle_min.is_finite() {
             angle_min

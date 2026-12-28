@@ -543,9 +543,9 @@ pub fn execute_with_store_and_stop(
                     }
                 } else if !loop_ {
                     out.line(format!(
-                        "quiet — I didn't feel a touch. (head still to {:.0} mrad over {} samples.)",
+                        "quiet — I didn't feel a touch. (head still to {:.0} mrad over {} head samples.)",
                         felt.head_deflect * 1000.0,
-                        felt.samples
+                        felt.head_samples
                     ))?;
                 }
                 if !loop_ {
