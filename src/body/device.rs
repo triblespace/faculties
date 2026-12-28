@@ -271,12 +271,28 @@ impl Device {
         Ok(())
     }
     pub fn feel(&self, duration: Duration) -> Result<Felt> {
-        if self.soma_head()?.is_some() {
-            bail!(
-                "feel reads the daemon's audio direction and head, and Soma holds the motors: \
-                 the robot's Soma build serves no audio direction (no hw-audio-direction), \
-                 so there is nothing to feel with until the daemon has the head again"
+        if let Some(soma) = self.soma_head()? {
+            let felt = feel_window_with(
+                duration,
+                || match soma.audio_direction() {
+                    Ok(Some(reading)) => DoaSample::Reading {
+                        angle_deg: f64::from(reading.angle_radians).to_degrees(),
+                        speech_detected: reading.speech_detected,
+                    },
+                    Ok(None) => DoaSample::Absent,
+                    Err(_) => DoaSample::Error,
+                },
+                || {
+                    soma.state().ok().map(|s| {
+                        let [_, _, _, r, p, y, _, _, _] = s.reals();
+                        [r, p, y]
+                    })
+                },
             );
+            if felt.samples == 0 {
+                bail!("felt nothing back from Soma — is Soma running?");
+            }
+            return Ok(felt);
         }
         let felt = feel_window(&self.daemon, duration);
         if felt.samples == 0 {
@@ -625,23 +641,18 @@ impl Felt {
     }
 }
 
-/// Sample the mic-array DOA (and the head encoders) for `secs` and summarise
-/// the touch signature.
+enum DoaSample {
+    Reading {
+        angle_deg: f64,
+        speech_detected: bool,
+    },
+    Absent,
+    Error,
+}
+
+/// Sample the mic-array DOA (and the head encoders) from Pollen for `duration`.
 fn feel_window(daemon: &str, duration: Duration) -> Felt {
-    const SWEEP_DEG: f64 = 15.0; // a "sweep" = this much DOA travel…
-    const SWEEP_WIN: f64 = 0.6; // …within this window (s)
     let client = http();
-    let start = Instant::now();
-    let dur = duration;
-    let secs = duration.as_secs_f64();
-
-    let mut t_series: Vec<f64> = Vec::new();
-    let mut a_series: Vec<f64> = Vec::new(); // degrees
-    let mut speech_ticks = 0usize;
-    let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut pmin, mut pmax) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
-
     let get = |path: &str| -> Option<serde_json::Value> {
         client
             .get(format!("{daemon}{path}"))
@@ -650,30 +661,81 @@ fn feel_window(daemon: &str, duration: Duration) -> Felt {
             .and_then(|r| r.text().ok())
             .and_then(|b| serde_json::from_str(&b).ok())
     };
+    feel_window_with(
+        duration,
+        || match get("/api/state/doa") {
+            Some(d) => match d["angle"].as_f64() {
+                Some(a) => DoaSample::Reading {
+                    angle_deg: a.to_degrees(),
+                    speech_detected: d["speech_detected"].as_bool().unwrap_or(false),
+                },
+                None => DoaSample::Absent,
+            },
+            None => DoaSample::Error,
+        },
+        || {
+            let s = get("/api/state/full")?;
+            let h = &s["head_pose"];
+            Some([h["roll"].as_f64()?, h["pitch"].as_f64()?, h["yaw"].as_f64()?])
+        },
+    )
+}
+
+/// Sample mic-array DOA and head orientation for `duration` and summarise the
+/// touch signature, keeping DOA absence (`null`) distinct from HTTP errors.
+fn feel_window_with<FDoa, FRpy>(
+    duration: Duration,
+    mut sample_doa: FDoa,
+    mut sample_rpy: FRpy,
+) -> Felt
+where
+    FDoa: FnMut() -> DoaSample,
+    FRpy: FnMut() -> Option<[f64; 3]>,
+{
+    const SWEEP_DEG: f64 = 15.0; // a "sweep" = this much DOA travel…
+    const SWEEP_WIN: f64 = 0.6; // …within this window (s)
+    let start = Instant::now();
+    let dur = duration;
+    let secs = duration.as_secs_f64();
+
+    let mut t_series: Vec<f64> = Vec::new();
+    let mut a_series: Vec<f64> = Vec::new(); // degrees
+    let mut speech_ticks = 0usize;
+    let mut doa_absent = 0usize;
+    let mut doa_errors = 0usize;
+    let mut head_samples = 0usize;
+    let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut pmin, mut pmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
 
     while start.elapsed() < dur {
         let t = start.elapsed().as_secs_f64();
-        if let Some(d) = get("/api/state/doa") {
-            if let Some(a) = d["angle"].as_f64() {
+        match sample_doa() {
+            DoaSample::Reading {
+                angle_deg,
+                speech_detected,
+            } => {
                 t_series.push(t);
-                a_series.push(a.to_degrees());
+                a_series.push(angle_deg);
+                if speech_detected {
+                    speech_ticks += 1;
+                }
             }
-            if d["speech_detected"].as_bool().unwrap_or(false) {
-                speech_ticks += 1;
+            DoaSample::Absent => {
+                doa_absent += 1;
+            }
+            DoaSample::Error => {
+                doa_errors += 1;
             }
         }
-        if let Some(s) = get("/api/state/full") {
-            let h = &s["head_pose"];
-            if let (Some(r), Some(p), Some(y)) =
-                (h["roll"].as_f64(), h["pitch"].as_f64(), h["yaw"].as_f64())
-            {
-                rmin = rmin.min(r);
-                rmax = rmax.max(r);
-                pmin = pmin.min(p);
-                pmax = pmax.max(p);
-                ymin = ymin.min(y);
-                ymax = ymax.max(y);
-            }
+        if let Some([r, p, y]) = sample_rpy() {
+            head_samples += 1;
+            rmin = rmin.min(r);
+            rmax = rmax.max(r);
+            pmin = pmin.min(p);
+            pmax = pmax.max(p);
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -708,21 +770,29 @@ fn feel_window(daemon: &str, duration: Duration) -> Felt {
     let angle_min = a_series.iter().cloned().fold(f64::INFINITY, f64::min);
     let angle_max = a_series.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let head_deflect = (rmax - rmin).max(pmax - pmin).max(ymax - ymin).max(0.0);
+    let samples = head_samples.max(a_series.len());
 
     let signature_json = serde_json::json!({
         "modality": "touch",
         "sweeps": sweeps,
-        "angle_deg": { "min": angle_min, "max": angle_max },
+        "angle_deg": {
+            "min": angle_min.is_finite().then_some(angle_min),
+            "max": angle_max.is_finite().then_some(angle_max),
+        },
         "max_speed_deg_s": max_speed,
-        "head_deflect_rad": head_deflect,
+        "head_deflect_rad": if head_deflect.is_finite() { head_deflect } else { 0.0 },
         "speech_ticks": speech_ticks,
-        "samples": a_series.len(),
+        "samples": samples,
+        "head_samples": head_samples,
+        "doa_samples": a_series.len(),
+        "doa_absent": doa_absent,
+        "doa_errors": doa_errors,
         "secs": secs,
     })
     .to_string();
 
     Felt {
-        samples: a_series.len(),
+        samples,
         sweeps,
         angle_min: if angle_min.is_finite() {
             angle_min

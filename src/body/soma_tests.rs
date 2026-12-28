@@ -8,6 +8,7 @@ use clap::Parser;
 use serde_json::{json, Value};
 use soma_client::gaze::{pose_from_xyz_rpy, Pose};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -583,31 +584,128 @@ fn observe_takes_its_frame_from_somas_camera() {
     assert!(gets.contains(&"/camera/frame".to_owned()), "{gets:?}");
 }
 
-/// `feel` reads the daemon's audio direction and head, which Soma does not
-/// replace on the robot's build: under the Soma head it says so instead of
-/// reporting that it felt nothing.
+/// `feel` under Soma samples Soma's own `/state` and `/audio/direction`
+/// without calling Pollen, detecting both head deflection and DOA sweeps.
 #[test]
-fn feel_under_soma_says_why_it_cannot() {
-    let soma = soma(
-        LIVE,
-        state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
-        (200, "{}"),
-    );
+fn feel_under_soma_reads_state_and_audio_direction() {
+    let state_polls = Arc::new(AtomicUsize::new(0));
+    let state_polls_srv = Arc::clone(&state_polls);
+    let doa_polls = Arc::new(AtomicUsize::new(0));
+    let doa_polls_srv = Arc::clone(&doa_polls);
+    let soma = fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, LIVE.to_owned()),
+        ("GET", "/state") => {
+            let n = state_polls_srv.fetch_add(1, Ordering::SeqCst);
+            let roll = if n % 2 == 0 { 0.0 } else { 0.14 };
+            (
+                200,
+                state(pose_from_xyz_rpy([0.0, 0.0, 0.0, roll, 0.0, 0.0]), 0.0, [0.0; 2], true),
+            )
+        }
+        ("GET", "/audio/direction") => {
+            let n = doa_polls_srv.fetch_add(1, Ordering::SeqCst);
+            let angle = if n % 2 == 0 { 0.5_f32 } else { 1.4_f32 };
+            (
+                200,
+                json!({
+                    "angle_radians": angle,
+                    "speech_detected": n % 2 == 1,
+                    "read_unix_s": 1700000000.0 + n as f64 * 0.05,
+                })
+                .to_string(),
+            )
+        }
+        _ => (404, r#"{"error":"no route"}"#.to_owned()),
+    });
     let daemon = pollen(false);
-    let (result, _) = run(&[
-        "body",
-        "--daemon",
-        &daemon.base,
-        "--soma",
-        &soma.base,
-        "feel",
-        "--secs",
-        "0.2",
-    ]);
-    let error = format!("{:#}", result.unwrap_err());
-    assert!(
-        error.contains("Soma") && error.contains("audio direction"),
-        "{error}"
-    );
+    let device = super::device::Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), super::device::Motion::Soma);
+    let felt = device.feel(std::time::Duration::from_millis(220)).unwrap();
+    assert!(felt.touched(), "head deflection must register as touched: {felt:?}");
+    assert!(felt.head_deflect > 0.10, "expected ~0.14 rad deflect: {felt:?}");
+    assert!(felt.sweeps >= 1, "expected DOA sweep >= 1: {felt:?}");
+    assert!(felt.speech_ticks >= 1, "expected speech_ticks >= 1: {felt:?}");
+    let sig: Value = serde_json::from_str(&felt.signature_json).unwrap();
+    assert!(sig["head_samples"].as_u64().unwrap() >= 2, "{sig}");
+    assert!(sig["doa_samples"].as_u64().unwrap() >= 2, "{sig}");
+    assert_eq!(sig["doa_absent"], 0, "{sig}");
+    assert_eq!(sig["doa_errors"], 0, "{sig}");
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
+}
+
+/// When Soma serves `/audio/direction` as `null` (disabled or board absent),
+/// `feel` still measures head deflection from `/state` and reports `doa_samples=0`
+/// and `doa_absent>0` honestly without touching Pollen.
+#[test]
+fn feel_under_soma_handles_null_audio_direction_with_head_deflection() {
+    let state_polls = Arc::new(AtomicUsize::new(0));
+    let state_polls_srv = Arc::clone(&state_polls);
+    let soma = fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, LIVE.to_owned()),
+        ("GET", "/state") => {
+            let n = state_polls_srv.fetch_add(1, Ordering::SeqCst);
+            let pitch = if n % 2 == 0 { 0.0 } else { 0.09 };
+            (
+                200,
+                state(pose_from_xyz_rpy([0.0, 0.0, 0.0, 0.0, pitch, 0.0]), 0.0, [0.0; 2], true),
+            )
+        }
+        ("GET", "/audio/direction") => (200, "null".to_owned()),
+        _ => (404, r#"{"error":"no route"}"#.to_owned()),
+    });
+    let daemon = pollen(false);
+    let device = super::device::Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), super::device::Motion::Soma);
+    let felt = device.feel(std::time::Duration::from_millis(180)).unwrap();
+    assert!(felt.touched(), "head deflection must trigger even with null DOA: {felt:?}");
+    assert_eq!(felt.sweeps, 0);
+    assert_eq!(felt.speech_ticks, 0);
+    let sig: Value = serde_json::from_str(&felt.signature_json).unwrap();
+    assert!(sig["head_samples"].as_u64().unwrap() >= 2, "{sig}");
+    assert_eq!(sig["doa_samples"], 0, "{sig}");
+    assert!(sig["doa_absent"].as_u64().unwrap() >= 2, "{sig}");
+    assert_eq!(sig["doa_errors"], 0, "{sig}");
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
+}
+
+/// An HTTP 503 from Soma `/audio/direction` is counted in `doa_errors` rather
+/// than silently collapsed into `doa_absent`.
+#[test]
+fn feel_under_soma_records_audio_direction_http_error_honestly() {
+    let soma = fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, LIVE.to_owned()),
+        ("GET", "/state") => (
+            200,
+            state(pose_from_xyz_rpy([0.0; 6]), 0.0, [0.0; 2], true),
+        ),
+        ("GET", "/audio/direction") => (503, r#"{"error":"usb busy"}"#.to_owned()),
+        _ => (404, r#"{"error":"no route"}"#.to_owned()),
+    });
+    let daemon = pollen(false);
+    let device = super::device::Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), super::device::Motion::Soma);
+    let felt = device.feel(std::time::Duration::from_millis(160)).unwrap();
+    assert!(!felt.touched());
+    let sig: Value = serde_json::from_str(&felt.signature_json).unwrap();
+    assert!(sig["head_samples"].as_u64().unwrap() >= 1, "{sig}");
+    assert_eq!(sig["doa_samples"], 0, "{sig}");
+    assert_eq!(sig["doa_absent"], 0, "{sig}");
+    assert!(sig["doa_errors"].as_u64().unwrap() >= 1, "{sig}");
+    assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
+}
+
+/// If Soma answers neither `/state` nor `/audio/direction`, `feel` fails
+/// cleanly naming Soma without falling back to Pollen.
+#[test]
+fn feel_under_soma_errors_when_soma_returns_no_samples() {
+    let soma = fake(move |method, path, _| match (method, path) {
+        ("GET", "/api/daemon/status") => (200, LIVE.to_owned()),
+        _ => (503, r#"{"error":"down"}"#.to_owned()),
+    });
+    let daemon = pollen(true);
+    let device = super::device::Device::new(daemon.base.clone())
+        .with_soma(soma.base.clone(), super::device::Motion::Soma);
+    let error = format!("{:#}", device.feel(std::time::Duration::from_millis(150)).unwrap_err());
+    assert!(error.contains("Soma"), "{error}");
     assert!(daemon.seen().is_empty(), "{:?}", daemon.seen());
 }

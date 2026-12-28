@@ -242,9 +242,17 @@ impl SomaHead {
         self.post("/motion/goto", Some(&request), wait)
     }
 
+    /// Read one mic-array direction-of-arrival snapshot from Soma (`GET /audio/direction`).
+    /// `Ok(None)` means audio direction is disabled or the board is absent; HTTP/transport
+    /// failures stay `Err`.
+    pub fn audio_direction(&self) -> Result<Option<soma_client::audio_direction::Reading>> {
+        soma_client::audio_direction::read(&self.client, &self.base)
+    }
+
     pub fn pose(&self) -> Result<PoseObservation> {
         let state = self.state()?;
-        let touch = soma_client::audio_direction::read(&self.client, &self.base)
+        let touch = self
+            .audio_direction()
             .ok()
             .flatten()
             .map(|reading| {
