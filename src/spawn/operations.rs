@@ -10957,7 +10957,7 @@ mod tests {
     #[test]
     fn despawned_since_watched_survives_unindexed_foundations_and_invalidates_on_rank9_update() {
         let f = fixture();
-        let before_start = hifitime::Epoch::now().unwrap();
+        let before_start = crate::clock::now().unwrap();
         let launched = f
             .spawn
             .run(&f.request("Resident watched across unindexed shared-collection commits."))
