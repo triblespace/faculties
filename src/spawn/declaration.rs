@@ -1624,18 +1624,35 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// [`Spawn::spawn`]'s first read, of the spawner's persona, could not
+/// A strictly pre-write read inside [`Spawn::spawn`], [`Spawn::realise`],
+/// [`Spawn::next_context`], [`Spawn::run`], or [`Spawn::commit`] could not
 /// complete because a foundation it selects is not readable yet (a typed
 /// [`crate::storage::IncompleteAttachedRead`], kept as this error's
-/// source). That read comes before anything the call writes, and it is
-/// read-only: this call wrote nothing, so the same spawn can be asked
-/// again. Only that read is attested. Spawn's later reads, Relations reads
-/// elsewhere and reads inside a submission keep their own errors, because
-/// a brief, a name or a declaration may already have been written by then.
+/// source). Because that read came before anything the call wrote, the
+/// caller may safely prepare indexes and ask again. Any read after a write
+/// has been published (or inside [`Spawn::spawn`] after its first persona
+/// read) keeps its own unattested error.
 #[derive(Debug)]
 pub struct PendingBeforeWrite {
     /// What was being read.
     pub stage: &'static str,
+}
+
+pub(crate) fn attest_prewrite_incomplete(
+    error: anyhow::Error,
+    wrote: bool,
+    stage: &'static str,
+) -> anyhow::Error {
+    if !wrote
+        && error
+            .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+            .is_some()
+        && error.downcast_ref::<PendingBeforeWrite>().is_none()
+    {
+        error.context(PendingBeforeWrite { stage })
+    } else {
+        error
+    }
 }
 
 impl std::fmt::Display for PendingBeforeWrite {
@@ -2131,275 +2148,277 @@ impl Spawn {
     /// A [`Refusal`] starts and writes nothing. An unreadable store, unknown
     /// zooid or launch failure returns `Err`.
     pub fn realise(&self, request: &RealiseRequest) -> Result<Realised> {
-        let host = self.local_host()?;
-        let view = self.show(&request.name)?;
-        if let Some(expected) = request.declaration {
-            let standing: Vec<Id> = view.declared.heads.iter().map(|head| head.id).collect();
-            if standing != [expected] {
-                return Ok(Realised::Refused(Refusal::Changed { expected, standing }));
-            }
-        }
-        let head = match view.declared.heads.as_slice() {
-            [head] => head,
-            [] => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(
-                    "it declares nothing".to_owned(),
-                )));
-            }
-            several => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
-                    "{} declarations stand and none follows the others",
-                    several.len()
-                ))));
-            }
-        };
-        match head.single_place() {
-            Ok(Place::Host(own)) if own == host => {}
-            Ok(Place::Rest) => {
-                return Ok(Realised::Refused(Refusal::AtRest {
-                    despawn: head.despawn,
-                }));
-            }
-            Ok(_) => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
-                    "it declares {} (declaration {:x})",
-                    head.describe_place(),
-                    head.id
-                ))));
-            }
-            Err(why) => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
-                    "{why:#}"
-                ))));
-            }
-        }
-        match head.model_spec.as_slice() {
-            [] => {}
-            [spec] => return Ok(Realised::Refused(Refusal::BindsModel(*spec))),
-            several => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
-                    "declaration {:x} binds {} models",
-                    head.id,
-                    several.len()
-                ))));
-            }
-        }
-        let launch = match head.launch() {
-            Ok(launch) => launch,
-            Err(why) => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
-                    "{why:#}"
-                ))));
-            }
-        };
-        // The standalone local command has no per-run tool dispatcher.
-        // It can only represent the full primary workspace, never a subset
-        // or additional connections. Verify the actual publication here too.
-        if !self.has_scoped_transport()
-            && (launch.rights.is_some() || self.storage().selected_workspace().is_some())
-        {
-            if request.provider.or(launch.provider) != Some(Provider::Local) {
-                bail!("scoped declaration requires a node-owned tool transport");
-            }
-            let placed = self.placed(host)?;
-            let placement = placed
-                .here()
-                .find(|p| p.declaration == head.id && p.zooid == view.id)
-                .ok_or_else(|| anyhow!("placement changed before local launch"))?;
-            let primary = Rights::primary(self.storage())?;
-            if launch.rights.as_ref().is_some_and(|r| r != &primary)
-                || Rights::for_placement(self.storage(), placement)? != primary
-            {
-                bail!("standalone local command requires verified full primary rights");
-            }
-        }
-        let occurrence = match request.occurrence {
-            // A due turn waiting for the zooid is what any start of it
-            // realises: a node that asks for a first context, or someone by
-            // hand, takes it up rather than starting beside it. One this host
-            // cannot run refuses the start: a fresh context in its place
-            // would answer a turn it never ran.
-            None => super::occurrence::pending(&view.occurrences),
-            Some(id) => {
-                let Some(occurrence) = view.occurrences.iter().find(|o| o.id == id) else {
-                    bail!("occurrence {id:x} is not {}'s", view.name);
-                };
-                Some(occurrence)
-            }
-        };
-        if let Some(refusal) = occurrence.and_then(|o| occurrence_refusal(o, host)) {
-            return Ok(Realised::Refused(refusal));
-        }
-        let unit = super::unit_for(&view.name);
-        let state = self.unit_state(&unit)?;
-        if super::operations::is_running(&state) {
-            // One context at a time: the occurrence stays pending.
-            return Ok(Realised::Refused(Refusal::AlreadyRunning { unit, state }));
-        }
-        // Nothing due: a first context only for a zooid that has not lived
-        // since it was last placed from rest. A move continues the zooid; it
-        // never mints a fresh first context of one that already lived.
-        if request.first_only && occurrence.is_none() {
-            if let Some(run) = self.realised_by(view.id, head.id)? {
-                return Ok(Realised::Refused(Refusal::AlreadyRealised { run }));
-            }
-        }
-        let local_workdir = match occurrence.map(|o| o.workdir_on(host)).transpose() {
-            Ok(workdir) => workdir.flatten(),
-            // occurrence_refusal said yes; a merge between the two reads
-            // still refuses rather than starts.
-            Err(why) => {
-                return Ok(Realised::Refused(Refusal::NotPlacedHere(format!(
-                    "{why:#}"
-                ))));
-            }
-        };
-        let brief = view.briefed.current_text.clone().ok_or_else(|| {
-            anyhow!(
-                "its brief {} is not here",
-                super::handle_text(view.briefed.current)
-            )
-        })?;
-        let latest = view.runs.last();
-        let one = |values: &[String]| match values {
-            [value] => Some(value.clone()),
-            _ => None,
-        };
-        // The caller's own, then the occurrence's directory on this host,
-        // then the declaration's portable working directory under this host's root,
-        // then the latest run's.
-        let made = |dir: PathBuf| -> Result<PathBuf> {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| anyhow!("working directory {}: {e}", dir.display()))?;
-            Ok(dir)
-        };
-        let workdir = match (
-            &request.workdir,
-            local_workdir,
-            &launch.relative_workdir,
-            latest.and_then(|run| one(&run.workdir)),
-        ) {
-            (Some(workdir), ..) => workdir.clone(),
-            (None, Some(workdir), ..) => made(PathBuf::from(workdir))?,
-            (None, None, Some(relative_workdir), _) => {
-                made(workdir_root(request.workdir_root.as_deref())?.join(relative_workdir))?
-            }
-            (None, None, None, Some(workdir)) => PathBuf::from(workdir),
-            (None, None, None, None) => bail!(
-                "a context of {} needs a working directory from the host or --relative-workdir on its \
-                 declaration: {}",
-                view.name,
-                if latest.is_some() {
-                    "its latest run records none, or several"
-                } else {
-                    "it has never run"
+        let prepared = (|| -> Result<std::result::Result<(super::RunRequest, Option<(Id, Vec<Id>, String)>), Refusal>> {
+            let host = self.local_host()?;
+            let view = self.show(&request.name)?;
+            if let Some(expected) = request.declaration {
+                let standing: Vec<Id> = view.declared.heads.iter().map(|head| head.id).collect();
+                if standing != [expected] {
+                    return Ok(Err(Refusal::Changed { expected, standing }));
                 }
-            ),
-        };
-        let effort = request
-            .effort
-            .clone()
-            .or_else(|| launch.effort.clone())
-            .or_else(|| latest.and_then(|run| one(&run.effort)))
-            .unwrap_or_else(|| "high".to_owned());
-        let provider = match (
-            request.provider,
-            launch.provider,
-            latest.and_then(|run| one(&run.provider)),
-        ) {
-            (Some(provider), ..) => provider,
-            (None, Some(provider), _) => provider,
-            (None, None, Some(name)) => Provider::parse(&name)?,
-            (None, None, None) => Provider::Claude,
-        };
-        let (provider, account) = if launch.addressed_only && provider == Provider::Auto {
-            let choice = self.demand_offer(&view, head.id)?;
-            (choice.provider, choice.account)
-        } else if launch.scheduled && provider == Provider::Auto {
-            let choice = self.scheduled_auto_offer()?;
-            (choice.provider, choice.account)
-        } else {
-            (provider, None)
-        };
-        let mut declared_cover = head.cover()?;
-        // A host overriding the declared provider needs its own capacity.
-        // An explicit cover on this realisation still takes precedence.
-        if launch.provider.is_some_and(|declared| declared != provider) {
-            declared_cover.window = None;
-        }
-        let cover = match (
-            request.cover.percent.is_some() || request.cover.window.is_some(),
-            declared_cover.percent.is_some() || declared_cover.window.is_some(),
-            latest,
-        ) {
-            (true, _, _) => request.cover,
-            (false, true, _) => declared_cover,
-            (false, false, Some(run)) => super::operations::inherited_cover(run, provider)?,
-            (false, false, None) => super::CoverWish::default(),
-        };
-        let relations = Relations::with_storage(self.storage().clone());
-        let is_active = |id: Id| -> Result<bool> {
-            Ok(relations
-                .person_state(&format!("{id:x}"))?
-                .is_some_and(|state| !state.retired))
-        };
-        let spawner = match (&request.spawner, latest.map(|run| run.spawner.as_slice())) {
-            (Some(spawner), _) => spawner.clone(),
-            (None, Some([spawner])) => {
-                if is_active(*spawner)? {
-                    relations.label(*spawner)?
-                } else if let [author] = head.author.as_slice() {
-                    if is_active(*author)? {
-                        relations.label(*author)?
+            }
+            let head = match view.declared.heads.as_slice() {
+                [head] => head,
+                [] => {
+                    return Ok(Err(Refusal::NotPlacedHere(
+                        "it declares nothing".to_owned(),
+                    )));
+                }
+                several => {
+                    return Ok(Err(Refusal::NotPlacedHere(format!(
+                        "{} declarations stand and none follows the others",
+                        several.len()
+                    ))));
+                }
+            };
+            match head.single_place() {
+                Ok(Place::Host(own)) if own == host => {}
+                Ok(Place::Rest) => {
+                    return Ok(Err(Refusal::AtRest {
+                        despawn: head.despawn,
+                    }));
+                }
+                Ok(_) => {
+                    return Ok(Err(Refusal::NotPlacedHere(format!(
+                        "it declares {} (declaration {:x})",
+                        head.describe_place(),
+                        head.id
+                    ))));
+                }
+                Err(why) => {
+                    return Ok(Err(Refusal::NotPlacedHere(format!("{why:#}"))));
+                }
+            }
+            match head.model_spec.as_slice() {
+                [] => {}
+                [spec] => return Ok(Err(Refusal::BindsModel(*spec))),
+                several => {
+                    return Ok(Err(Refusal::NotPlacedHere(format!(
+                        "declaration {:x} binds {} models",
+                        head.id,
+                        several.len()
+                    ))));
+                }
+            }
+            let launch = match head.launch() {
+                Ok(launch) => launch,
+                Err(why) => {
+                    return Ok(Err(Refusal::NotPlacedHere(format!("{why:#}"))));
+                }
+            };
+            // The standalone local command has no per-run tool dispatcher.
+            // It can only represent the full primary workspace, never a subset
+            // or additional connections. Verify the actual publication here too.
+            if !self.has_scoped_transport()
+                && (launch.rights.is_some() || self.storage().selected_workspace().is_some())
+            {
+                if request.provider.or(launch.provider) != Some(Provider::Local) {
+                    bail!("scoped declaration requires a node-owned tool transport");
+                }
+                let placed = self.placed(host)?;
+                let placement = placed
+                    .here()
+                    .find(|p| p.declaration == head.id && p.zooid == view.id)
+                    .ok_or_else(|| anyhow!("placement changed before local launch"))?;
+                let primary = Rights::primary(self.storage())?;
+                if launch.rights.as_ref().is_some_and(|r| r != &primary)
+                    || Rights::for_placement(self.storage(), placement)? != primary
+                {
+                    bail!("standalone local command requires verified full primary rights");
+                }
+            }
+            let occurrence = match request.occurrence {
+                // A due turn waiting for the zooid is what any start of it
+                // realises: a node that asks for a first context, or someone by
+                // hand, takes it up rather than starting beside it. One this host
+                // cannot run refuses the start: a fresh context in its place
+                // would answer a turn it never ran.
+                None => super::occurrence::pending(&view.occurrences),
+                Some(id) => {
+                    let Some(occurrence) = view.occurrences.iter().find(|o| o.id == id) else {
+                        bail!("occurrence {id:x} is not {}'s", view.name);
+                    };
+                    Some(occurrence)
+                }
+            };
+            if let Some(refusal) = occurrence.and_then(|o| occurrence_refusal(o, host)) {
+                return Ok(Err(refusal));
+            }
+            let unit = super::unit_for(&view.name);
+            let state = self.unit_state(&unit)?;
+            if super::operations::is_running(&state) {
+                // One context at a time: the occurrence stays pending.
+                return Ok(Err(Refusal::AlreadyRunning { unit, state }));
+            }
+            // Nothing due: a first context only for a zooid that has not lived
+            // since it was last placed from rest. A move continues the zooid; it
+            // never mints a fresh first context of one that already lived.
+            if request.first_only && occurrence.is_none() {
+                if let Some(run) = self.realised_by(view.id, head.id)? {
+                    return Ok(Err(Refusal::AlreadyRealised { run }));
+                }
+            }
+            let local_workdir = match occurrence.map(|o| o.workdir_on(host)).transpose() {
+                Ok(workdir) => workdir.flatten(),
+                // occurrence_refusal said yes; a merge between the two reads
+                // still refuses rather than starts.
+                Err(why) => {
+                    return Ok(Err(Refusal::NotPlacedHere(format!("{why:#}"))));
+                }
+            };
+            let brief = view.briefed.current_text.clone().ok_or_else(|| {
+                anyhow!(
+                    "its brief {} is not here",
+                    super::handle_text(view.briefed.current)
+                )
+            })?;
+            let latest = view.runs.last();
+            let one = |values: &[String]| match values {
+                [value] => Some(value.clone()),
+                _ => None,
+            };
+            // The caller's own, then the occurrence's directory on this host,
+            // then the declaration's portable working directory under this host's root,
+            // then the latest run's.
+            let made = |dir: PathBuf| -> Result<PathBuf> {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| anyhow!("working directory {}: {e}", dir.display()))?;
+                Ok(dir)
+            };
+            let workdir = match (
+                &request.workdir,
+                local_workdir,
+                &launch.relative_workdir,
+                latest.and_then(|run| one(&run.workdir)),
+            ) {
+                (Some(workdir), ..) => workdir.clone(),
+                (None, Some(workdir), ..) => made(PathBuf::from(workdir))?,
+                (None, None, Some(relative_workdir), _) => {
+                    made(workdir_root(request.workdir_root.as_deref())?.join(relative_workdir))?
+                }
+                (None, None, None, Some(workdir)) => PathBuf::from(workdir),
+                (None, None, None, None) => bail!(
+                    "a context of {} needs a working directory from the host or --relative-workdir on its \
+                     declaration: {}",
+                    view.name,
+                    if latest.is_some() {
+                        "its latest run records none, or several"
+                    } else {
+                        "it has never run"
+                    }
+                ),
+            };
+            let effort = request
+                .effort
+                .clone()
+                .or_else(|| launch.effort.clone())
+                .or_else(|| latest.and_then(|run| one(&run.effort)))
+                .unwrap_or_else(|| "high".to_owned());
+            let provider = match (
+                request.provider,
+                launch.provider,
+                latest.and_then(|run| one(&run.provider)),
+            ) {
+                (Some(provider), ..) => provider,
+                (None, Some(provider), _) => provider,
+                (None, None, Some(name)) => Provider::parse(&name)?,
+                (None, None, None) => Provider::Claude,
+            };
+            let (provider, account) = if launch.addressed_only && provider == Provider::Auto {
+                let choice = self.demand_offer(&view, head.id)?;
+                (choice.provider, choice.account)
+            } else if launch.scheduled && provider == Provider::Auto {
+                let choice = self.scheduled_auto_offer()?;
+                (choice.provider, choice.account)
+            } else {
+                (provider, None)
+            };
+            let mut declared_cover = head.cover()?;
+            // A host overriding the declared provider needs its own capacity.
+            // An explicit cover on this realisation still takes precedence.
+            if launch.provider.is_some_and(|declared| declared != provider) {
+                declared_cover.window = None;
+            }
+            let cover = match (
+                request.cover.percent.is_some() || request.cover.window.is_some(),
+                declared_cover.percent.is_some() || declared_cover.window.is_some(),
+                latest,
+            ) {
+                (true, _, _) => request.cover,
+                (false, true, _) => declared_cover,
+                (false, false, Some(run)) => super::operations::inherited_cover(run, provider)?,
+                (false, false, None) => super::CoverWish::default(),
+            };
+            let relations = Relations::with_storage(self.storage().clone());
+            let is_active = |id: Id| -> Result<bool> {
+                Ok(relations
+                    .person_state(&format!("{id:x}"))?
+                    .is_some_and(|state| !state.retired))
+            };
+            let spawner = match (&request.spawner, latest.map(|run| run.spawner.as_slice())) {
+                (Some(spawner), _) => spawner.clone(),
+                (None, Some([spawner])) => {
+                    if is_active(*spawner)? {
+                        relations.label(*spawner)?
+                    } else if let [author] = head.author.as_slice() {
+                        if is_active(*author)? {
+                            relations.label(*author)?
+                        } else {
+                            relations.label(*spawner)?
+                        }
                     } else {
                         relations.label(*spawner)?
                     }
-                } else {
-                    relations.label(*spawner)?
                 }
-            }
-            _ => match head.author.as_slice() {
-                [author] => relations.label(*author)?,
-                _ => bail!(
-                    "who {} messages when its context ends is unknown: its latest run names no \
-                     one spawner and its declaration no one author. Pass --spawner",
-                    view.name
-                ),
-            },
-        };
-        // A zooid born of a goal notes each realisation on it, as a goal
-        // launch always did.
-        let goal = match view.goal.as_slice() {
-            [goal] => {
-                let reading = crate::goals::Goals::with_storage(self.storage().clone())
-                    .reading(&format!("{goal:x}"))?;
-                let about = super::goal_brief(&reading, None).about;
-                Some((*goal, view.goal_revision.clone(), about))
-            }
-            _ => None,
-        };
-        let launched = match self.run_for_goal(
-            &super::RunRequest {
-                brief,
-                workdir,
-                effort,
-                spawner,
-                provider,
-                cover,
-                zooid: super::ZooidWish {
-                    name: Some(view.name.clone()),
-                    resident: request.resident,
-                    previous_context: None,
-                    declare: None,
-                    realising: Some(head.id),
-                    first_only: request.first_only && occurrence.is_none(),
-                    occurrence: occurrence.map(|o| o.id),
-                    provider_switch: None,
-                    account,
+                _ => match head.author.as_slice() {
+                    [author] => relations.label(*author)?,
+                    _ => bail!(
+                        "who {} messages when its context ends is unknown: its latest run names no \
+                         one spawner and its declaration no one author. Pass --spawner",
+                        view.name
+                    ),
                 },
-            },
-            goal,
-        ) {
+            };
+            // A zooid born of a goal notes each realisation on it, as a goal
+            // launch always did.
+            let goal = match view.goal.as_slice() {
+                [goal] => {
+                    let reading = crate::goals::Goals::with_storage(self.storage().clone())
+                        .reading(&format!("{goal:x}"))?;
+                    let about = super::goal_brief(&reading, None).about;
+                    Some((*goal, view.goal_revision.clone(), about))
+                }
+                _ => None,
+            };
+            Ok(Ok((
+                super::RunRequest {
+                    brief,
+                    workdir,
+                    effort,
+                    spawner,
+                    provider,
+                    cover,
+                    zooid: super::ZooidWish {
+                        name: Some(view.name.clone()),
+                        resident: request.resident,
+                        previous_context: None,
+                        declare: None,
+                        realising: Some(head.id),
+                        first_only: request.first_only && occurrence.is_none(),
+                        occurrence: occurrence.map(|o| o.id),
+                        provider_switch: None,
+                        account,
+                    },
+                },
+                goal,
+            )))
+        })()
+        .map_err(|error| attest_prewrite_incomplete(error, false, "reading a declaration to realise"))?;
+        let (run_request, goal) = match prepared {
+            Ok(ready) => ready,
+            Err(refusal) => return Ok(Realised::Refused(refusal)),
+        };
+        let launched = match self.run_for_goal(&run_request, goal) {
             Ok(launched) => launched,
             Err(error) => match error.downcast::<Refused>() {
                 Ok(Refused(refusal)) => return Ok(Realised::Refused(refusal)),

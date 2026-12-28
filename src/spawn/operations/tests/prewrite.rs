@@ -169,3 +169,162 @@ fn a_persona_that_is_not_there_is_not_attested() {
     assert!(!pending(&error), "{error:#}");
     assert_eq!(format!("{error:#}"), "no persona matches nobody-here");
 }
+
+#[test]
+fn previous_context_archived_preserves_typed_incomplete_read() {
+    let f = fixture();
+    let launched = f.spawn.run(&f.request("Check archived error type.")).unwrap();
+    let person = f.persona(&launched.name).unwrap().person;
+    let away = strand_in(&f.storage, DEFAULT_SCOPE_ID, unrelated_fragment());
+
+    let error = f
+        .spawn
+        .previous_context_archived(person)
+        .expect_err("stranded Spawn foundation must preserve typed IncompleteAttachedRead");
+    assert!(pending(&error), "{error:#}");
+    let shown = format!("{error:#}");
+    assert!(shown.contains("reading its previous context failed"), "{shown}");
+    assert!(shown.contains(&away), "{shown}");
+}
+
+#[test]
+fn commit_realise_and_next_attest_prewrite_incomplete_without_writing_or_messaging() {
+    use super::super::parent::{ChildExit, Commit, LaunchRequest};
+    use crate::spawn::RealiseRequest;
+
+    let f = fixture();
+    let parent = f.relaunch(|launch| launch.parent_owned = true);
+    let workdir = f.directory.path().to_path_buf();
+    let spawned = parent
+        .spawn(&SpawnRequest {
+            brief: Some("Parent-owned prewrite check.".to_owned()),
+            name: None,
+            place: PlaceWish::Here,
+            declare: DeclareWish::default(),
+            spawner: "agent-cc".to_owned(),
+            occurrence: None,
+        })
+        .unwrap();
+
+    // 1. Stranded Spawn foundation before LaunchRequest::Realise -> attested, zero writes.
+    let late_realise = unrelated_fragment();
+    let away_realise = strand_in(&f.storage, DEFAULT_SCOPE_ID, late_realise.clone());
+    let before = pile_bytes(&f);
+    let err = parent
+        .commit(&LaunchRequest::Realise(RealiseRequest {
+            name: spawned.name.clone(),
+            declaration: Some(spawned.declaration()),
+            workdir: Some(workdir.clone()),
+            workdir_root: None,
+            provider: Some(Provider::Codex),
+            effort: None,
+            spawner: None,
+            cover: CoverWish::default(),
+            first_only: true,
+            resident: false,
+            occurrence: None,
+        }))
+        .unwrap_err();
+    assert!(attested(&err), "{err:#}");
+    assert!(pending(&err), "{err:#}");
+    assert!(format!("{err:#}").contains(&away_realise), "{err:#}");
+    assert_eq!(pile_bytes(&f), before, "pre-write Realise pend wrote nothing");
+
+    // Let the stranded bytes arrive and maintain Spawn Rank9, then commit the first run.
+    bytes_arrive(&f.storage, DEFAULT_SCOPE_ID, &late_realise);
+    f.storage
+        .with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let root = f
+                .storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+            let _ = writer.prepare_fact_indexes(
+                root,
+                triblespace::core::budget::Budget::SourceBytes(1 << 20),
+            )?;
+            writer.store().flush()?;
+            Ok(())
+        })
+        .unwrap();
+    let committed = parent
+        .commit(&LaunchRequest::Realise(RealiseRequest {
+            name: spawned.name.clone(),
+            declaration: Some(spawned.declaration()),
+            workdir: Some(workdir),
+            workdir_root: None,
+            provider: Some(Provider::Codex),
+            effort: None,
+            spawner: None,
+            cover: CoverWish::default(),
+            first_only: true,
+            resident: false,
+            occurrence: None,
+        }))
+        .unwrap();
+    let Commit::Committed(launched) = committed else {
+        panic!("expected committed first run");
+    };
+    let _ = parent
+        .finish(&spawned.name, launched.run, ChildExit::Lost)
+        .unwrap();
+
+    // 2. Stranded Spawn foundation before LaunchRequest::Next -> attested, zero writes,
+    // and NO failure message published to the spawner before caller retries.
+    let late_next = entity! { metadata::name: "stranded-before-next" };
+    let away_next = strand_in(&f.storage, DEFAULT_SCOPE_ID, late_next.clone());
+    let before_next = pile_bytes(&f);
+    let err = parent
+        .commit(&LaunchRequest::Next {
+            name: spawned.name.clone(),
+            after: launched.run,
+        })
+        .unwrap_err();
+    assert!(attested(&err), "{err:#}");
+    assert!(pending(&err), "{err:#}");
+    assert!(format!("{err:#}").contains(&away_next), "{err:#}");
+    assert_eq!(
+        pile_bytes(&f),
+        before_next,
+        "pre-write Next pend must not write or spam a failure Message"
+    );
+
+    // Negative control: once wrote == true, attest_prewrite_incomplete never marks PendingBeforeWrite.
+    let raw_incomplete = anyhow::Error::new(IncompleteAttachedRead {
+        unread: err
+            .downcast_ref::<IncompleteAttachedRead>()
+            .unwrap()
+            .unread
+            .clone(),
+    });
+    let post_write = crate::spawn::declaration::attest_prewrite_incomplete(
+        raw_incomplete,
+        true,
+        "post-write check",
+    );
+    assert!(pending(&post_write));
+    assert!(!attested(&post_write));
+
+    // After bytes arrive and Rank9 prepares, LaunchRequest::Next commits cleanly.
+    bytes_arrive(&f.storage, DEFAULT_SCOPE_ID, &late_next);
+    f.storage
+        .with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let root = f
+                .storage
+                .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+            let _ = writer.prepare_fact_indexes(
+                root,
+                triblespace::core::budget::Budget::SourceBytes(1 << 20),
+            )?;
+            writer.store().flush()?;
+            Ok(())
+        })
+        .unwrap();
+    let next = parent
+        .commit(&LaunchRequest::Next {
+            name: spawned.name.clone(),
+            after: launched.run,
+        })
+        .unwrap();
+    assert!(matches!(next, Commit::Committed(_)));
+}

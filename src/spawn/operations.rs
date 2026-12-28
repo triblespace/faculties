@@ -3749,7 +3749,10 @@ impl Spawn {
     /// enough, as a search that could not tell which conversation was its
     /// own records none either. No run is no previous context. `Err` says what
     /// is missing.
-    fn previous_context_archived(&self, persona: Id) -> std::result::Result<(), String> {
+    fn previous_context_archived(
+        &self,
+        persona: Id,
+    ) -> Result<std::result::Result<(), String>> {
         let latest = self.observe(|facts, reader| {
             let mut runs = find!(
                 (run: Id, started: IntervalValue),
@@ -3771,22 +3774,22 @@ impl Spawn {
         });
         let run = match latest {
             Ok(Some(run)) => run,
-            Ok(None) => return Ok(()),
-            Err(error) => return Err(format!("reading its previous context failed: {error:#}")),
+            Ok(None) => return Ok(Ok(())),
+            Err(error) => return Err(error.context("reading its previous context failed")),
         };
         if !run.ended() {
-            return Err(format!(
+            return Ok(Err(format!(
                 "its previous run {:x} has no recorded end; settle it first (the settle line of \
                  its unit script)",
                 run.id
-            ));
+            )));
         }
         let archived_here = run.provider.iter().any(|provider| {
             provider == Provider::Agy.name() || provider == Provider::Claude.name()
         });
         if !archived_here {
             // Its transcript is not archived at settlement: nothing to wait for.
-            return Ok(());
+            return Ok(Ok(()));
         }
         if run.archive_imported.is_empty() {
             let conversation = if run.source_locator.is_empty() {
@@ -3794,7 +3797,7 @@ impl Spawn {
             } else {
                 run.source_locator.join(", ")
             };
-            return Err(format!(
+            return Ok(Err(format!(
                 "its previous run {:x}'s conversation ({conversation}) is not in the archive \
                  yet{}; settling that run again retries it",
                 run.id,
@@ -3802,9 +3805,9 @@ impl Spawn {
                     .last()
                     .map(|outcome| format!(" ({outcome})"))
                     .unwrap_or_default()
-            ));
+            )));
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// The name for the zooid `spawn`. A zooid that has a stored name keeps
@@ -4018,6 +4021,8 @@ impl Spawn {
         cover_wish: CoverWish,
         zooid: &ZooidWish,
     ) -> Result<Launched> {
+        let mut wrote = false;
+        let result = (|| -> Result<Launched> {
         if !super::EFFORTS.contains(&effort) {
             bail!(
                 "effort {:?} is not one of {}",
@@ -4286,6 +4291,7 @@ impl Spawn {
         // and the declaration stands even if the start below fails.
         let (declaring, placement) = match &zooid.declare {
             Some(wish) => {
+                wrote = true;
                 self.publish(spawn_fragment.clone())?;
                 let (place, host_label) =
                     self.resolve_place(super::declaration::PlaceWish::Here)?;
@@ -4374,10 +4380,16 @@ impl Spawn {
                 }
             }
             Some(state) => {
+                // `Relations::unretire` loads its strict Rank9 view before
+                // `RelationsStorage::update` commits; an `IncompleteAttachedRead`
+                // from it is strictly pre-write, while any error after it
+                // returns `Ok` occurs post-write.
                 relations.unretire(&name)?;
+                wrote = true;
                 state.person
             }
             None => {
+                wrote = true;
                 relations
                     .add(
                         ProfileInput {
@@ -4602,10 +4614,20 @@ impl Spawn {
             // woken from rest by hand (a retired persona revived, no
             // predecessor named) starts fresh. No kind of zooid plays a part.
             if (!revived || zooid.previous_context.is_some()) && agy_resume.conversation.is_none() {
-                if let Err(why) = self.previous_context_archived(persona) {
-                    bail!("{name}'s next context was not started: {why}");
+                match self.previous_context_archived(persona) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => bail!("{name}'s next context was not started: {why}"),
+                    Err(error) => {
+                        return Err(super::declaration::attest_prewrite_incomplete(
+                            error,
+                            wrote,
+                            "checking whether its previous context is archived",
+                        )
+                        .context(format!("{name}'s next context was not started")));
+                    }
                 }
             }
+            wrote = true;
             let (run_fragment, run) = super::run_fragment(&RunFacts {
                 spawn,
                 started_at: crate::clock::point_now()?,
@@ -5023,6 +5045,14 @@ impl Spawn {
             }
         }
         launched
+        })();
+        result.map_err(|error| {
+            super::declaration::attest_prewrite_incomplete(
+                error,
+                wrote,
+                "preparing a zooid context",
+            )
+        })
     }
 
     /// Record a run's end, tell the spawner, and then retire the zooid's
@@ -5842,14 +5872,14 @@ impl Spawn {
     /// `after` that already started is left alone. Whatever stops it is
     /// messaged to the spawner once per unchanged blocker, from the zooid, and
     /// returned.
-    pub fn next_context(
+    pub(super) fn try_next_context(
         &self,
         name: &str,
         after: Id,
         wait: Duration,
         poll: Duration,
-    ) -> Result<NextContext> {
-        let attempt = (|| -> std::result::Result<NextContext, NextContextFailure> {
+    ) -> std::result::Result<NextContext, NextContextFailure> {
+        let prepared = (|| -> std::result::Result<std::result::Result<RunRequest, Id>, NextContextFailure> {
             let unit = super::unit_for(name);
             let deadline = std::time::Instant::now() + wait;
             // A node's run has no unit: its end is recorded once its parent
@@ -5886,7 +5916,7 @@ impl Spawn {
                 .skip_while(|context| context.id != after)
                 .nth(1)
             {
-                return Ok(NextContext::AlreadyStarted(newer.id));
+                return Ok(Err(newer.id));
             }
             let (context, cause) = next_context_due_with_cause(&view, after, self.local_host()?)
                 .map_err(|why| anyhow!(why))?;
@@ -5956,7 +5986,7 @@ impl Spawn {
                     )
                 }
             };
-            let request = RunRequest {
+            Ok(Ok(RunRequest {
                 brief,
                 workdir: PathBuf::from(one("working directories", &context.workdir)?),
                 effort: one("efforts", &context.effort)?,
@@ -5976,36 +6006,84 @@ impl Spawn {
                     provider_switch,
                     account,
                 },
-            };
-            Ok(NextContext::Started(self.run(&request)?))
-        })();
-        attempt.map_err(|failure| {
-            let error = failure
-                .error
-                .context(format!("{name}'s next context was not started"));
-            let blocker_key = failure.blocker_key.unwrap_or_else(|| format!("{error:#}"));
-            let told = self
-                .show_after_write(name)
-                .ok()
-                .and_then(|view| view.runs.into_iter().find(|context| context.id == after))
-                .and_then(|context| context.spawner.first().copied())
-                .ok_or_else(|| anyhow!("run {after:x} names no spawner to message"))
-                .and_then(|spawner| {
-                    let host = self.local_host()?;
-                    self.notify_next_context_failure(
-                        name,
-                        after,
-                        host,
-                        spawner,
-                        &format!("{error:#}."),
-                        &blocker_key,
-                    )
-                });
-            match told {
-                Ok(_) => error,
-                Err(message) => error.context(format!("also: message the spawner: {message:#}")),
-            }
-        })
+            }))
+        })()
+        .map_err(|mut failure| {
+            failure.error = super::declaration::attest_prewrite_incomplete(
+                failure.error,
+                false,
+                "preparing a zooid's next context",
+            );
+            failure
+        })?;
+        match prepared {
+            Ok(request) => Ok(NextContext::Started(self.run(&request)?)),
+            Err(newer) => Ok(NextContext::AlreadyStarted(newer)),
+        }
+    }
+
+    pub(super) fn report_next_context_failure(
+        &self,
+        name: &str,
+        after: Id,
+        failure: NextContextFailure,
+    ) -> anyhow::Error {
+        let error = failure
+            .error
+            .context(format!("{name}'s next context was not started"));
+        let blocker_key = failure.blocker_key.unwrap_or_else(|| format!("{error:#}"));
+        match self.notify_next_context_error_with_key(name, after, &error, &blocker_key) {
+            Ok(_) => error,
+            Err(message) => error.context(format!("also: message the spawner: {message:#}")),
+        }
+    }
+
+    /// Record at most one failure notice in Message for a next-context error
+    /// that remained unresolved after any caller-side pre-write retries.
+    pub fn notify_next_context_error(
+        &self,
+        name: &str,
+        after: Id,
+        error: &anyhow::Error,
+    ) -> Result<bool> {
+        let blocker_key = format!("{error:#}");
+        self.notify_next_context_error_with_key(name, after, error, &blocker_key)
+    }
+
+    fn notify_next_context_error_with_key(
+        &self,
+        name: &str,
+        after: Id,
+        error: &anyhow::Error,
+        blocker_key: &str,
+    ) -> Result<bool> {
+        self.show_after_write(name)
+            .ok()
+            .and_then(|view| view.runs.into_iter().find(|context| context.id == after))
+            .and_then(|context| context.spawner.first().copied())
+            .ok_or_else(|| anyhow!("run {after:x} names no spawner to message"))
+            .and_then(|spawner| {
+                let host = self.local_host()?;
+                self.notify_next_context_failure(
+                    name,
+                    after,
+                    host,
+                    spawner,
+                    &format!("{error:#}."),
+                    blocker_key,
+                )
+            })
+    }
+
+    pub fn next_context(
+        &self,
+        name: &str,
+        after: Id,
+        wait: Duration,
+        poll: Duration,
+    ) -> Result<NextContext> {
+        self.try_next_context(name, after, wait, poll)
+            .map_err(|failure| self.report_next_context_failure(name, after, failure))
     }
 
     /// Record at most one failure notice in Message per `(after, host, spawner, blocker_key)`.
@@ -19742,7 +19820,7 @@ mod tests {
         assert_eq!(run.archive_imported, [0], "{:?}", run.archive_outcome);
         assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
         let person = f.persona(&launched.name).unwrap().person;
-        assert_eq!(f.spawn.previous_context_archived(person), Ok(()));
+        assert_eq!(f.spawn.previous_context_archived(person).unwrap(), Ok(()));
     }
 
     /// 18cb98ae itself was settled before that: its hook lines are stored as
@@ -19770,7 +19848,7 @@ mod tests {
         assert_eq!(run.archive_imported, [0], "{:?}", run.archive_outcome);
         assert!(run.settle_failure.is_empty(), "{:?}", run.settle_failure);
         let person = f.persona(&launched.name).unwrap().person;
-        assert_eq!(f.spawn.previous_context_archived(person), Ok(()));
+        assert_eq!(f.spawn.previous_context_archived(person).unwrap(), Ok(()));
     }
 
     /// A run that recorded no session (one launched before spawn chose

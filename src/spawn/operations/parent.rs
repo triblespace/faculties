@@ -239,9 +239,28 @@ impl Spawn {
                 super::super::Realised::Refused(refusal) => return Ok(Commit::Refused(refusal)),
             },
             LaunchRequest::Next { name, after } => {
-                match self.next_context(name, *after, Duration::ZERO, Duration::from_millis(1))? {
-                    NextContext::Started(launched) => launched,
-                    NextContext::AlreadyStarted(newer) => return Ok(Commit::AlreadyStarted(newer)),
+                match self.try_next_context(name, *after, Duration::ZERO, Duration::from_millis(1)) {
+                    Ok(NextContext::Started(launched)) => launched,
+                    Ok(NextContext::AlreadyStarted(newer)) => {
+                        return Ok(Commit::AlreadyStarted(newer));
+                    }
+                    Err(failure)
+                        if failure
+                            .error
+                            .downcast_ref::<super::super::PendingBeforeWrite>()
+                            .is_some()
+                            && failure
+                                .error
+                                .downcast_ref::<crate::storage::IncompleteAttachedRead>()
+                                .is_some() =>
+                    {
+                        return Err(failure
+                            .error
+                            .context(format!("{name}'s next context was not started")));
+                    }
+                    Err(failure) => {
+                        return Err(self.report_next_context_failure(name, *after, failure));
+                    }
                 }
             }
         };
