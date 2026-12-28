@@ -28,7 +28,7 @@ fn slot_request(spawner: &str, name: &str, slot: &str) -> SpawnRequest {
 /// The bytes of a commit stranded with [`strand_in`] arrive: everything
 /// the same commit carries (its facts, metadata and attachments), as a
 /// sync would bring them.
-fn bytes_arrive(storage: &Storage, scope: Id, late: &Fragment) {
+pub(super) fn bytes_arrive(storage: &Storage, scope: Id, late: &Fragment) {
     use triblespace::core::blob::encodings::UnknownBlob;
     use triblespace::core::repo::memoryrepo::MemoryRepo;
     use triblespace::core::repo::{BlobStoreGet, BlobStoreList, SnapshotSource};
