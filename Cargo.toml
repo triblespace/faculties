@@ -197,6 +197,9 @@ name = "pile_inspector"
 required-features = ["widgets"]
 
 [dependencies]
+# Spawn: read the local Agy checkpoint when the text export was clipped.
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+prost = "0.13.5"
 # Core: every CLI faculty depends on these.
 anyhow = "1.0"
 clap = { version = "4.5.4", features = ["derive", "env"] }

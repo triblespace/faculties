@@ -39,6 +39,8 @@
 //! the Stop hook when agy's loop ended with every background task done, the
 //! PreInvocation hook when a model call is about to run.
 
+mod carry;
+
 use anyhow::{bail, Context, Result};
 use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
@@ -1207,8 +1209,14 @@ impl Handoff {
 /// present that checkpoint to the next call. Only accept that exact chain
 /// on stdin. A quote in the generated summary or the delivery ID alone
 /// proves nothing. The turn still names the original user input.
-fn carried_stdin_step(transcript: &str, text: &str, nonce: &str) -> Option<u64> {
-    if transcript.matches(nonce).count() != 2 {
+fn carried_stdin_step(
+    transcript: &str,
+    text: &str,
+    nonce: &str,
+    source: Option<(&FsPath, &str)>,
+) -> Option<u64> {
+    let occurrences = transcript.matches(nonce).count();
+    if occurrences != 2 && !(occurrences == 1 && source.is_some()) {
         return None;
     }
     let mut steps = std::collections::BTreeMap::new();
@@ -1239,6 +1247,11 @@ fn carried_stdin_step(transcript: &str, text: &str, nonce: &str) -> Option<u64> 
     let content = checkpoint["content"]
         .as_str()?
         .strip_prefix("# Resuming from a compaction\n")?;
+    if occurrences == 1 {
+        let (home, conversation) = source?;
+        carry::verified(home, conversation, index, content, text, nonce)?;
+        return Some(index);
+    }
     let (before_summary, _) = content.split_once("\n<summary>")?;
     let (_, requests) = before_summary.split_once("\n# User Requests\n")?;
     let prefix = requests
@@ -1255,6 +1268,10 @@ fn carried_stdin_step(transcript: &str, text: &str, nonce: &str) -> Option<u64> 
 /// whether its hook ingress was cut off by a checkpoint
 /// ([`interrupted_step`]); else nothing.
 pub fn agy_evidence(offer: &Offer, whole: &str) -> Evidence {
+    agy_evidence_in(offer, whole, None)
+}
+
+fn agy_evidence_in(offer: &Offer, whole: &str, home: Option<&FsPath>) -> Evidence {
     let part = usize::try_from(offer.from)
         .ok()
         .and_then(|from| whole.get(from..))
@@ -1262,7 +1279,12 @@ pub fn agy_evidence(offer: &Offer, whole: &str) -> Evidence {
     let text = presented_text(offer.delivery, &offer.report);
     let presented = presented_step(part, &text).or_else(|| {
         if offer.state == OfferState::Handing(Path::Stdin) {
-            carried_stdin_step(part, &text, &delivery_line(offer.delivery))
+            carried_stdin_step(
+                part,
+                &text,
+                &delivery_line(offer.delivery),
+                home.map(|h| (h, offer.conversation.as_str())),
+            )
         } else {
             None
         }
@@ -1335,7 +1357,7 @@ impl Recipient {
                 let path = super::agy::transcript(home, &offer.conversation)?;
                 let whole = std::fs::read_to_string(&path)
                     .with_context(|| format!("read {}", path.display()))?;
-                Ok(agy_evidence(offer, &whole))
+                Ok(agy_evidence_in(offer, &whole, Some(home)))
             }
             Transcripts::Claude { projects } => claude_turn(projects, offer).map(Evidence::from),
             Transcripts::Codex => {
@@ -2433,6 +2455,63 @@ mod tests {
         assert_eq!(replaced_lookup(&c, String::new()), Answer::Held);
         recover(next);
         assert_eq!(replaced_lookup(&c, String::new()), Answer::NotSubmitted);
+    }
+
+    #[test]
+    fn clipped_stdin_needs_the_original_last_request_and_next_planner() {
+        let c = case(0);
+        let text = handed_then_replaced(&c, Path::Stdin);
+        let dir = c.handoff.lock.parent().unwrap();
+        let (recipient, _) = recipient(dir);
+        let home = dir.join("home");
+        let file = super::super::agy::transcript(&home, &c.offer.conversation).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let input = input_step(1, &text);
+        let mut shown = "# Resuming from a compaction\n\n# User Requests\nThe following were user requests from the truncated conversation in chronological order:\n1. ".to_owned();
+        let earlier = "e".repeat(48 * 1024 - shown.len());
+        shown.push_str(&earlier);
+        shown.push_str("\n<truncated 1000 bytes>\n\nNOTE: The output was truncated because it was too long. Use a more targeted query or a smaller range to get the information you need.");
+        let checkpoint = step(2, "SYSTEM", "CHECKPOINT", &shown);
+        let earlier = earlier.as_str();
+        let trace = |last| lines(&[input.clone(), checkpoint.clone(), last]);
+        let lookup = || {
+            answer(
+                &recipient,
+                Call::Lookup,
+                &request(&c.offer, None, Some(true)),
+            )
+            .unwrap()
+        };
+        std::fs::write(&file, trace(model(3))).unwrap();
+        assert_eq!(lookup()["status"], "held");
+        let seed = |original, requests: &[&str], summary| {
+            carry::fixture(&home, &c.offer.conversation, original, requests, summary)
+        };
+        for (original, requests, summary) in [
+            ("different", vec![earlier, text.as_str()], "<summary>"),
+            (&text, vec!["different", &text], "<summary>"),
+            (&text, vec![earlier, &text, "later"], "<summary>"),
+            (&text, vec![earlier, &text, &text], "<summary>"),
+            (&text, vec![earlier], "<summary>"),
+        ] {
+            seed(original, &requests, summary);
+            assert_eq!(lookup()["status"], "held");
+        }
+        let summary = format!("<summary>{text}");
+        seed(&text, &[earlier, &text], &summary);
+        assert_eq!(lookup()["status"], "held");
+        seed(&text, &[earlier, &text], "<summary>ok");
+        for invalid in [
+            model(4),
+            model(3).replace("18923", "0"),
+            model(3).replace("DONE", "ERROR"),
+        ] {
+            std::fs::write(&file, trace(invalid)).unwrap();
+            assert_eq!(lookup()["status"], "held");
+        }
+        std::fs::write(&file, trace(model(3))).unwrap();
+        assert_eq!(lookup()["turn"], "4a9cc36d:1");
+        assert_eq!(lookup()["status"], "accepted");
     }
 
     // Between turns, the provider can repeat the entire latest request in
