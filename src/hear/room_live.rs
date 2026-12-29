@@ -133,6 +133,7 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
     stop: &AtomicBool,
     mut on_health: impl FnMut(&RoomHearingHealth),
 ) -> Result<()> {
+    crate::tls::install_default_provider();
     let mut health = RoomHearingHealth {
         state: RoomHearingState::Starting,
         ..Default::default()
