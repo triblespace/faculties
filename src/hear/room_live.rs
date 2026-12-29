@@ -320,7 +320,7 @@ pub fn run_until(
 pub fn run_until(
     session: RoomHearingSession,
     stop: &AtomicBool,
-    on_health: impl FnMut(&RoomHearingHealth),
+    mut on_health: impl FnMut(&RoomHearingHealth),
 ) -> Result<()> {
     use mary::{
         models::{
@@ -328,6 +328,17 @@ pub fn run_until(
         },
         nn::backend::hear::{Device, Raw},
     };
+    if stop.load(Ordering::Relaxed) {
+        on_health(&RoomHearingHealth {
+            state: RoomHearingState::Stopped,
+            ..Default::default()
+        });
+        return Ok(());
+    }
+    on_health(&RoomHearingHealth {
+        state: RoomHearingState::Starting,
+        ..Default::default()
+    });
     let options = &session.options;
     let needs_models = options.transcribe
         || [&options.silero_vad, &options.campplus]
