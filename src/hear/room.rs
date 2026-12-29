@@ -12,6 +12,9 @@
 //! assigns one speaker per utterance with a dedicated CAM++ model and
 //! optionally borrows the same Voxtral ears for transcription.
 
+#[path = "room_live.rs"]
+pub mod live;
+
 use super::operations::{now_ms, CAPTURE_RATE, HEAR_RATE};
 use super::segmenter::{
     normalize_room_segment_rms, Segment, Segmenter, VadConfig, ROOM_MAX_GAIN_DB, ROOM_TARGET_RMS,
@@ -297,7 +300,11 @@ impl RoomUtterance {
         };
         let suffix = if self.forced_split { " [cont]" } else { "" };
         match self.bearing {
-            Some(b) => format!("[{who} | {}] {}{suffix}", b.format_short(), self.text.trim()),
+            Some(b) => format!(
+                "[{who} | {}] {}{suffix}",
+                b.format_short(),
+                self.text.trim()
+            ),
             None => format!("[{who}] {}{suffix}", self.text.trim()),
         }
     }
@@ -385,6 +392,9 @@ impl RoomVadSegment {
 /// `discord-hearing` accepts native Burn [`SileroRoomSegmenter`] for far-field
 /// rooms where broadband RMS energy cannot separate speech from stationary noise.
 pub trait RoomSegmenter {
+    fn reset_stream(&mut self) -> Result<()> {
+        self.flush(&mut |_| {})
+    }
     fn in_speech(&self) -> bool;
     fn push_24k(
         &mut self,
@@ -396,12 +406,14 @@ pub trait RoomSegmenter {
 
 /// Default broadband RMS energy room segmenter wrapping [`Segmenter`].
 pub struct EnergyRoomSegmenter {
+    cfg: RoomHearConfig,
     inner: Segmenter,
 }
 
 impl EnergyRoomSegmenter {
     pub fn new(cfg: RoomHearConfig) -> Self {
         Self {
+            cfg,
             inner: Segmenter::new(CAPTURE_RATE, cfg.vad_config()),
         }
     }
@@ -418,6 +430,10 @@ impl EnergyRoomSegmenter {
 }
 
 impl RoomSegmenter for EnergyRoomSegmenter {
+    fn reset_stream(&mut self) -> Result<()> {
+        self.inner = Segmenter::new(CAPTURE_RATE, self.cfg.vad_config());
+        Ok(())
+    }
     fn in_speech(&self) -> bool {
         self.inner.captured().is_some()
     }
@@ -445,6 +461,7 @@ pub struct RoomListener<B> {
     bearing: BearingAccumulator,
     active_frames_in_burst: usize,
     backend: B,
+    stream_origin_ms: Option<u64>,
 }
 
 impl<B: RoomHearBackend> RoomListener<B> {
@@ -478,6 +495,7 @@ impl<B: RoomHearBackend> RoomListener<B> {
             bearing: BearingAccumulator::default(),
             active_frames_in_burst: 0,
             backend,
+            stream_origin_ms: None,
         })
     }
 
@@ -690,9 +708,15 @@ impl<B: RoomHearBackend> RoomListener<B> {
             return Ok(None);
         }
 
+        // Fix event time before inference. The live stream supplies a local
+        // subscription anchor, not a claim about the robot's wall clock.
+        let utc_ms = match self.stream_origin_ms {
+            Some(origin) => origin.saturating_add((seg.end_s.max(0.0) * 1000.0) as u64),
+            None => now_ms()?,
+        };
         let analysis = self.backend.process_utterance(&pcm_16k, bearing)?;
         Ok(Some(RoomUtterance {
-            utc_ms: now_ms()?,
+            utc_ms,
             start_s: seg.start_s,
             end_s: seg.end_s,
             dur_s,
@@ -728,7 +752,8 @@ fn frame_rms(samples: &[f32]) -> f32 {
 ///
 /// Nothing is hardcoded to a particular persona, speaker, or game: callers pass
 /// the names/aliases and optional turn-handover cues appropriate for the room.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RoomAddressingConfig {
     /// Names or aliases that directly address this listener (e.g. own name
     /// and/or active character name). Empty by default.
@@ -769,7 +794,7 @@ impl Default for RoomAddressingConfig {
 }
 
 impl RoomAddressingConfig {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.follow_up_window_s.is_finite() && self.follow_up_window_s >= 0.0,
             "follow_up_window_s must be finite and nonnegative"
@@ -1063,29 +1088,28 @@ impl RoomTableCollector {
         let is_overlap = utt.speaker.is_overlap();
         let words = tokenize_words(&utt.text);
 
-        let trigger = if (!is_overlap || self.cfg.allow_overlap_name_wake)
-            && !self.wake_tokens.is_empty()
-        {
-            match_phrase_tokens(&words, &self.wake_tokens)
-                .map(|matched| RoomWakeTrigger::DirectName { matched })
-        } else {
-            None
-        }
-        .or_else(|| {
-            if !is_overlap && !self.cue_tokens.is_empty() {
-                match_phrase_tokens(&words, &self.cue_tokens)
-                    .map(|matched| RoomWakeTrigger::TurnCue { matched })
+        let trigger =
+            if (!is_overlap || self.cfg.allow_overlap_name_wake) && !self.wake_tokens.is_empty() {
+                match_phrase_tokens(&words, &self.wake_tokens)
+                    .map(|matched| RoomWakeTrigger::DirectName { matched })
             } else {
                 None
             }
-        })
-        .or_else(|| {
-            if is_overlap {
-                None
-            } else {
-                self.check_follow_up(&utt)
-            }
-        });
+            .or_else(|| {
+                if !is_overlap && !self.cue_tokens.is_empty() {
+                    match_phrase_tokens(&words, &self.cue_tokens)
+                        .map(|matched| RoomWakeTrigger::TurnCue { matched })
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if is_overlap {
+                    None
+                } else {
+                    self.check_follow_up(&utt)
+                }
+            });
 
         // Expire stale floor state even when this utterance stays NoteOnly.
         if let Some(floor) = &self.active_floor {
@@ -1104,7 +1128,15 @@ impl RoomTableCollector {
         };
 
         let last_ref = self.notes.back().expect("just pushed utterance");
-        if self.cfg.follow_up_window_s > 0.0 && !last_ref.speaker.is_overlap() {
+        if matches!(trigger, RoomWakeTrigger::FollowUp { .. })
+            && last_ref.sub_turns.len() > 1
+            && self
+                .active_floor
+                .as_ref()
+                .is_some_and(|floor| floor.speaker.is_some())
+        {
+            self.active_floor.as_mut().unwrap().utc_ms = last_ref.utc_ms;
+        } else if self.cfg.follow_up_window_s > 0.0 && !last_ref.speaker.is_overlap() {
             let floor_bearing = if last_ref.sub_turns.len() <= 1 {
                 last_ref.bearing
             } else {
@@ -1579,11 +1611,7 @@ pub mod voxtral_room {
             Ok((label, vec![sub_turn]))
         }
 
-        fn ensure_diarizer(
-            &mut self,
-            dim: usize,
-            bank: Option<&LoadedSpeakerBank>,
-        ) -> Result<()> {
+        fn ensure_diarizer(&mut self, dim: usize, bank: Option<&LoadedSpeakerBank>) -> Result<()> {
             if let Some(existing) = &self.diarizer {
                 ensure!(
                     existing.dim() == dim,
@@ -1933,9 +1961,9 @@ pub mod voxtral_room {
                     });
                 }
             }
-            let (speaker, sub_turns) =
-                self.engine
-                    .attribute_and_diarize_with_bearing(&pf, &frame_rms, bearing)?;
+            let (speaker, sub_turns) = self
+                .engine
+                .attribute_and_diarize_with_bearing(&pf, &frame_rms, bearing)?;
             Ok(RoomUtteranceAnalysis {
                 text,
                 speaker,
@@ -2084,23 +2112,27 @@ pub mod campplus_room {
             bearing: Option<AudioBearing>,
             min_enroll_s: f32,
         ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
-            ensure!(!turns.is_empty(), "assign_split_turns requires at least one turn");
-            let mut assign_one =
-                |emb: &Embedding, sub_bearing: Option<AudioBearing>, dur_s: f32| -> Result<RoomSpeakerLabel> {
-                    if min_enroll_s > 0.0 && dur_s < min_enroll_s {
-                        Ok(self.match_existing(emb, sub_bearing)?.unwrap_or_else(|| {
-                            RoomSpeakerLabel::Unattributed {
-                                reason: "short utterance".to_owned(),
-                            }
-                        }))
-                    } else {
-                        self.assign(emb, sub_bearing)
-                    }
-                };
+            ensure!(
+                !turns.is_empty(),
+                "assign_split_turns requires at least one turn"
+            );
+            let mut assign_one = |emb: &Embedding,
+                                  sub_bearing: Option<AudioBearing>,
+                                  dur_s: f32|
+             -> Result<RoomSpeakerLabel> {
+                if min_enroll_s > 0.0 && dur_s < min_enroll_s {
+                    Ok(self.match_existing(emb, sub_bearing)?.unwrap_or_else(|| {
+                        RoomSpeakerLabel::Unattributed {
+                            reason: "short utterance".to_owned(),
+                        }
+                    }))
+                } else {
+                    self.assign(emb, sub_bearing)
+                }
+            };
             if turns.len() == 1 {
-                let dur_s =
-                    turns[0].end_sample.saturating_sub(turns[0].start_sample) as f32
-                        / super::HEAR_RATE as f32;
+                let dur_s = turns[0].end_sample.saturating_sub(turns[0].start_sample) as f32
+                    / super::HEAR_RATE as f32;
                 let speaker = assign_one(&turns[0].embedding, bearing, dur_s)?;
                 return Ok((speaker, Vec::new()));
             }
@@ -2113,7 +2145,9 @@ pub mod campplus_room {
                 let end_s = turn.end_sample as f64 / super::HEAR_RATE as f64;
                 let frames = (samples / 1_280).max(1);
                 if let Some(last) = sub_turns.last_mut() {
-                    if last.speaker.same_speaker_as(&speaker) {
+                    if !matches!(speaker, RoomSpeakerLabel::Unattributed { .. })
+                        && last.speaker.same_speaker_as(&speaker)
+                    {
                         last.end_s = end_s;
                         last.frames += frames;
                         continue;
@@ -2222,30 +2256,30 @@ pub mod campplus_room {
             bearing: Option<AudioBearing>,
         ) -> Result<RoomUtteranceAnalysis> {
             ensure!(!pcm_16k.is_empty(), "room utterance PCM cannot be empty");
-            let assign_turns = |encoder: &CampPlus<B>,
-                                engine: &mut CampPlusRoomDiarizerEngine,
-                                min_enroll_s: f32,
-                                turn_split: Option<mary::models::campplus::diarize::TurnSplitConfig>|
-             -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
-                if let Some(cfg) = turn_split {
-                    let turns = encoder.split_turns(pcm_16k, cfg)?;
-                    engine.assign_split_turns(&turns, bearing, min_enroll_s)
-                } else {
-                    let clip = encoder.encode_pcm(pcm_16k)?;
-                    let single = [mary::models::campplus::diarize::SplitTurn {
-                        start_sample: 0,
-                        end_sample: pcm_16k.len(),
-                        embedding: clip,
-                    }];
-                    engine.assign_split_turns(&single, bearing, min_enroll_s)
-                }
-            };
+            let assign_turns =
+                |encoder: &CampPlus<B>,
+                 engine: &mut CampPlusRoomDiarizerEngine,
+                 min_enroll_s: f32,
+                 turn_split: Option<mary::models::campplus::diarize::TurnSplitConfig>|
+                 -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+                    if let Some(cfg) = turn_split {
+                        let turns = encoder.split_turns(pcm_16k, cfg)?;
+                        engine.assign_split_turns(&turns, bearing, min_enroll_s)
+                    } else {
+                        let clip = encoder.encode_pcm(pcm_16k)?;
+                        let single = [mary::models::campplus::diarize::SplitTurn {
+                            start_sample: 0,
+                            end_sample: pcm_16k.len(),
+                            embedding: clip,
+                        }];
+                        engine.assign_split_turns(&single, bearing, min_enroll_s)
+                    }
+                };
 
             if let (Some(ears), Some(gate)) = (&self.ears, &self.overlap) {
                 let (text, pf) =
                     super::voxtral_room::transcribe_with_prosody(ears.borrow(), pcm_16k);
-                if let Some(score) =
-                    super::voxtral_room::evaluate_overlap_gate(gate.as_ref(), &pf)?
+                if let Some(score) = super::voxtral_room::evaluate_overlap_gate(gate.as_ref(), &pf)?
                 {
                     return Ok(RoomUtteranceAnalysis {
                         text,
@@ -2574,6 +2608,10 @@ pub mod silero_room {
     }
 
     impl<B: mary::models::campplus::Backend> RoomSegmenter for SileroRoomSegmenter<B> {
+        fn reset_stream(&mut self) -> Result<()> {
+            self.reset();
+            Ok(())
+        }
         fn in_speech(&self) -> bool {
             self.in_speech
         }
@@ -2622,8 +2660,7 @@ pub mod silero_room {
         use super::*;
 
         fn rms(samples: &[f32]) -> f32 {
-            (samples.iter().map(|sample| sample * sample).sum::<f32>()
-                / samples.len() as f32)
+            (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32)
                 .sqrt()
         }
 
@@ -2640,7 +2677,11 @@ pub mod silero_room {
         fn causal_agc_amplifies_low_speech_without_touching_the_source_copy() {
             let mut agc = CausalRoomAgc::new(CausalRoomAgcConfig::default()).unwrap();
             let source = std::array::from_fn::<_, CHUNK_SAMPLES, _>(|index| {
-                if index % 2 == 0 { 0.003 } else { -0.003 }
+                if index % 2 == 0 {
+                    0.003
+                } else {
+                    -0.003
+                }
             });
             let mut vad_frame = source;
             agc.process_512(&mut vad_frame);
@@ -2667,9 +2708,16 @@ pub mod silero_room {
             }
             assert!(agc.envelope < after_loud * 0.15);
 
-            let mut soft_speech = std::array::from_fn::<_, CHUNK_SAMPLES, _>(|i| {
-                if i % 2 == 0 { 0.003 } else { -0.003 }
-            });
+            let mut soft_speech =
+                std::array::from_fn::<_, CHUNK_SAMPLES, _>(
+                    |i| {
+                        if i % 2 == 0 {
+                            0.003
+                        } else {
+                            -0.003
+                        }
+                    },
+                );
             agc.process_512(&mut soft_speech);
             // Envelope decayed from 0.2 to ~0.0165 over 10 s silence, lifting 0.003 RMS > 3.5x.
             assert!(rms(&soft_speech) > 0.010);
@@ -2761,10 +2809,20 @@ mod tests {
         let b = acc.take_finished().expect("bearing available");
         assert_eq!(b.samples, 2);
         assert!(b.front_back_ambiguous);
-        assert!((b.angle_radians - 0.80).abs() < 1e-3, "got {}", b.angle_radians);
-        assert!(b.yaw_radians > 0.0, "angle < PI/2 must be positive left yaw");
+        assert!(
+            (b.angle_radians - 0.80).abs() < 1e-3,
+            "got {}",
+            b.angle_radians
+        );
+        assert!(
+            b.yaw_radians > 0.0,
+            "angle < PI/2 must be positive left yaw"
+        );
         assert!(b.format_short().contains("left"), "{}", b.format_short());
-        assert!(acc.finish().is_none(), "take_finished must reset accumulator");
+        assert!(
+            acc.finish().is_none(),
+            "take_finished must reset accumulator"
+        );
     }
 
     struct CountingMockBackend {
@@ -2944,10 +3002,16 @@ mod tests {
         stop_server.store(true, Ordering::Relaxed);
         let _ = server.join();
 
-        assert_eq!(count, 2, "must capture both -48 dBFS far-field and -18 dBFS speech");
+        assert_eq!(
+            count, 2,
+            "must capture both -48 dBFS far-field and -18 dBFS speech"
+        );
         assert_eq!(received.len(), 2);
         // Far-field burst was boosted into Voxtral's sweet spot without clipping.
-        assert!(received[0].input_rms < 0.008, "first burst must be quiet far-field");
+        assert!(
+            received[0].input_rms < 0.008,
+            "first burst must be quiet far-field"
+        );
         assert!(
             received[0].normalized_rms > 0.04 && received[0].normalized_rms < 0.12,
             "far-field normalized RMS out of range: {}",
@@ -2996,6 +3060,131 @@ mod tests {
             normalized_rms: 0.06,
             pcm_16k: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stream_sample_time_controls_follow_up_not_inference_completion() {
+        struct Backend;
+        impl RoomHearBackend for Backend {
+            fn process_utterance(
+                &mut self,
+                _: &[f32],
+                _: Option<AudioBearing>,
+            ) -> Result<RoomUtteranceAnalysis> {
+                Ok(RoomUtteranceAnalysis {
+                    text: "reply".into(),
+                    speaker: RoomSpeakerLabel::Guest {
+                        guest_id: 1,
+                        score: 0.9,
+                        is_new_guest: false,
+                    },
+                    sub_turns: vec![],
+                })
+            }
+        }
+        let mut listener = RoomListener::new(Default::default(), Backend).unwrap();
+        listener.stream_origin_ms = Some(1000);
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".into()];
+        cfg.follow_up_window_s = 10.0;
+        let mut collector = RoomTableCollector::new(cfg).unwrap();
+        let mut utterance = |end: f64| {
+            listener
+                .finalize_segment(
+                    RoomVadSegment {
+                        samples: vec![0.1; HEAR_RATE],
+                        rate: HEAR_RATE,
+                        start_s: end - 1.0,
+                        end_s: end,
+                        forced_split: false,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let mut first = utterance(1.0);
+        first.text = "Ada".into();
+        assert_eq!(first.utc_ms, 2000);
+        assert!(matches!(collector.observe(first), RoomTableAction::Wake(_)));
+        // Both are processed immediately, but the samples are twenty seconds apart.
+        assert_eq!(
+            collector.observe(utterance(21.0)),
+            RoomTableAction::NoteOnly
+        );
+        let mut direct = utterance(22.0);
+        direct.text = "Ada".into();
+        assert!(matches!(
+            collector.observe(direct),
+            RoomTableAction::Wake(_)
+        ));
+        // These historical sample times are far behind wall time: completion time cannot age them out.
+        assert!(matches!(
+            collector.observe(utterance(23.0)),
+            RoomTableAction::Wake(_)
+        ));
+    }
+
+    #[test]
+    fn mixed_follow_up_retains_and_renews_floor() {
+        let guest = |guest_id| RoomSpeakerLabel::Guest {
+            guest_id,
+            score: 0.9,
+            is_new_guest: false,
+        };
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".into()];
+        cfg.follow_up_window_s = 10.0;
+        let mut c = RoomTableCollector::new(cfg).unwrap();
+        assert!(matches!(
+            c.observe(make_test_utterance(0, guest(1), "Ada", Some(0.6))),
+            RoomTableAction::Wake(_)
+        ));
+        let bearing = c.active_floor.as_ref().unwrap().bearing;
+        let mut mixed = make_test_utterance(7500, guest(2), "yes", Some(2.2));
+        mixed.sub_turns = vec![
+            RoomSubTurn {
+                start_s: 0.0,
+                end_s: 4.0,
+                speaker: guest(2),
+                frames: 50,
+            },
+            RoomSubTurn {
+                start_s: 4.0,
+                end_s: 5.5,
+                speaker: guest(1),
+                frames: 19,
+            },
+        ];
+        assert!(matches!(
+            c.observe(mixed),
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::FollowUp { .. },
+                ..
+            })
+        ));
+        let floor = c.active_floor.as_ref().unwrap();
+        assert_eq!(floor.utc_ms, 7500);
+        assert_eq!(floor.bearing, bearing);
+        assert!(floor.speaker.as_ref().unwrap().same_speaker_as(&guest(1)));
+        assert_eq!(
+            c.observe(make_test_utterance(11000, guest(2), "bystander", Some(2.2))),
+            RoomTableAction::NoteOnly
+        );
+        assert!(matches!(
+            c.observe(make_test_utterance(12000, guest(1), "reply", Some(0.6))),
+            RoomTableAction::Wake(_)
+        ));
+        c.yield_floor();
+        assert_eq!(
+            c.observe(make_test_utterance(
+                12500,
+                guest(1),
+                "new stream",
+                Some(0.6)
+            )),
+            RoomTableAction::NoteOnly
+        );
     }
 
     #[test]
@@ -3453,22 +3642,39 @@ mod tests {
             poll_direction: false,
             ..RoomHearConfig::default()
         };
-        let mut room = RoomListener::new(cfg, ScriptedTableBackend { idx: 0 })?;
+        let room = RoomListener::new(cfg, ScriptedTableBackend { idx: 0 })?;
         let mut addr_cfg = RoomAddressingConfig::default();
         addr_cfg.wake_names = vec!["Klara".to_owned()];
         addr_cfg.follow_up_window_s = 15.0;
-        let mut collector = RoomTableCollector::new(addr_cfg)?;
-        let mut sink = MessageRoomTableSink::new(storage.clone(), "room-ear", "table-listener")?
-            .with_header("living-room table")
-            .with_flush_notes_on_end(true);
-
+        let session = live::prepare_validated(
+            storage.clone(),
+            live::RoomHearingOptions {
+                soma_url: base,
+                from: "room-ear".into(),
+                to: "table-listener".into(),
+                header: "living-room table".into(),
+                flush_notes_on_end: true,
+                addressing: addr_cfg,
+                transcribe: false,
+                silero_vad: live::RoomHearingModelSource::PilePath("/synthetic/vad.pile".into()),
+                campplus: live::RoomHearingModelSource::PilePath("/synthetic/camp.pile".into()),
+                overlap: None,
+                min_guest_enroll_dur_s: 0.0,
+                reconnect_backoff_ms: 10,
+            },
+        )?;
         let stop = AtomicBool::new(false);
-        let summary = room.run_soma_table(&base, None, &stop, &mut collector, &mut sink)?;
+        let mut summary = live::RoomHearingHealth::default();
+        live::run_until_with_listener(session, room, &stop, |health| {
+            summary = health.clone();
+            if health.utterances_observed >= 4 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })?;
         stop_server.store(true, Ordering::Relaxed);
         let _ = server.join();
 
         assert_eq!(summary.utterances_observed, 4);
-        assert_eq!(summary.ignored_empty, 0);
         assert_eq!(summary.wakes_emitted, 2);
         assert_eq!(summary.notes_flushed, 1);
 
@@ -3492,12 +3698,12 @@ mod tests {
                 && t.contains("We should inspect the barn.")
                 && t.contains("Klara, what do you notice?")
         }));
-        assert!(texts.iter().any(|t| {
-            t.contains("[room wake: follow-up") && t.contains("Look near the door.")
-        }));
-        assert!(texts.iter().any(|t| {
-            t.contains("[room notes]") && t.contains("Pass the dice please.")
-        }));
+        assert!(texts
+            .iter()
+            .any(|t| { t.contains("[room wake: follow-up") && t.contains("Look near the door.") }));
+        assert!(texts
+            .iter()
+            .any(|t| { t.contains("[room notes]") && t.contains("Pass the dice please.") }));
         Ok(())
     }
 
@@ -3532,24 +3738,49 @@ mod tests {
             normalized_rms: 0.06,
             pcm_16k: Vec::new(),
         };
-        let g1 = RoomSpeakerLabel::Guest { guest_id: 1, score: 0.9, is_new_guest: false };
-        let g2 = RoomSpeakerLabel::Guest { guest_id: 2, score: 0.9, is_new_guest: false };
-        let g3 = RoomSpeakerLabel::Guest { guest_id: 3, score: 0.9, is_new_guest: false };
+        let g1 = RoomSpeakerLabel::Guest {
+            guest_id: 1,
+            score: 0.9,
+            is_new_guest: false,
+        };
+        let g2 = RoomSpeakerLabel::Guest {
+            guest_id: 2,
+            score: 0.9,
+            is_new_guest: false,
+        };
+        let g3 = RoomSpeakerLabel::Guest {
+            guest_id: 3,
+            score: 0.9,
+            is_new_guest: false,
+        };
 
         // Direction 1: single Guest 1 says "Ada" at 0.0 rad -> 1 s later mixed
         // Guest 2 -> Guest 3 speaks at blended 0.1 rad -> must NOT follow-up.
         let mut c1 = RoomTableCollector::new(cfg.clone()).unwrap();
         assert!(matches!(
             c1.observe(mk_utt(1_000, "Ada, look.", g1.clone(), Vec::new(), 0.0)),
-            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::DirectName { .. }, .. })
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::DirectName { .. },
+                ..
+            })
         ));
         let mixed_23 = mk_utt(
             2_000,
             "pass the dice",
             g2.clone(),
             vec![
-                RoomSubTurn { start_s: 0.0, end_s: 1.5, speaker: g2.clone(), frames: 18 },
-                RoomSubTurn { start_s: 1.5, end_s: 3.0, speaker: g3.clone(), frames: 18 },
+                RoomSubTurn {
+                    start_s: 0.0,
+                    end_s: 1.5,
+                    speaker: g2.clone(),
+                    frames: 18,
+                },
+                RoomSubTurn {
+                    start_s: 1.5,
+                    end_s: 3.0,
+                    speaker: g3.clone(),
+                    frames: 18,
+                },
             ],
             0.1,
         );
@@ -3563,14 +3794,27 @@ mod tests {
             "actually wait",
             g2.clone(),
             vec![
-                RoomSubTurn { start_s: 0.0, end_s: 1.5, speaker: g2.clone(), frames: 18 },
-                RoomSubTurn { start_s: 1.5, end_s: 3.0, speaker: g1.clone(), frames: 18 },
+                RoomSubTurn {
+                    start_s: 0.0,
+                    end_s: 1.5,
+                    speaker: g2.clone(),
+                    frames: 18,
+                },
+                RoomSubTurn {
+                    start_s: 1.5,
+                    end_s: 3.0,
+                    speaker: g1.clone(),
+                    frames: 18,
+                },
             ],
             1.5,
         );
         assert!(matches!(
             c1.observe(mixed_21),
-            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::FollowUp { .. }, .. })
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::FollowUp { .. },
+                ..
+            })
         ));
 
         // Direction 2 (reversed): mixed Guest 1 -> Guest 2 says "Ada" at blended 0.0 rad
@@ -3581,17 +3825,33 @@ mod tests {
             "Ada, your turn",
             g1.clone(),
             vec![
-                RoomSubTurn { start_s: 0.0, end_s: 1.5, speaker: g1.clone(), frames: 18 },
-                RoomSubTurn { start_s: 1.5, end_s: 3.0, speaker: g2.clone(), frames: 18 },
+                RoomSubTurn {
+                    start_s: 0.0,
+                    end_s: 1.5,
+                    speaker: g1.clone(),
+                    frames: 18,
+                },
+                RoomSubTurn {
+                    start_s: 1.5,
+                    end_s: 3.0,
+                    speaker: g2.clone(),
+                    frames: 18,
+                },
             ],
             0.0,
         );
         assert!(matches!(
             c2.observe(mixed_12),
-            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::DirectName { .. }, .. })
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::DirectName { .. },
+                ..
+            })
         ));
         assert!(
-            matches!(c2.observe(mk_utt(2_000, "rolling now", g3.clone(), Vec::new(), 0.1)), RoomTableAction::NoteOnly),
+            matches!(
+                c2.observe(mk_utt(2_000, "rolling now", g3.clone(), Vec::new(), 0.1)),
+                RoomTableAction::NoteOnly
+            ),
             "saved floor from mixed segment must not match another guest by blended angle"
         );
 
@@ -3599,11 +3859,17 @@ mod tests {
         let mut c3 = RoomTableCollector::new(cfg).unwrap();
         assert!(matches!(
             c3.observe(mk_utt(1_000, "Ada, check this.", g1, Vec::new(), 0.0)),
-            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::DirectName { .. }, .. })
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::DirectName { .. },
+                ..
+            })
         ));
         assert!(matches!(
             c3.observe(mk_utt(2_000, "right here.", g2, Vec::new(), 0.1)),
-            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::FollowUp { .. }, .. })
+            RoomTableAction::Wake(RoomWakeBatch {
+                trigger: RoomWakeTrigger::FollowUp { .. },
+                ..
+            })
         ));
     }
 
@@ -3695,8 +3961,8 @@ mod tests {
         use crate::voice::{LoadedSpeakerBank, Voice, VOICEPRINT_FORMAT_VP03};
         use mary::hear::ProsodyFrames;
         use mary::models::voxtral::voiceprint::{
-            fit_discriminative_voiceprint, AttributionConfig, DiarizerConfig,
-            DEFAULT_LDA_CG_ITERS, DEFAULT_LDA_SHRINK_FRAC,
+            fit_discriminative_voiceprint, AttributionConfig, DiarizerConfig, DEFAULT_LDA_CG_ITERS,
+            DEFAULT_LDA_SHRINK_FRAC,
         };
 
         fn synth_speaker_frames(dim: usize, n_frames: usize, speaker_idx: usize) -> Vec<f32> {
@@ -3751,10 +4017,7 @@ mod tests {
             let c_bg = synth_speaker_frames(dim, 24, 2);
             let vp_alpha = fit_discriminative_voiceprint(
                 &[(a_train.as_slice(), 24, None)],
-                &[
-                    (b_bg.as_slice(), 24, None),
-                    (c_bg.as_slice(), 24, None),
-                ],
+                &[(b_bg.as_slice(), 24, None), (c_bg.as_slice(), 24, None)],
                 dim,
                 DEFAULT_LDA_SHRINK_FRAC,
                 DEFAULT_LDA_CG_ITERS,
@@ -3771,12 +4034,9 @@ mod tests {
             dcfg.hop_frames = 5;
             dcfg.min_turn_frames = 5;
 
-            let mut engine = VoxtralRoomDiarizerEngine::new(
-                storage.clone(),
-                dcfg,
-                AttributionConfig::default(),
-            )
-            .with_min_subturn_frames(20);
+            let mut engine =
+                VoxtralRoomDiarizerEngine::new(storage.clone(), dcfg, AttributionConfig::default())
+                    .with_min_subturn_frames(20);
 
             // 1. Enrolled Alpha -> Known(Alpha)
             let pf_a = ProsodyFrames {
@@ -3799,12 +4059,26 @@ mod tests {
             };
             let (spk_b1, _) = engine.attribute_and_diarize(&pf_b1, &rms12).unwrap();
             assert!(
-                matches!(spk_b1, RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: true, .. }),
+                matches!(
+                    spk_b1,
+                    RoomSpeakerLabel::Guest {
+                        guest_id: 1,
+                        is_new_guest: true,
+                        ..
+                    }
+                ),
                 "expected new Guest 1, got {spk_b1:?}"
             );
             let (spk_b2, _) = engine.attribute_and_diarize(&pf_b1, &rms12).unwrap();
             assert!(
-                matches!(spk_b2, RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: false, .. }),
+                matches!(
+                    spk_b2,
+                    RoomSpeakerLabel::Guest {
+                        guest_id: 1,
+                        is_new_guest: false,
+                        ..
+                    }
+                ),
                 "expected repeat Guest 1, got {spk_b2:?}"
             );
 
@@ -3816,7 +4090,14 @@ mod tests {
             };
             let (spk_c, _) = engine.attribute_and_diarize(&pf_c, &rms12).unwrap();
             assert!(
-                matches!(spk_c, RoomSpeakerLabel::Guest { guest_id: 2, is_new_guest: true, .. }),
+                matches!(
+                    spk_c,
+                    RoomSpeakerLabel::Guest {
+                        guest_id: 2,
+                        is_new_guest: true,
+                        ..
+                    }
+                ),
                 "expected new Guest 2, got {spk_c:?}"
             );
 
@@ -3841,7 +4122,10 @@ mod tests {
                 sub_turns[0]
             );
             assert!(
-                matches!(sub_turns[1].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }),
+                matches!(
+                    sub_turns[1].speaker,
+                    RoomSpeakerLabel::Guest { guest_id: 1, .. }
+                ),
                 "second sub-turn must be Guest 1: {:?}",
                 sub_turns[1]
             );
@@ -3957,12 +4241,9 @@ mod tests {
             dcfg.window_frames = 10;
             dcfg.hop_frames = 5;
             dcfg.min_turn_frames = 5;
-            let mut engine = VoxtralRoomDiarizerEngine::new(
-                storage,
-                dcfg,
-                AttributionConfig::default(),
-            )
-            .with_min_subturn_frames(20);
+            let mut engine =
+                VoxtralRoomDiarizerEngine::new(storage, dcfg, AttributionConfig::default())
+                    .with_min_subturn_frames(20);
 
             let pf_a = ProsodyFrames {
                 frames: synth_speaker_frames(dim, 12, 0),
@@ -4002,9 +4283,18 @@ mod tests {
             let (_dom, turns) = engine
                 .attribute_and_diarize_with_bank(&pf_combo, &rms30, Some(&bank))
                 .unwrap();
-            assert_eq!(turns.len(), 2, "expected 2 sub-turns under concurrent heads, got {turns:?}");
-            assert!(matches!(turns[0].speaker, RoomSpeakerLabel::Known { person, .. } if person == alpha));
-            assert!(matches!(turns[1].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+            assert_eq!(
+                turns.len(),
+                2,
+                "expected 2 sub-turns under concurrent heads, got {turns:?}"
+            );
+            assert!(
+                matches!(turns[0].speaker, RoomSpeakerLabel::Known { person, .. } if person == alpha)
+            );
+            assert!(matches!(
+                turns[1].speaker,
+                RoomSpeakerLabel::Guest { guest_id: 1, .. }
+            ));
         }
 
         #[test]
@@ -4019,9 +4309,8 @@ mod tests {
                 }
             }
 
-            let gate = ThresholdFirstFeatureGate(
-                mary::models::voxtral::overlap::STRICT_ARRAY_CUTOFF,
-            );
+            let gate =
+                ThresholdFirstFeatureGate(mary::models::voxtral::overlap::STRICT_ARRAY_CUTOFF);
             let dim = mary::models::voxtral::overlap::OVERLAP_DIM;
 
             let mut solo = vec![0.0f32; 4 * dim];
@@ -4050,7 +4339,9 @@ mod tests {
                 count: 4,
                 dim: 4,
             };
-            assert!(evaluate_overlap_gate(&gate, &wrong_dim_pf).unwrap().is_none());
+            assert!(evaluate_overlap_gate(&gate, &wrong_dim_pf)
+                .unwrap()
+                .is_none());
             let empty_pf = ProsodyFrames {
                 frames: Vec::new(),
                 count: 0,
@@ -4101,17 +4392,29 @@ mod campplus_tests {
         assert!(room.match_existing(&a, None)?.is_none());
         assert!(matches!(
             room.assign(&a, None)?,
-            RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: true, .. }
+            RoomSpeakerLabel::Guest {
+                guest_id: 1,
+                is_new_guest: true,
+                ..
+            }
         ));
         assert!(matches!(
             room.match_existing(&a, None)?,
-            Some(RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: false, .. })
+            Some(RoomSpeakerLabel::Guest {
+                guest_id: 1,
+                is_new_guest: false,
+                ..
+            })
         ));
         // Distant clip must return None and leave next guest ID untouched.
         assert!(room.match_existing(&b, None)?.is_none());
         assert!(matches!(
             room.assign(&b, None)?,
-            RoomSpeakerLabel::Guest { guest_id: 2, is_new_guest: true, .. }
+            RoomSpeakerLabel::Guest {
+                guest_id: 2,
+                is_new_guest: true,
+                ..
+            }
         ));
         Ok(())
     }
@@ -4263,7 +4566,14 @@ mod campplus_tests {
         }];
         let (spk1, subs1) = room.assign_split_turns(&single, seat, 0.0)?;
         assert!(subs1.is_empty());
-        assert!(matches!(spk1, RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: true, .. }));
+        assert!(matches!(
+            spk1,
+            RoomSpeakerLabel::Guest {
+                guest_id: 1,
+                is_new_guest: true,
+                ..
+            }
+        ));
 
         // Now an A -> B -> A multi-turn split arrives with `seat`:
         // bearing must be withheld across split sub-turns so B becomes Guest 2,
@@ -4287,10 +4597,26 @@ mod campplus_tests {
         ];
         let (primary, subs) = room.assign_split_turns(&aba, seat, 0.0)?;
         assert_eq!(subs.len(), 3);
-        assert!(matches!(primary, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
-        assert!(matches!(subs[0].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
-        assert!(matches!(subs[1].speaker, RoomSpeakerLabel::Guest { guest_id: 2, is_new_guest: true, .. }));
-        assert!(matches!(subs[2].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        assert!(matches!(
+            primary,
+            RoomSpeakerLabel::Guest { guest_id: 1, .. }
+        ));
+        assert!(matches!(
+            subs[0].speaker,
+            RoomSpeakerLabel::Guest { guest_id: 1, .. }
+        ));
+        assert!(matches!(
+            subs[1].speaker,
+            RoomSpeakerLabel::Guest {
+                guest_id: 2,
+                is_new_guest: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            subs[2].speaker,
+            RoomSpeakerLabel::Guest { guest_id: 1, .. }
+        ));
         assert!((subs[1].start_s - 3.0).abs() < 1e-6 && (subs[1].end_s - 4.5).abs() < 1e-6);
 
         let utt = RoomUtterance {
@@ -4362,14 +4688,17 @@ mod campplus_tests {
             },
         ];
         let (primary, subs) = room.assign_split_turns(&pair, None, 0.0)?;
-        assert!(matches!(primary, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        assert!(matches!(
+            primary,
+            RoomSpeakerLabel::Guest { guest_id: 1, .. }
+        ));
         assert!(
             subs.is_empty(),
             "two adjacent turns resolving to Guest 1 should coalesce to single-speaker, got {subs:?}"
         );
 
         // Two short sub-turns (< min_enroll_s) that both fall back to Unattributed
-        // also coalesce to one single Unattributed result rather than [Unknown -> Unknown].
+        // remain distinct: anonymity is not evidence of speaker identity.
         let short_pair = [
             mary::models::campplus::diarize::SplitTurn {
                 start_sample: 0,
@@ -4384,7 +4713,43 @@ mod campplus_tests {
         ];
         let (u_primary, u_subs) = room.assign_split_turns(&short_pair, None, 2.0)?;
         assert!(matches!(u_primary, RoomSpeakerLabel::Unattributed { .. }));
-        assert!(u_subs.is_empty(), "adjacent Unattributed runs should coalesce, got {u_subs:?}");
+        assert_eq!(
+            u_subs.len(),
+            2,
+            "anonymous turns must retain their acoustic boundary"
+        );
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".into()];
+        let mut collector = RoomTableCollector::new(cfg)?;
+        let bearing = AudioBearing {
+            angle_radians: 0.6,
+            yaw_radians: 0.0,
+            front_back_ambiguous: true,
+            samples: 2,
+            read_unix_s: 1.0,
+        };
+        let utterance = |utc_ms, text: &str, sub_turns| RoomUtterance {
+            utc_ms,
+            start_s: 0.0,
+            end_s: 2.0,
+            dur_s: 2.0,
+            forced_split: false,
+            text: text.into(),
+            speaker: u_primary.clone(),
+            sub_turns,
+            bearing: Some(bearing),
+            input_rms: 0.1,
+            normalized_rms: 0.1,
+            pcm_16k: vec![],
+        };
+        assert!(matches!(
+            collector.observe(utterance(0, "Ada", vec![])),
+            RoomTableAction::Wake(_)
+        ));
+        assert_eq!(
+            collector.observe(utterance(1000, "yes", u_subs)),
+            RoomTableAction::NoteOnly
+        );
         Ok(())
     }
 }
