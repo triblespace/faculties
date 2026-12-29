@@ -32,11 +32,11 @@ pub use operations::{
 pub use read::{
     active_priority_edges, goal_ids, goal_priority_edges, goal_priority_edges_after, note_ids,
     priority_notes, priority_ranks, priority_reading, priority_reading_after, read_text,
-    would_create_priority_cycle, Board, PriorityReading,
+    recheck_goals, unclear_goals, would_create_priority_cycle, Board, PriorityReading, RECHECK_TAG,
+    UNCLEAR_TAG,
 };
 
 use crate::storage::FactRead;
-use std::collections::BTreeSet;
 use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
@@ -50,11 +50,10 @@ use triblespace::core::collection::{
     CollectionStoreExt,
 };
 use triblespace::core::metadata;
-use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::pile::{Pile, PileSnapshot};
 use triblespace::core::repo::{BlobStoreGet, CapabilityProofRead, SnapshotSource};
-use triblespace::macros::{entity, find, pattern};
+use triblespace::macros::entity;
 use triblespace::prelude::*;
 
 use crate::collection_names::open_configured;
@@ -444,66 +443,13 @@ pub fn priority_snapshot_fragment(
     (record, snapshot)
 }
 
-/// The note tag that says its author cannot tell what a goal does, and so
-/// cannot judge how important it is: a request for an explanation. It ranks
-/// nothing and moves no status.
-pub const UNCLEAR_TAG: &str = "unclear";
-
 /// The body of the note [`Goals::mark_unclear`] writes.
 pub const UNCLEAR_NOTE: &str =
     "Unclear: I can't tell what this goal does, so I can't judge its importance. Please explain it in a note.";
 
-/// Note tag written by [`Goals::mark_recheck`] when a player flags a goal that
-/// may no longer apply. It ranks nothing and moves no status.
-pub const RECHECK_TAG: &str = "recheck";
-
 /// The body of the note [`Goals::mark_recheck`] writes.
 pub const RECHECK_NOTE: &str =
     "Recheck: this goal may no longer apply. Please review whether it is still relevant and confirm or close it in a note.";
-
-fn unanswered_tagged_goals<P: TriblePattern>(facts: &P, tag: &str) -> BTreeSet<Id> {
-    let superseded: BTreeSet<Id> = find!(
-        (newer: Id, old: Id),
-        pattern!(facts, [{ ?newer @
-            metadata::tag: &KIND_NOTE_ID,
-            metadata::supersedes: ?old,
-        }])
-    )
-    .map(|(_, old)| old)
-    .collect();
-    find!(
-        (goal: Id, note: Id),
-        pattern!(facts, [{ ?note @
-            metadata::tag: &KIND_NOTE_ID,
-            board::task: ?goal,
-            board::tag: tag,
-        }])
-    )
-    .filter(|(_, note)| !superseded.contains(note))
-    .map(|(goal, _)| goal)
-    .collect()
-}
-
-/// Goals with an unanswered unclear note: a note tagged [`UNCLEAR_TAG`] that
-/// no other note supersedes.
-///
-/// Nothing is retracted. The answer is an ordinary note on the goal that
-/// supersedes the unclear note (`goals note <goal> ... --supersedes
-/// <note>`), which Goals readings already treat as replacing it; an
-/// unrelated later note, such as a progress note, answers nothing. A new
-/// unclear note makes the goal unclear again.
-pub fn unclear_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
-    unanswered_tagged_goals(facts, UNCLEAR_TAG)
-}
-
-/// Goals with an unanswered recheck note: a note tagged [`RECHECK_TAG`] that
-/// no other note supersedes.
-///
-/// Mirrors [`unclear_goals`]: flagging a goal for review ranks nothing and
-/// moves no status; superseding the recheck note returns it to the game.
-pub fn recheck_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
-    unanswered_tagged_goals(facts, RECHECK_TAG)
-}
 
 /// Read every Goals text that `facts` names through `reader`.
 ///
@@ -629,8 +575,10 @@ where
 mod tests {
     use super::*;
     use hifitime::Epoch;
+    use std::collections::BTreeSet;
     use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
     use triblespace::core::repo::memoryrepo::MemoryRepo;
+    use triblespace::macros::{find, pattern};
 
     fn at(value: i128) -> IntervalValue {
         let value = Epoch::from_unix_seconds(value as f64);

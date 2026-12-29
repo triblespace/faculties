@@ -18,8 +18,8 @@ use triblespace::macros::{find, pattern};
 use triblespace::prelude::*;
 
 use crate::schemas::compass::{
-    board, interval_key, text_handle, IntervalValue, TextHandle, DEFAULT_STATUSES, KIND_GOAL_ID,
-    KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_STATUS_ID,
+    board, interval_key, latest_status_event, text_handle, IntervalValue, TextHandle,
+    DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_STATUS_ID,
 };
 
 pub fn goal_ids<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
@@ -955,4 +955,229 @@ where
         tag_filter,
         show_done,
     )
+}
+
+/// The note tag that says its author cannot tell what a goal does, and so
+/// cannot judge how important it is: a request for an explanation. It ranks
+/// nothing and moves no status.
+pub const UNCLEAR_TAG: &str = "unclear";
+
+/// Note tag written when a player flags a goal that may no longer apply.
+/// It ranks nothing and moves no status.
+pub const RECHECK_TAG: &str = "recheck";
+
+fn unanswered_tagged_goals<P: TriblePattern>(facts: &P, tag: &str) -> BTreeSet<Id> {
+    let superseded: BTreeSet<Id> = find!(
+        (newer: Id, old: Id),
+        pattern!(facts, [{ ?newer @
+            metadata::tag: &KIND_NOTE_ID,
+            metadata::supersedes: ?old,
+        }])
+    )
+    .map(|(_, old)| old)
+    .collect();
+    find!(
+        (goal: Id, note: Id),
+        pattern!(facts, [{ ?note @
+            metadata::tag: &KIND_NOTE_ID,
+            board::task: ?goal,
+            board::tag: tag,
+        }])
+    )
+    .filter(|(_, note)| !superseded.contains(note))
+    .map(|(goal, _)| goal)
+    .collect()
+}
+
+/// Goals with an unanswered unclear note: a note tagged [`UNCLEAR_TAG`] that
+/// no other note supersedes.
+///
+/// Nothing is retracted. The answer is an ordinary note on the goal that
+/// supersedes the unclear note (`goals note <goal> ... --supersedes
+/// <note>`), which Goals readings already treat as replacing it; an
+/// unrelated later note, such as a progress note, answers nothing. A new
+/// unclear note makes the goal unclear again.
+pub fn unclear_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
+    unanswered_tagged_goals(facts, UNCLEAR_TAG)
+}
+
+/// Goals with an unanswered recheck note: a note tagged [`RECHECK_TAG`] that
+/// no other note supersedes.
+///
+/// Mirrors [`unclear_goals`]: flagging a goal for review ranks nothing and
+/// moves no status; superseding the recheck note returns it to the game.
+pub fn recheck_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
+    unanswered_tagged_goals(facts, RECHECK_TAG)
+}
+
+/// The priority game's pool: open goals (`todo`, `doing`, `blocked`, or no
+/// status yet) with a title, except those awaiting explanation or review.
+/// Status handles are compared as the board does, without loading every
+/// goal's status text or title.
+pub fn playable_goals<'a, P, R>(facts: &'a P, register: R) -> BTreeSet<Id>
+where
+    P: TriblePattern,
+    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
+{
+    let unclear = unclear_goals(facts);
+    let recheck = recheck_goals(facts);
+    let open = ["todo", "doing", "blocked"].map(text_handle);
+    find!(goal: Id, pattern!(facts, [{ ?goal @
+        metadata::tag: &KIND_GOAL_ID,
+        board::title: _?title,
+    }]))
+    .filter(|&goal| {
+        !unclear.contains(&goal)
+            && !recheck.contains(&goal)
+            && latest_status_event(facts, register, goal)
+                .is_none_or(|(_, status, _)| open.contains(&status))
+    })
+    .collect()
+}
+
+/// One key for a pair, whichever way round it was offered.
+pub fn pair_key(a: Id, b: Id) -> (Id, Id) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// splitmix64: small, seedable, and enough for a tie-break.
+fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Every goal reachable from each of `starts` through `edges`.
+pub fn reachable(edges: &BTreeSet<(Id, Id)>, starts: &BTreeSet<Id>) -> HashMap<Id, HashSet<Id>> {
+    let mut lower = HashMap::<Id, Vec<Id>>::new();
+    for &(higher, below) in edges {
+        lower.entry(higher).or_default().push(below);
+    }
+    starts
+        .iter()
+        .map(|&start| {
+            let mut seen = HashSet::new();
+            let mut pending = lower.get(&start).cloned().unwrap_or_default();
+            while let Some(goal) = pending.pop() {
+                if seen.insert(goal) {
+                    pending.extend(lower.get(&goal).into_iter().flatten().copied());
+                }
+            }
+            (start, seen)
+        })
+        .collect()
+}
+
+/// Choose the next pair of open goals to compare, or `None` when every pair
+/// is already ordered or was offered this session.
+///
+/// Candidates are pairs with no priority path between them under
+/// [`goal_priority_edges`]. Among them, a pair in one priority layer ranks
+/// first, then the number of its goals that take part in no explicit
+/// priority; ties are broken uniformly by `rng`, which also picks the
+/// display order.
+pub fn choose_pair<P: TriblePattern>(
+    facts: &P,
+    open: &BTreeSet<Id>,
+    seen: &HashSet<(Id, Id)>,
+    rng: &mut u64,
+) -> Option<(Id, Id)> {
+    let edges = goal_priority_edges(facts);
+    let ranked: HashSet<Id> = active_priority_edges(facts)
+        .into_iter()
+        .flat_map(|(higher, lower)| [higher, lower])
+        .collect();
+    let layers = priority_ranks(open.iter().copied(), &edges);
+    let reach = reachable(&edges, open);
+
+    let goals: Vec<Id> = open.iter().copied().collect();
+    let mut best: Option<((bool, u8), (Id, Id))> = None;
+    let mut ties = 0u64;
+    for (index, &a) in goals.iter().enumerate() {
+        for &b in &goals[index + 1..] {
+            if seen.contains(&pair_key(a, b)) || reach[&a].contains(&b) || reach[&b].contains(&a) {
+                continue;
+            }
+            let score = (
+                layers.get(&a) == layers.get(&b),
+                u8::from(!ranked.contains(&a)) + u8::from(!ranked.contains(&b)),
+            );
+            match best {
+                Some((current, _)) if score < current => {}
+                Some((current, _)) if score == current => {
+                    // Reservoir sampling: each tied pair is kept with equal
+                    // probability without collecting them.
+                    ties += 1;
+                    if next_random(rng) % ties == 0 {
+                        best = Some((score, (a, b)));
+                    }
+                }
+                _ => {
+                    ties = 1;
+                    best = Some((score, (a, b)));
+                }
+            }
+        }
+    }
+    best.map(|(_, (a, b))| {
+        if next_random(rng) & 1 == 0 {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    })
+}
+
+/// The pairs a `goals_priority_pair` request asks to skip, keyed either way
+/// round. Each entry is two full goal IDs.
+pub fn priority_pair_skips(skip: &[[String; 2]]) -> Result<HashSet<(Id, Id)>> {
+    let parse = |s: &str| Id::from_hex(s).context("expected a full goal id in skip");
+    skip.iter()
+        .map(|[a, b]| Ok(pair_key(parse(a)?, parse(b)?)))
+        .collect()
+}
+
+/// `goals_priority_pair`'s answer: the two goals [`choose_pair`] offers from
+/// [`playable_goals`] for `seed`, one `[id] (status) title` line each, or the
+/// number of playable goals when no unskipped incomparable pair is left.
+pub fn priority_pair<'a, P, R>(
+    reader: &impl BlobStoreGet,
+    facts: &'a P,
+    register: R,
+    seed: u64,
+    seen: &HashSet<(Id, Id)>,
+) -> Result<String>
+where
+    P: TriblePattern,
+    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
+{
+    let open = playable_goals(facts, register);
+    let mut rng = seed;
+    let mut text = String::new();
+    if let Some((a, b)) = choose_pair(facts, &open, seen, &mut rng) {
+        for goal in [a, b] {
+            let status = latest_status_event(facts, register, goal)
+                .map(|(_, status, _)| word(reader, status, &DEFAULT_STATUSES))
+                .transpose()?
+                .unwrap_or_else(|| "todo".to_owned());
+            writeln!(
+                text,
+                "[{goal:x}] ({status}) {}",
+                task_title(reader, facts, goal)?
+            )?;
+        }
+    } else {
+        writeln!(
+            text,
+            "No unskipped incomparable pair among {} playable goals in this view.",
+            open.len()
+        )?;
+    }
+    Ok(text)
 }

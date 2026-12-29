@@ -380,34 +380,9 @@ impl Goals {
 
     /// Offer a pair without writing a vote or keeping a second board.
     pub fn priority_pair(&self, seed: u64, skip: &[[String; 2]]) -> Result<Board> {
-        use super::game::{choose_pair, pair_key, playable_goals};
-        let parse = |s: &str| Id::from_hex(s).context("expected a full goal id in skip");
-        let seen = skip
-            .iter()
-            .map(|[a, b]| Ok(pair_key(parse(a)?, parse(b)?)))
-            .collect::<Result<HashSet<_>>>()?;
+        let seen = super::game::priority_pair_skips(skip)?;
         let (text, notes) = self.storage().with_view_read(|facts, reader, register| {
-            let open = playable_goals(facts, register);
-            let mut rng = seed;
-            let mut text = String::new();
-            if let Some((a, b)) = choose_pair(facts, &open, &seen, &mut rng) {
-                for goal in [a, b] {
-                    let status = task_latest_status(reader, facts, register, goal)?
-                        .map_or_else(|| "todo".to_owned(), |(s, _)| s);
-                    writeln!(
-                        text,
-                        "[{goal:x}] ({status}) {}",
-                        task_title(reader, facts, goal)?
-                    )?;
-                }
-            } else {
-                writeln!(
-                    text,
-                    "No unskipped incomparable pair among {} playable goals in this view.",
-                    open.len()
-                )?;
-            }
-            Ok(text)
+            super::game::priority_pair(reader, facts, register, seed, &seen)
         })?;
         Ok(Board { text, notes })
     }
