@@ -4699,7 +4699,7 @@ mod campplus_tests {
     fn assign_split_turns_coalesces_adjacent_same_speaker_and_unattributed_runs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let storage = scratch(&dir)?;
-        let mut room = CampPlusRoomDiarizerEngine::new(storage);
+        let mut room = CampPlusRoomDiarizerEngine::new(storage.clone());
         // Seed Guest 1 with clip(0.85) so two sub-turns at clip(1.0) and clip(0.55)
         // both match Guest 1's centroid (cos >= 0.63 with 0.85) even though their
         // pairwise cosine (0.55) is below 0.63.
@@ -4727,6 +4727,21 @@ mod campplus_tests {
             subs.is_empty(),
             "two adjacent turns resolving to Guest 1 should coalesce to single-speaker, got {subs:?}"
         );
+
+        let person = crate::relations::Relations::with_storage(storage.clone())
+            .add(
+                crate::relations::ProfileInput {
+                    label: "Ada".into(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?
+            .person;
+        room.promote_guest_to_person(1, person, 0.63)?;
+        let (known, known_subs) = room.assign_split_turns(&pair, None, 0.0)?;
+        assert!(matches!(known, RoomSpeakerLabel::Known { person: p, .. } if p == person));
+        assert!(known_subs.is_empty(), "known speaker turns should coalesce");
 
         // Two short sub-turns (< min_enroll_s) that both fall back to Unattributed
         // remain distinct: anonymity is not evidence of speaker identity.
