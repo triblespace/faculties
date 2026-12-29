@@ -1105,10 +1105,15 @@ impl RoomTableCollector {
 
         let last_ref = self.notes.back().expect("just pushed utterance");
         if self.cfg.follow_up_window_s > 0.0 && !last_ref.speaker.is_overlap() {
+            let floor_bearing = if last_ref.sub_turns.len() <= 1 {
+                last_ref.bearing
+            } else {
+                None
+            };
             self.active_floor = Some(ActiveFloor {
                 utc_ms: last_ref.utc_ms,
                 speaker: Some(last_ref.speaker.clone()),
-                bearing: last_ref.bearing,
+                bearing: floor_bearing,
             });
         } else if self.cfg.follow_up_window_s <= 0.0 {
             self.active_floor = None;
@@ -1161,6 +1166,13 @@ fn speaker_matches_floor(
     utt: &RoomUtterance,
     bearing_tol_rad: f32,
 ) -> bool {
+    // Only use seat bearing for anonymous fallback when the incoming utterance
+    // is single-speaker (multi-speaker segments carry a blended bearing).
+    let single_speaker_bearing = if utt.sub_turns.len() <= 1 {
+        utt.bearing
+    } else {
+        None
+    };
     let label_matches = |cand: &RoomSpeakerLabel| -> bool {
         if cand.is_overlap() || target.is_overlap() {
             return false;
@@ -1172,12 +1184,13 @@ fn speaker_matches_floor(
             return true;
         }
         // Anonymous Guest or Unattributed utterances may fall back to seat-bearing
-        // matching across split IDs; distinct Known people never match by angle,
-        // and two bearing-less Unattributed turns never hijack follow-up.
+        // matching across split IDs only when both turns are single-speaker;
+        // distinct Known people never match by angle, and two bearing-less
+        // Unattributed turns never hijack follow-up.
         if !matches!(target, RoomSpeakerLabel::Known { .. })
             && !matches!(cand, RoomSpeakerLabel::Known { .. })
         {
-            if let (Some(tb), Some(cb)) = (target_bearing, utt.bearing) {
+            if let (Some(tb), Some(cb)) = (target_bearing, single_speaker_bearing) {
                 return (tb.angle_radians - cb.angle_radians).abs() <= bearing_tol_rad;
             }
         }
@@ -2091,17 +2104,30 @@ pub mod campplus_room {
                 let speaker = assign_one(&turns[0].embedding, bearing, dur_s)?;
                 return Ok((speaker, Vec::new()));
             }
-            let mut sub_turns = Vec::with_capacity(turns.len());
+            let mut sub_turns: Vec<RoomSubTurn> = Vec::with_capacity(turns.len());
             for turn in turns {
                 let samples = turn.end_sample.saturating_sub(turn.start_sample);
                 let dur_s = samples as f32 / super::HEAR_RATE as f32;
                 let speaker = assign_one(&turn.embedding, None, dur_s)?;
+                let start_s = turn.start_sample as f64 / super::HEAR_RATE as f64;
+                let end_s = turn.end_sample as f64 / super::HEAR_RATE as f64;
+                let frames = (samples / 1_280).max(1);
+                if let Some(last) = sub_turns.last_mut() {
+                    if last.speaker.same_speaker_as(&speaker) {
+                        last.end_s = end_s;
+                        last.frames += frames;
+                        continue;
+                    }
+                }
                 sub_turns.push(RoomSubTurn {
-                    start_s: turn.start_sample as f64 / super::HEAR_RATE as f64,
-                    end_s: turn.end_sample as f64 / super::HEAR_RATE as f64,
+                    start_s,
+                    end_s,
                     speaker,
-                    frames: (samples / 1_280).max(1),
+                    frames,
                 });
+            }
+            if sub_turns.len() == 1 {
+                return Ok((sub_turns.pop().unwrap().speaker, Vec::new()));
             }
             let primary = super::voxtral_room::dominant_speaker(&sub_turns);
             Ok((primary, sub_turns))
@@ -3476,6 +3502,112 @@ mod tests {
     }
 
     #[test]
+    fn multi_speaker_blended_bearing_does_not_trigger_anonymous_followup() {
+        let mut cfg = RoomAddressingConfig::default();
+        cfg.wake_names = vec!["Ada".into()];
+        let mk_bearing = |ang: f32| {
+            Some(AudioBearing {
+                angle_radians: ang,
+                yaw_radians: FRAC_PI_2 - ang,
+                front_back_ambiguous: true,
+                samples: 3,
+                read_unix_s: 0.0,
+            })
+        };
+        let mk_utt = |utc_ms: u64,
+                      text: &str,
+                      speaker: RoomSpeakerLabel,
+                      sub_turns: Vec<RoomSubTurn>,
+                      ang: f32| RoomUtterance {
+            utc_ms,
+            start_s: 0.0,
+            end_s: 3.0,
+            dur_s: 3.0,
+            forced_split: false,
+            text: text.into(),
+            speaker,
+            sub_turns,
+            bearing: mk_bearing(ang),
+            input_rms: 0.05,
+            normalized_rms: 0.06,
+            pcm_16k: Vec::new(),
+        };
+        let g1 = RoomSpeakerLabel::Guest { guest_id: 1, score: 0.9, is_new_guest: false };
+        let g2 = RoomSpeakerLabel::Guest { guest_id: 2, score: 0.9, is_new_guest: false };
+        let g3 = RoomSpeakerLabel::Guest { guest_id: 3, score: 0.9, is_new_guest: false };
+
+        // Direction 1: single Guest 1 says "Ada" at 0.0 rad -> 1 s later mixed
+        // Guest 2 -> Guest 3 speaks at blended 0.1 rad -> must NOT follow-up.
+        let mut c1 = RoomTableCollector::new(cfg.clone()).unwrap();
+        assert!(matches!(
+            c1.observe(mk_utt(1_000, "Ada, look.", g1.clone(), Vec::new(), 0.0)),
+            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::DirectName { .. }, .. })
+        ));
+        let mixed_23 = mk_utt(
+            2_000,
+            "pass the dice",
+            g2.clone(),
+            vec![
+                RoomSubTurn { start_s: 0.0, end_s: 1.5, speaker: g2.clone(), frames: 18 },
+                RoomSubTurn { start_s: 1.5, end_s: 3.0, speaker: g3.clone(), frames: 18 },
+            ],
+            0.1,
+        );
+        assert!(
+            matches!(c1.observe(mixed_23), RoomTableAction::NoteOnly),
+            "mixed segment with blended bearing must not trigger anonymous seat follow-up"
+        );
+        // Positive control 1: genuine same-label sub-turn (Guest 1 inside mixed segment) still follows up.
+        let mixed_21 = mk_utt(
+            2_500,
+            "actually wait",
+            g2.clone(),
+            vec![
+                RoomSubTurn { start_s: 0.0, end_s: 1.5, speaker: g2.clone(), frames: 18 },
+                RoomSubTurn { start_s: 1.5, end_s: 3.0, speaker: g1.clone(), frames: 18 },
+            ],
+            1.5,
+        );
+        assert!(matches!(
+            c1.observe(mixed_21),
+            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::FollowUp { .. }, .. })
+        ));
+
+        // Direction 2 (reversed): mixed Guest 1 -> Guest 2 says "Ada" at blended 0.0 rad
+        // -> 1 s later single Guest 3 speaks at 0.1 rad -> saved floor must NOT carry blended bearing.
+        let mut c2 = RoomTableCollector::new(cfg.clone()).unwrap();
+        let mixed_12 = mk_utt(
+            1_000,
+            "Ada, your turn",
+            g1.clone(),
+            vec![
+                RoomSubTurn { start_s: 0.0, end_s: 1.5, speaker: g1.clone(), frames: 18 },
+                RoomSubTurn { start_s: 1.5, end_s: 3.0, speaker: g2.clone(), frames: 18 },
+            ],
+            0.0,
+        );
+        assert!(matches!(
+            c2.observe(mixed_12),
+            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::DirectName { .. }, .. })
+        ));
+        assert!(
+            matches!(c2.observe(mk_utt(2_000, "rolling now", g3.clone(), Vec::new(), 0.1)), RoomTableAction::NoteOnly),
+            "saved floor from mixed segment must not match another guest by blended angle"
+        );
+
+        // Positive control 2: two single-speaker segments within bearing tolerance still follow up.
+        let mut c3 = RoomTableCollector::new(cfg).unwrap();
+        assert!(matches!(
+            c3.observe(mk_utt(1_000, "Ada, check this.", g1, Vec::new(), 0.0)),
+            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::DirectName { .. }, .. })
+        ));
+        assert!(matches!(
+            c3.observe(mk_utt(2_000, "right here.", g2, Vec::new(), 0.1)),
+            RoomTableAction::Wake(RoomWakeBatch { trigger: RoomWakeTrigger::FollowUp { .. }, .. })
+        ));
+    }
+
+    #[test]
     fn unattributed_short_turn_wakes_on_name_and_requires_bearing_for_followup() {
         let mut cfg = RoomAddressingConfig::default();
         cfg.wake_names = vec!["Klara".to_owned()];
@@ -4203,6 +4335,56 @@ mod campplus_tests {
             CampPlusRoomDiarizerEngine::new(storage2),
         );
         assert!(backend2.with_turn_splitting(None).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn assign_split_turns_coalesces_adjacent_same_speaker_and_unattributed_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = scratch(&dir)?;
+        let mut room = CampPlusRoomDiarizerEngine::new(storage);
+        // Seed Guest 1 with clip(0.85) so two sub-turns at clip(1.0) and clip(0.55)
+        // both match Guest 1's centroid (cos >= 0.63 with 0.85) even though their
+        // pairwise cosine (0.55) is below 0.63.
+        let seed = clip(0.85);
+        room.assign(&seed, None)?;
+
+        let pair = [
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 0,
+                end_sample: 32_000,
+                embedding: clip(1.0),
+            },
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 32_000,
+                end_sample: 64_000,
+                embedding: clip(0.55),
+            },
+        ];
+        let (primary, subs) = room.assign_split_turns(&pair, None, 0.0)?;
+        assert!(matches!(primary, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        assert!(
+            subs.is_empty(),
+            "two adjacent turns resolving to Guest 1 should coalesce to single-speaker, got {subs:?}"
+        );
+
+        // Two short sub-turns (< min_enroll_s) that both fall back to Unattributed
+        // also coalesce to one single Unattributed result rather than [Unknown -> Unknown].
+        let short_pair = [
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 0,
+                end_sample: 16_000,
+                embedding: clip(-1.0),
+            },
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 16_000,
+                end_sample: 32_000,
+                embedding: clip(-0.9),
+            },
+        ];
+        let (u_primary, u_subs) = room.assign_split_turns(&short_pair, None, 2.0)?;
+        assert!(matches!(u_primary, RoomSpeakerLabel::Unattributed { .. }));
+        assert!(u_subs.is_empty(), "adjacent Unattributed runs should coalesce, got {u_subs:?}");
         Ok(())
     }
 }
