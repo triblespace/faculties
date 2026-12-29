@@ -169,7 +169,8 @@ pub fn allows_tool(writable: bool, delegate: bool, name: &str) -> bool {
         return true;
     }
     match name {
-        "goals_list" | "goals_show" | "goals_priorities" | "knowledge_list" | "knowledge_show"
+        "goals_list" | "goals_show" | "goals_priorities" | "goals_priority_pair"
+        | "knowledge_list" | "knowledge_show"
         | "knowledge_search" | "memory_list" | "memory_meta" | "memory_raw" | "memory_search"
         | "memory_density" | "memory_check" | "message_list" | "message_inbox" | "message_show"
         | "zooid_show" | "zooid_list" | "relations_list" | "relations_show" | "code_show"

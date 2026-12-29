@@ -28,6 +28,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#,
     },
     Tool {
+        name: "goals_priority_pair",
+        description: "Offer two open goals with no priority path between them, using the viewer's priority game. Read details with goals_show, then vote with goals_prioritize or pass the two IDs in skip next time. This read records nothing.",
+        input_schema: r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0,"description":"Optional repeatable tie-break seed."},"skip":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","pattern":"^[a-fA-F0-9]{32}$"}},"description":"Pairs of full goal IDs to omit on this call, in either order."}},"additionalProperties":false}"#,
+    },
+    Tool {
         name: "goals_move",
         description: "Append a status event to a goal.",
         input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string","description":"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment."}},"required":["id","status"],"additionalProperties":false}"#,
@@ -90,6 +95,14 @@ struct ListArguments {
     tags: Vec<String>,
     #[serde(default)]
     statuses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairArguments {
+    seed: Option<u64>,
+    #[serde(default)]
+    skip: Vec<[String; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +216,16 @@ impl Faculty for Goals {
                     })?,
                     output,
                 )
+            }
+            "goals_priority_pair" => {
+                let args: PairArguments = decode_arguments(arguments)?;
+                let seed = args.seed.unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64
+                });
+                render::board(&self.operations.priority_pair(seed, &args.skip)?, output)
             }
             "goals_move" => {
                 let args: MoveArguments = decode_arguments(arguments)?;

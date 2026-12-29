@@ -809,6 +809,7 @@ fn discovery_and_invalid_arguments_do_not_open_the_pile() {
             "goals_add",
             "goals_list",
             "goals_priorities",
+            "goals_priority_pair",
             "goals_move",
             "goals_tag",
             "goals_note",
@@ -826,6 +827,8 @@ fn discovery_and_invalid_arguments_do_not_open_the_pile() {
         ("goals_list", r#"{"all":"true"}"#),
         ("goals_list", r#"{"tags":[1]}"#),
         ("goals_priorities", r#"{"tags":[1]}"#),
+        ("goals_priority_pair", r#"{"skip":[["only one"]]}"#),
+        ("goals_priority_pair", r#"{"seed":-1}"#),
         ("goals_move", r#"{"id":"x","status":1}"#),
         ("goals_note", r#"{"id":"x","note":"first","note":"second"}"#),
         ("goals_note", r#"{"id":"x","note":"ok","supersedes":true}"#),
@@ -1210,4 +1213,42 @@ fn tagging_an_existing_goal_adds_the_same_tag_fact_and_never_mints_a_goal() {
     )
     .collect();
     assert_eq!(tags.len(), 3, "{tags:?}");
+}
+
+#[test]
+fn priority_pair_uses_the_board_and_keeps_skips_local() {
+    let fixture = Fixture::new();
+    let ops = fixture.operations();
+    let add = |title: &str, status: &str| {
+        let options = AddOptions {
+            status,
+            ..AddOptions::default()
+        };
+        format!("{:x}", ops.add(title, options).unwrap().goal)
+    };
+    let a = add("First choice", "doing");
+    let b = add("Second choice", "blocked");
+    let unclear = add("Explain me", "todo");
+    ops.mark_unclear(&unclear, None).unwrap();
+    let review = add("Review me", "todo");
+    ops.mark_recheck(&review, None).unwrap();
+    add("Finished", "done");
+
+    let faculty = fixture.mcp();
+    let offer = |args| call(&faculty, "goals_priority_pair", args);
+    let initial = offer(serde_json::json!({"seed": 7}));
+    assert_eq!(initial, ops.priority_pair(7, &[]).unwrap().text);
+    assert_eq!(initial.lines().count(), 2);
+    assert!(initial.contains(&format!("[{a}] (doing) First choice")));
+    assert!(initial.contains(&format!("[{b}] (blocked) Second choice")));
+    for pair in [[&a, &b], [&b, &a]] {
+        assert!(offer(serde_json::json!({"skip": [pair]})).contains("among 2 playable goals"));
+    }
+    assert_eq!(offer(serde_json::json!({"seed": 7})), initial);
+    call(
+        &faculty,
+        "goals_prioritize",
+        serde_json::json!({"higher": a, "over": b}),
+    );
+    assert!(offer(serde_json::json!({})).contains("among 2 playable goals"));
 }

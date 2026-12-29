@@ -372,6 +372,17 @@ separate from the personal pile. The HTTP implementation does not itself deploy
 this routing, provision coworkers, add public download URLs, or change an
 existing public service; that integration is a distinct hosting step.
 
+#### Playing the priority game through MCP
+
+Call `goals_priority_pair` with `{}` to get two open goals and their IDs.
+The viewer and MCP use the same picker. It skips pairs already ordered by
+a priority path or parent links, and goals awaiting clarification or review.
+Use `goals_show` for context. To choose, call `goals_prioritize` with
+`higher`, `over` and your `persona`. To pass, include both full IDs in the
+next request, for example `{"skip":[["<first id>","<second id>"]]}`.
+Skips apply only to that request. An optional integer `seed` repeats the
+selection for the same board and skips. Only a vote changes priority.
+
 #### Literal values and transport-specific UX
 
 MCP prose and names are literal: `@-`, `@path`, and `@@text` do not read
