@@ -3185,6 +3185,37 @@ mod tests {
             )),
             RoomTableAction::NoteOnly
         );
+        c.note_self_spoke(20000);
+        let mut first_reply = make_test_utterance(21000, guest(2), "first reply", Some(2.2));
+        first_reply.sub_turns = vec![
+            RoomSubTurn {
+                start_s: 0.0,
+                end_s: 4.0,
+                speaker: guest(2),
+                frames: 50,
+            },
+            RoomSubTurn {
+                start_s: 4.0,
+                end_s: 5.5,
+                speaker: guest(1),
+                frames: 19,
+            },
+        ];
+        assert!(matches!(c.observe(first_reply), RoomTableAction::Wake(_)));
+        // No previous speaker exists to retain. The existing primary-speaker
+        // policy chooses Guest 2, rather than leaving an unlimited open floor.
+        assert!(c
+            .active_floor
+            .as_ref()
+            .unwrap()
+            .speaker
+            .as_ref()
+            .unwrap()
+            .same_speaker_as(&guest(2)));
+        assert_eq!(
+            c.observe(make_test_utterance(22000, guest(3), "stranger", None)),
+            RoomTableAction::NoteOnly
+        );
     }
 
     #[test]
