@@ -1763,7 +1763,7 @@ pub mod voxtral_room {
         }
     }
 
-    fn dominant_speaker(sub_turns: &[RoomSubTurn]) -> RoomSpeakerLabel {
+    pub(super) fn dominant_speaker(sub_turns: &[RoomSubTurn]) -> RoomSpeakerLabel {
         let mut best_idx = 0usize;
         let mut best_frames = 0usize;
         for (idx, turn) in sub_turns.iter().enumerate() {
@@ -2058,10 +2058,65 @@ pub mod campplus_room {
         }
     }
 
+    impl CampPlusRoomDiarizerEngine {
+        /// Assign one or more Layer-2 [`mary::models::campplus::diarize::SplitTurn`]s
+        /// chronologically. Single-turn utterances forward `bearing` and return
+        /// an empty `sub_turns` list; multi-turn splits omit the segment-wide
+        /// blended `bearing` so one speaker's seat never biases another's sub-turn,
+        /// emit ordered [`RoomSubTurn`] spans, and select the duration-dominant
+        /// speaker as the utterance's primary label.
+        pub fn assign_split_turns(
+            &mut self,
+            turns: &[mary::models::campplus::diarize::SplitTurn],
+            bearing: Option<AudioBearing>,
+            min_enroll_s: f32,
+        ) -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+            ensure!(!turns.is_empty(), "assign_split_turns requires at least one turn");
+            let mut assign_one =
+                |emb: &Embedding, sub_bearing: Option<AudioBearing>, dur_s: f32| -> Result<RoomSpeakerLabel> {
+                    if min_enroll_s > 0.0 && dur_s < min_enroll_s {
+                        Ok(self.match_existing(emb, sub_bearing)?.unwrap_or_else(|| {
+                            RoomSpeakerLabel::Unattributed {
+                                reason: "short utterance".to_owned(),
+                            }
+                        }))
+                    } else {
+                        self.assign(emb, sub_bearing)
+                    }
+                };
+            if turns.len() == 1 {
+                let dur_s =
+                    turns[0].end_sample.saturating_sub(turns[0].start_sample) as f32
+                        / super::HEAR_RATE as f32;
+                let speaker = assign_one(&turns[0].embedding, bearing, dur_s)?;
+                return Ok((speaker, Vec::new()));
+            }
+            let mut sub_turns = Vec::with_capacity(turns.len());
+            for turn in turns {
+                let samples = turn.end_sample.saturating_sub(turn.start_sample);
+                let dur_s = samples as f32 / super::HEAR_RATE as f32;
+                let speaker = assign_one(&turn.embedding, None, dur_s)?;
+                sub_turns.push(RoomSubTurn {
+                    start_s: turn.start_sample as f64 / super::HEAR_RATE as f64,
+                    end_s: turn.end_sample as f64 / super::HEAR_RATE as f64,
+                    speaker,
+                    frames: (samples / 1_280).max(1),
+                });
+            }
+            let primary = super::voxtral_room::dominant_speaker(&sub_turns);
+            Ok((primary, sub_turns))
+        }
+    }
+
     /// Supply an existing Ears instance or omit transcription entirely.
     /// When both `ears` and an optional [`super::RoomOverlapGate`] are attached,
     /// `process_utterance` transcribes via `listen_with_prosody` first and skips
     /// CAM++ encoding and guest mutation whenever overlap is detected.
+    ///
+    /// By default, Layer-2 zero-silence speaker-turn splitting
+    /// (`TurnSplitConfig::default()`) is enabled on VAD-segmented utterances so
+    /// back-to-back multi-speaker stretches emit attributed [`RoomSubTurn`]s
+    /// with zero extra backbone passes on short or unsplit monologues.
     pub struct CampPlusRoomBackend<E, C> {
         ears: Option<E>,
         encoder: C,
@@ -2069,6 +2124,7 @@ pub mod campplus_room {
         overlap: Option<Box<dyn super::RoomOverlapGate>>,
         skip_empty_transcript_diarization: bool,
         min_guest_enroll_dur_s: f32,
+        turn_split: Option<mary::models::campplus::diarize::TurnSplitConfig>,
     }
 
     impl<E, C> CampPlusRoomBackend<E, C> {
@@ -2080,6 +2136,7 @@ pub mod campplus_room {
                 overlap: None,
                 skip_empty_transcript_diarization: true,
                 min_guest_enroll_dur_s: 0.0,
+                turn_split: Some(mary::models::campplus::diarize::TurnSplitConfig::default()),
             }
         }
 
@@ -2112,6 +2169,19 @@ pub mod campplus_room {
             Ok(self)
         }
 
+        /// Configure or disable (`None`) Layer-2 zero-silence speaker-turn
+        /// splitting over single-pass CAM++ sliding windows.
+        pub fn with_turn_splitting(
+            mut self,
+            cfg: Option<mary::models::campplus::diarize::TurnSplitConfig>,
+        ) -> Result<Self> {
+            if let Some(c) = cfg {
+                c.validate()?;
+            }
+            self.turn_split = cfg;
+            Ok(self)
+        }
+
         pub fn engine_mut(&mut self) -> &mut CampPlusRoomDiarizerEngine {
             &mut self.engine
         }
@@ -2126,20 +2196,22 @@ pub mod campplus_room {
             bearing: Option<AudioBearing>,
         ) -> Result<RoomUtteranceAnalysis> {
             ensure!(!pcm_16k.is_empty(), "room utterance PCM cannot be empty");
-            let dur_s = pcm_16k.len() as f32 / super::HEAR_RATE as f32;
-            let assign_speaker = |encoder: &CampPlus<B>,
-                                  engine: &mut CampPlusRoomDiarizerEngine,
-                                  min_enroll_s: f32|
-             -> Result<RoomSpeakerLabel> {
-                let clip = encoder.encode_pcm(pcm_16k)?;
-                if min_enroll_s > 0.0 && dur_s < min_enroll_s {
-                    Ok(engine.match_existing(&clip, bearing)?.unwrap_or_else(|| {
-                        RoomSpeakerLabel::Unattributed {
-                            reason: "short utterance".to_owned(),
-                        }
-                    }))
+            let assign_turns = |encoder: &CampPlus<B>,
+                                engine: &mut CampPlusRoomDiarizerEngine,
+                                min_enroll_s: f32,
+                                turn_split: Option<mary::models::campplus::diarize::TurnSplitConfig>|
+             -> Result<(RoomSpeakerLabel, Vec<RoomSubTurn>)> {
+                if let Some(cfg) = turn_split {
+                    let turns = encoder.split_turns(pcm_16k, cfg)?;
+                    engine.assign_split_turns(&turns, bearing, min_enroll_s)
                 } else {
-                    engine.assign(&clip, bearing)
+                    let clip = encoder.encode_pcm(pcm_16k)?;
+                    let single = [mary::models::campplus::diarize::SplitTurn {
+                        start_sample: 0,
+                        end_sample: pcm_16k.len(),
+                        embedding: clip,
+                    }];
+                    engine.assign_split_turns(&single, bearing, min_enroll_s)
                 }
             };
 
@@ -2164,12 +2236,16 @@ pub mod campplus_room {
                         sub_turns: Vec::new(),
                     });
                 }
-                let speaker =
-                    assign_speaker(&self.encoder, &mut self.engine, self.min_guest_enroll_dur_s)?;
+                let (speaker, sub_turns) = assign_turns(
+                    &self.encoder,
+                    &mut self.engine,
+                    self.min_guest_enroll_dur_s,
+                    self.turn_split,
+                )?;
                 return Ok(RoomUtteranceAnalysis {
                     text,
                     speaker,
-                    sub_turns: Vec::new(),
+                    sub_turns,
                 });
             }
 
@@ -2195,12 +2271,16 @@ pub mod campplus_room {
                     });
                 }
             }
-            let speaker =
-                assign_speaker(&self.encoder, &mut self.engine, self.min_guest_enroll_dur_s)?;
+            let (speaker, sub_turns) = assign_turns(
+                &self.encoder,
+                &mut self.engine,
+                self.min_guest_enroll_dur_s,
+                self.turn_split,
+            )?;
             Ok(RoomUtteranceAnalysis {
                 text,
                 speaker,
-                sub_turns: Vec::new(),
+                sub_turns,
             })
         }
     }
@@ -4023,6 +4103,106 @@ mod campplus_tests {
         assert!(
             matches!(room.assign(&clip(0.95), None)?, RoomSpeakerLabel::Known { person, score, .. } if person == p && score > 0.999)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn assign_split_turns_emits_aba_sub_turns_and_isolates_bearing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = scratch(&dir)?;
+        let mut room = CampPlusRoomDiarizerEngine::new(storage);
+        let a = clip(1.0);
+        // Orthogonal-ish speaker at cosine 0.55: would get pulled into Guest 1 if
+        // the segment's blended chair bearing (+0.12 bonus) were forwarded!
+        let b = clip(0.55);
+        let seat = Some(AudioBearing {
+            angle_radians: 0.9,
+            yaw_radians: FRAC_PI_2 - 0.9,
+            front_back_ambiguous: true,
+            samples: 3,
+            read_unix_s: 0.0,
+        });
+
+        // First establish Guest 1 at `seat` via a single-turn utterance.
+        let single = [mary::models::campplus::diarize::SplitTurn {
+            start_sample: 0,
+            end_sample: 32_000,
+            embedding: a.clone(),
+        }];
+        let (spk1, subs1) = room.assign_split_turns(&single, seat, 0.0)?;
+        assert!(subs1.is_empty());
+        assert!(matches!(spk1, RoomSpeakerLabel::Guest { guest_id: 1, is_new_guest: true, .. }));
+
+        // Now an A -> B -> A multi-turn split arrives with `seat`:
+        // bearing must be withheld across split sub-turns so B becomes Guest 2,
+        // while A1 and A2 both stay Guest 1 and Guest 1 is the dominant speaker.
+        let aba = [
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 0,
+                end_sample: 48_000,
+                embedding: a.clone(),
+            },
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 48_000,
+                end_sample: 72_000,
+                embedding: b,
+            },
+            mary::models::campplus::diarize::SplitTurn {
+                start_sample: 72_000,
+                end_sample: 120_000,
+                embedding: a,
+            },
+        ];
+        let (primary, subs) = room.assign_split_turns(&aba, seat, 0.0)?;
+        assert_eq!(subs.len(), 3);
+        assert!(matches!(primary, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        assert!(matches!(subs[0].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        assert!(matches!(subs[1].speaker, RoomSpeakerLabel::Guest { guest_id: 2, is_new_guest: true, .. }));
+        assert!(matches!(subs[2].speaker, RoomSpeakerLabel::Guest { guest_id: 1, .. }));
+        assert!((subs[1].start_s - 3.0).abs() < 1e-6 && (subs[1].end_s - 4.5).abs() < 1e-6);
+
+        let utt = RoomUtterance {
+            utc_ms: 0,
+            start_s: 0.0,
+            end_s: 7.5,
+            dur_s: 7.5,
+            forced_split: false,
+            text: "First part, ja, second part.".into(),
+            speaker: primary,
+            sub_turns: subs,
+            bearing: None,
+            input_rms: 0.05,
+            normalized_rms: 0.06,
+            pcm_16k: Vec::new(),
+        };
+        assert_eq!(
+            utt.format_line(),
+            "[Guest 1 -> Guest 2 -> Guest 1] First part, ja, second part."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn turn_splitting_config_validates_on_backend() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = scratch(&dir)?;
+        let backend = CampPlusRoomBackend::<mary::hear::Ears, ()>::new(
+            None,
+            (),
+            CampPlusRoomDiarizerEngine::new(storage),
+        );
+        let mut bad = mary::models::campplus::diarize::TurnSplitConfig::default();
+        bad.collar_s = 0.5;
+        assert!(backend.with_turn_splitting(Some(bad)).is_err());
+
+        let dir2 = tempfile::tempdir()?;
+        let storage2 = scratch(&dir2)?;
+        let backend2 = CampPlusRoomBackend::<mary::hear::Ears, ()>::new(
+            None,
+            (),
+            CampPlusRoomDiarizerEngine::new(storage2),
+        );
+        assert!(backend2.with_turn_splitting(None).is_ok());
         Ok(())
     }
 }
