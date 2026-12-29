@@ -1220,7 +1220,10 @@ fn a_mini_host_refuses_relative_empty_or_on_nemotron_before_drive_starts() {
 #[test]
 fn named_mini_launches_and_resumes_through_the_spawn_unit() {
     use faculties::{archive_v3, schemas::archive_v3 as schema};
-    use triblespace::{core::collection::CollectionStoreExt, prelude::*};
+    use triblespace::{
+        core::budget::{Budget, Progress},
+        prelude::*,
+    };
 
     let setup = setup();
     let local = LocalSpawn::new(|pile, key| {
@@ -1240,19 +1243,25 @@ fn named_mini_launches_and_resumes_through_the_spawn_unit() {
     // and its stored name, as the colony's named residents are.
     let (mut seeded, zooid, _) = faculties::spawn::spawn_core(task).unwrap();
     seeded += faculties::spawn::name_fragment(zooid, "named-mini", None);
-    let storage = local.spawn.storage();
-    storage
-        .with_store(|store, signer, runtime| {
-            let spawn = storage.open_collection_write(
-                store,
-                faculties::schemas::spawn::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            store.commit(spawn, signer, seeded)?;
-            Ok(())
-        })
-        .unwrap();
+    // This isolated fixture has no maintenance worker. Prepare each seed
+    // through the same fact indexes that launch and resume read.
+    let seed = |scope: Id, facts: Fragment| {
+        let storage = local.spawn.storage();
+        storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let root =
+                    storage.open_collection_write_as(writer.store(), scope, &node, runtime)?;
+                writer.commit(root, facts)?;
+                assert_eq!(
+                    writer.prepare_fact_indexes(root, Budget::SourceBytes(16 * 1024 * 1024))?,
+                    Progress::Complete
+                );
+                Ok(())
+            })
+            .unwrap();
+    };
+    seed(faculties::schemas::spawn::DEFAULT_SCOPE_ID, seeded);
     let launched = local
         .spawn
         .run(&local.request(
@@ -1292,19 +1301,7 @@ fn named_mini_launches_and_resumes_through_the_spawn_unit() {
     let context = *genid();
     facts += entity! { ExclusiveId::force_ref(&context) @ schema::context::zooid: name };
     facts += entity! { ExclusiveId::force_ref(&observed) @ schema::context::in_context: context };
-    let storage = local.spawn.storage();
-    storage
-        .with_store(|store, signer, runtime| {
-            let archive = storage.open_collection_write(
-                store,
-                faculties::schemas::blockdag::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-                runtime,
-            )?;
-            store.commit(archive, signer, facts)?;
-            Ok(())
-        })
-        .unwrap();
+    seed(faculties::schemas::blockdag::DEFAULT_SCOPE_ID, facts);
     let resumed = local
         .spawn
         .run(&local.request(
