@@ -1402,11 +1402,20 @@ fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
 }
 
 #[test]
-fn agy_quota_refusal_releases_only_the_unanswered_final_stdin_offer() {
+fn agy_refusal_releases_only_the_unanswered_final_stdin_offer() {
     use crate::spawn::handoff::Path as Ingress;
     use serde_json::json;
     for ending in [
         "quota",
+        "limit",
+        "limit-gap",
+        "limit-retry",
+        "limit-answered",
+        "limit-interrupted",
+        "limit-foreign",
+        "limit-unfinished",
+        "limit-mismatch",
+        "limit-no-input",
         "answered",
         "duplicate",
         "other",
@@ -1448,11 +1457,50 @@ fn agy_quota_refusal_releases_only_the_unanswered_final_stdin_offer() {
                 .to_string(),
             );
         }
-        agy_transcript(&agy_home_of(&f, name), &offer.conversation, &steps, "");
+
         let mut result = json!({"event": "result", "result": {
             "conversation_id": offer.conversation, "status": "ERROR",
             "error": "Individual quota reached. Please upgrade your subscription to increase your limits."
         }});
+        if ending.starts_with("limit") {
+            // A second stdin input can land just after a context hook
+            // ended the previous turn. No planner saw the second input.
+            let error = "zooid context limit: agy summarised this conversation";
+            result["result"]["error"] = json!(error);
+            result["result"]["finished_reason"] = json!("error");
+            let refusal = |index: u64| {
+                json!({
+                    "step_index": index, "source": "SYSTEM_SDK", "type": "ERROR_MESSAGE",
+                    "status": "DONE", "error": error
+                })
+            };
+            steps[0] = json!({
+                "step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "content": format!(
+                    "<USER_REQUEST>\n{input}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+                )
+            }).to_string();
+            steps.insert(0, refusal(0).to_string());
+            let mut last = refusal(2);
+            match ending {
+                "limit-mismatch" => last["error"] = json!("zooid context limit: another error"),
+                "limit-no-input" => steps[1] = agy_line(1, 1042),
+                "limit-gap" => last["step_index"] = json!(3),
+                "limit-foreign" => last["source"] = json!("MODEL"),
+                "limit-unfinished" => last["status"] = json!("RUNNING"),
+                "limit-interrupted" => result["result"]["finished_reason"] = json!("interrupted"),
+                "limit-answered" => {
+                    steps.push(agy_line(2, 1042));
+                    last["step_index"] = json!(3);
+                }
+                _ => {}
+            }
+            steps.push(last.to_string());
+            if ending == "limit-retry" {
+                steps.push(agy_line(3, 1042));
+            }
+        }
+        agy_transcript(&agy_home_of(&f, name), &offer.conversation, &steps, "");
         match ending {
             "foreign" => result["result"]["conversation_id"] = json!("another-session"),
             "other" => result["result"]["error"] = json!("service unavailable"),
@@ -1475,7 +1523,7 @@ fn agy_quota_refusal_releases_only_the_unanswered_final_stdin_offer() {
         let verdict = handoff
             .lookup(offer.binding, offer.delivery, true, |_| Ok(String::new()))
             .unwrap();
-        let expected = if ending == "quota" {
+        let expected = if matches!(ending, "quota" | "limit") {
             Answer::NotSubmitted
         } else {
             Answer::Held
