@@ -580,6 +580,10 @@ impl<B: RoomHearBackend> RoomListener<B> {
     ) -> Result<usize> {
         let mut capture = soma_client::SomaCapture::open(soma_base)
             .with_context(|| format!("open Soma room capture at {soma_base}"))?;
+        self.segmenter.reset_stream()?;
+        self.bearing.reset();
+        self.active_frames_in_burst = 0;
+        self.stream_origin_ms = Some(now_ms()?);
         let dir_client = if self.cfg.poll_direction {
             Some(
                 reqwest::blocking::Client::builder()
