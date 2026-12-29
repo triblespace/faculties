@@ -902,7 +902,8 @@ impl Handoff {
         })
     }
 
-    /// agy writes the user event even when quota refuses the very next call.
+    /// Agy records the input even when quota or the context hook refuses
+    /// the very next call. The hook also appends its error to the transcript.
     /// Require both the terminal refusal and the exact, unique final ingress.
     /// A later step, including a retry, leaves recovery to ordinary evidence.
     pub(super) fn finish_agy(&self, run: Id, home: &FsPath, report: &FsPath) -> Result<()> {
@@ -914,18 +915,35 @@ impl Handoff {
             if result.conversation_id.as_deref() != Some(&offer.conversation)
                 || result.status.as_deref() != Some("ERROR")
                 || !result.response.as_deref().unwrap_or_default().is_empty()
-                || !result
-                    .error
-                    .as_deref()?
-                    .starts_with("Individual quota reached.")
             {
+                return None;
+            }
+            let error = result.error.as_deref()?;
+            let hook = error.starts_with(agy::CONTEXT_LIMIT_MARKER) && agy::ended_by_limit(&result);
+            if !hook && !error.starts_with("Individual quota reached.") {
                 return None;
             }
             let path = agy::transcript(home, &offer.conversation).ok()?;
             let whole = std::fs::read_to_string(path).ok()?;
             let part = agy::own_part(&whole, offer.from);
             let mut lines = part.lines().rev();
-            let last: serde_json::Value = serde_json::from_str(lines.next()?).ok()?;
+            let mut last: serde_json::Value = serde_json::from_str(lines.next()?).ok()?;
+            if hook {
+                // Only the matching terminal SDK refusal immediately after
+                // this input rules out a model call. Never cross a missing step.
+                if last["source"] != "SYSTEM_SDK"
+                    || last["type"] != "ERROR_MESSAGE"
+                    || last["status"] != "DONE"
+                    || last["error"] != error
+                {
+                    return None;
+                }
+                let refused = step_index(&last)?;
+                last = serde_json::from_str(lines.next()?).ok()?;
+                if step_index(&last)?.checked_add(1)? != refused {
+                    return None;
+                }
+            }
             let index = step_index(&last)?;
             if last["source"] != "USER_EXPLICIT"
                 || last["status"] != "DONE"
