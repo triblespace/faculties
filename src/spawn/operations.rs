@@ -2549,6 +2549,14 @@ struct InitReader {
     verdict: Option<InitRead>,
 }
 
+/// Agy children inherit the unit's hook command and run id, but their
+/// conversation is not the one the node bound. Use the same first complete
+/// init as the feeder, including before a first delivery exists.
+pub(super) fn agy_parent_matches(report: &Path, conversation: &str) -> bool {
+    let mut reader = InitReader::new(report.to_owned(), Provider::Agy);
+    matches!(reader.advance(), InitRead::Named(id) if id == conversation)
+}
+
 impl InitReader {
     fn new(path: PathBuf, provider: Provider) -> Self {
         Self {
@@ -2605,7 +2613,10 @@ impl InitReader {
                 return InitRead::Never(format!("{path} went away while it was read: {error}"))
             }
         }
-        if let Err(error) = file.read_to_end(&mut self.buffer) {
+        // A hook may open a long-running parent's report from the start.
+        // Never read the rest of its turns to identify the first event.
+        let remaining = (INIT_READ_LIMIT + 1).saturating_sub(self.buffer.len());
+        if let Err(error) = file.take(remaining as u64).read_to_end(&mut self.buffer) {
             return InitRead::Never(format!("read {path}: {error}"));
         }
         while let Some(end) = self.buffer[self.scanned..]

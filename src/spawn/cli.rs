@@ -511,10 +511,14 @@ fn run_agy_hook(
     // only ([`super::handoff`]); every other run keeps the inbox below.
     let handoff = super::handoff::Handoff::new(&config.state_dir, &name);
     let own_run = Id::from_hex(run.trim());
+    let report = config.state_dir.join(format!("{name}.report"));
+    let conversation = input.conversation.as_deref();
     if hook == AgyHook::Idle {
         match own_run {
             Some(own) => {
-                if let Err(error) = handoff.stopped(own, input.fully_idle) {
+                if let Err(error) =
+                    handoff.agy_stopped(own, conversation, &report, input.fully_idle)
+                {
                     eprintln!("zooid inbox: stamping the end of agy's loop failed: {error:#}");
                 }
             }
@@ -544,10 +548,12 @@ fn run_agy_hook(
                 eprintln!("zooid inbox: the offer sidecar cannot be read, so nothing is injected: {error:#}");
             }
             let inject = || match &custody {
-                Ok(_) => handoff.injection(own).unwrap_or_else(|error| {
-                    eprintln!("zooid inbox: handing off the offer failed: {error:#}");
-                    None
-                }),
+                Ok(_) => handoff
+                    .agy_injection(own, conversation, &report)
+                    .unwrap_or_else(|error| {
+                        eprintln!("zooid inbox: handing off the offer failed: {error:#}");
+                        None
+                    }),
                 Err(_) => None,
             };
             if let Some(output) = super::agy::hook_answer(hook, fill.as_ref(), inject) {

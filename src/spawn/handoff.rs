@@ -1108,6 +1108,58 @@ impl Handoff {
             .map(|text| serde_json::json!({ "hookSpecificOutput": { "additionalContext": text } })))
     }
 
+    /// The hook command is inherited by child conversations. Check the
+    /// parent's init even between offers, since Invocation and Stop both
+    /// change idle state. Neither a missing id nor a partial init proves it.
+    fn agy_parent(&self, run: Id, conversation: Option<&str>, report: &FsPath) -> Result<bool> {
+        let Some(id) = conversation else {
+            return Ok(false);
+        };
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                bail!("unreadable sidecar")
+            };
+            if sidecar.fenced.contains(&run)
+                || sidecar.live.is_some_and(|live| live != run)
+                || sidecar
+                    .offer
+                    .as_ref()
+                    .is_some_and(|o| o.run == run && o.conversation != id)
+            {
+                return Ok((false, false));
+            }
+            // The first Stop can race open(): the initial prompt goes out
+            // before the feeder takes custody. The run's init is already
+            // present then. The mutators recheck fencing under their lock.
+            Ok((super::operations::agy_parent_matches(report, id), false))
+        })
+    }
+
+    pub(super) fn agy_injection(
+        &self,
+        run: Id,
+        conversation: Option<&str>,
+        report: &FsPath,
+    ) -> Result<Option<serde_json::Value>> {
+        if !self.agy_parent(run, conversation, report)? {
+            return Ok(None);
+        }
+        self.injection(run)
+    }
+
+    pub(super) fn agy_stopped(
+        &self,
+        run: Id,
+        conversation: Option<&str>,
+        report: &FsPath,
+        fully_idle: bool,
+    ) -> Result<()> {
+        if self.agy_parent(run, conversation, report)? {
+            self.stopped(run, fully_idle)?;
+        }
+        Ok(())
+    }
+
     /// Called by the owner after proving all messages independently read.
     /// Keep a retryable marker if the ledger write is interrupted. Lookup
     /// still answers Held because the provider outcome remains unknown.
@@ -1788,6 +1840,100 @@ mod tests {
             .unwrap();
         assert_eq!(ran, written.is_some());
         written
+    }
+
+    #[test]
+    fn agy_child_cannot_take_parent_news_or_change_idle_between_offers() {
+        let c = case(0);
+        let run = c.offer.run;
+        let parent = Some(c.offer.conversation.as_str());
+        let child = Some("child");
+        let report = c._dir.path().join("zooid.report");
+        let h = &c.handoff;
+        h.open(run, 0).unwrap();
+        let invoke = |id| h.agy_injection(run, id, &report).unwrap();
+        let stop = |id, idle| h.agy_stopped(run, id, &report, idle).unwrap();
+        let init = format!(
+            r#"{{"event":"init","conversation_id":"{}"}}"#,
+            parent.unwrap()
+        );
+        std::fs::write(&report, format!("{init}\n")).unwrap();
+        stop(parent, true);
+        assert!(invoke(child).is_none());
+        stop(child, false);
+        h.deliver(c.offer.clone()).unwrap();
+        assert!(invoke(None).is_none());
+        assert!(invoke(child).is_none());
+        assert_eq!(h.offer().unwrap().unwrap().state, OfferState::Prepared);
+        assert!(hand(&c, run, Path::Stdin).is_some());
+
+        let c = case(0);
+        let run = c.offer.run;
+        let h = &c.handoff;
+        h.open(run, 0).unwrap();
+        h.deliver(c.offer.clone()).unwrap();
+        h.agy_stopped(run, child, &report, true).unwrap();
+        assert!(hand(&c, run, Path::Stdin).is_none());
+        std::fs::write(&report, &init).unwrap();
+        assert!(h.agy_injection(run, parent, &report).unwrap().is_none());
+        std::fs::write(&report, format!("{init}\n")).unwrap();
+        assert!(h.agy_injection(run, parent, &report).unwrap().is_some());
+        h.close(run).unwrap();
+        assert!(h.agy_injection(run, parent, &report).unwrap().is_none());
+    }
+
+    #[test]
+    fn agy_child_stop_before_open_does_not_make_stdin_ready() {
+        for (conversation, expected) in [
+            (None, false),
+            (Some("child"), false),
+            (Some("4a9cc36d"), true),
+        ] {
+            let c = case(0);
+            let report = c._dir.path().join("zooid.report");
+            let run = c.offer.run;
+            std::fs::write(
+                &report,
+                concat!(
+                    r#"{"event":"init","conversation_id":"4a9cc36d"}"#,
+                    "\n",
+                    r#"{"event":"init","conversation_id":"child"}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+            c.handoff
+                .agy_stopped(run, conversation, &report, true)
+                .unwrap();
+            c.handoff.open(run, 0).unwrap();
+            c.handoff.deliver(c.offer.clone()).unwrap();
+            assert_eq!(hand(&c, run, Path::Stdin).is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn agy_child_is_still_refused_when_the_offer_and_init_disagree() {
+        let c = case(0);
+        let run = c.offer.run;
+        let report = c._dir.path().join("zooid.report");
+        c.handoff.open(run, 0).unwrap();
+        c.handoff.deliver(c.offer.clone()).unwrap();
+        std::fs::write(
+            &report,
+            concat!(r#"{"event":"init","conversation_id":"other"}"#, "\n"),
+        )
+        .unwrap();
+        for conversation in [Some("other"), Some("4a9cc36d"), None] {
+            assert!(c
+                .handoff
+                .agy_injection(run, conversation, &report)
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            c.handoff.offer().unwrap().unwrap().state,
+            OfferState::Prepared
+        );
     }
 
     fn no_transcript(_: &Offer) -> Result<String> {
