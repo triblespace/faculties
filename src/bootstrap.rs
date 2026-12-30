@@ -180,6 +180,11 @@ struct GoalsSeed {
     note: &'static str,
 }
 
+/// The status every seed goal starts in: an ordinary first event of its
+/// status DAG, observing nothing. It is part of the manifest, so
+/// [`generation`] hashes it.
+const SEED_STATUS: &str = "curious";
+
 // Fixed occurrence times make the declarative records exactly replayable.
 // Goal and note ids are derived from these immutable fields by their normal
 // constructors; bootstrap has no separate identity manifest to keep in sync.
@@ -466,10 +471,13 @@ fn goals_fragment() -> Result<Fragment> {
             at,
         )?;
         out += goal_record;
-        // The seed's status keeps the bytes every earlier generation wrote,
-        // so a replay re-commits the same event: a goal someone has since
-        // moved on keeps its one head instead of regaining a fresh one.
-        out += goals::legacy_status_fragment(goal, "todo", None, at)?;
+        // An ordinary first status event. Replaying this generation
+        // re-commits the same event, so a goal moved on since keeps its one
+        // head. A pile seeded by a generation from before the status DAG
+        // holds that generation's own `todo` event instead, with a different
+        // identity; there this event is a second head beside whatever the
+        // goal reached, and the recipient's next ordinary move joins them.
+        out += goals::status_fragment(goal, SEED_STATUS, &[], None, at)?;
         let (note_record, _) = goals::note_fragment(
             goal,
             spec.note,
@@ -499,6 +507,10 @@ pub fn build(key: &ed25519_dalek::VerifyingKey) -> Result<PortableSeed> {
 
 /// Content identity of the declarative manifest, independent of recipient key.
 pub fn generation() -> [u8; 32] {
+    generation_with(SEED_STATUS)
+}
+
+fn generation_with(seed_status: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(GENERATION_DOMAIN);
     for spec in KNOWLEDGE_SEED {
@@ -514,6 +526,8 @@ pub fn generation() -> [u8; 32] {
         hasher.update(&spec.created_nanosecond.to_be_bytes());
         hasher.update(spec.title.as_bytes());
         hasher.update(spec.note.as_bytes());
+        hasher.update(seed_status.as_bytes());
+        hasher.update(&[0]);
         for tag in spec.tags {
             hasher.update(tag.as_bytes());
             hasher.update(&[0]);
@@ -751,91 +765,121 @@ mod tests {
         pile.close().unwrap();
     }
 
-    /// Replaying the seed never reopens a seed goal that has moved on: the
-    /// seed status is the same event in every generation. Covers a goal
-    /// moved by a DAG writer and one finished before the DAG and linked by
-    /// the legacy migration.
+    /// One seed goal as a generation before the status DAG seeded it,
+    /// finished later and linked by the legacy migration. Importing this
+    /// generation adds its `curious` event as a second head; replay is exact
+    /// before and after an ordinary move joins both.
     #[test]
-    fn replay_keeps_a_moved_seed_goal_at_its_one_head() {
-        let imported = imported("replay");
-        let signer = load_signer(&imported.pile, Some(&imported.key)).unwrap();
-        let seed = build(&signer.verifying_key()).unwrap();
-        let ids = goals::goal_ids(seed.goals.facts());
-        let mut ids = ids.into_iter();
-        let (moved, finished) = (ids.next().unwrap(), ids.next().unwrap());
-        let storage = crate::storage::Storage::new(imported.pile.clone(), Some(imported.key.clone()));
+    fn reimport_after_the_status_dag_leaves_heads_a_move_joins() {
+        use crate::schemas::compass::{board, KIND_STATUS_ID};
+        use triblespace::core::metadata;
+        use triblespace::macros::{find, pattern};
+        let directory = tempfile::tempdir().unwrap();
+        let pile = directory.path().join("pre-dag.pile");
+        let key = directory.path().join("pre-dag.key");
+        File::create(&pile).unwrap();
+        initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = crate::storage::Storage::new(pile.clone(), Some(key.clone()));
         let faculty = goals::Goals::with_storage(storage.clone());
-        let head = |goal: Id| faculty.reading(&format!("{goal:x}")).unwrap().heads;
-        let seed_status = head(moved);
-        assert_eq!(seed_status.len(), 1);
-        assert_eq!(seed_status[0].1, "todo");
-        let seed_status = seed_status[0].0;
-        // The same event every pre-DAG generation wrote: built here the way
-        // main's status_fragment built it, independent of legacy_status_fragment.
-        let spec = GOALS_SEED
-            .iter()
-            .find(|spec| {
-                goals::goal_fragment(
-                    spec.title,
-                    spec.tags.iter().map(|tag| (*tag).to_owned()).collect(),
-                    None,
-                    seed_time(spec.created_nanosecond),
-                )
-                .unwrap()
-                .1
-                    == moved
-            })
-            .expect("moved is a seed goal");
-        let pre_dag = triblespace::macros::entity! {
-            triblespace::core::metadata::tag: &crate::schemas::compass::KIND_STATUS_ID,
-            crate::schemas::compass::board::status_of: &moved,
-            crate::schemas::compass::board::status: "todo",
-            triblespace::core::metadata::created_at: seed_time(spec.created_nanosecond),
+        let head = |goal: Id| {
+            let mut heads = faculty.reading(&format!("{goal:x}")).unwrap().heads;
+            heads.sort();
+            heads
         };
-        assert_eq!(seed_status, pre_dag.root().unwrap());
-        // A DAG move supersedes the seed status.
-        let achieved = faculty.move_goal(&format!("{moved:x}"), "achieved", None).unwrap().event;
-        // An old release finished the other goal before the DAG; the owner's
-        // migration then linked its legacy line.
+
+        let spec = &GOALS_SEED[0];
+        let at = seed_time(spec.created_nanosecond);
+        let tags = spec.tags.iter().map(|tag| (*tag).to_owned()).collect();
+        let (mut old, goal) = goals::goal_fragment(spec.title, tags, None, at).unwrap();
+        let todo = goals::legacy_status_fragment(goal, "todo", None, at).unwrap();
         let later = crate::clock::point_now().unwrap();
-        let old_done = goals::legacy_status_fragment(finished, "done", None, later).unwrap();
+        let done = goals::legacy_status_fragment(goal, "done", None, later).unwrap();
+        let (todo_id, done_id) = (todo.root().unwrap(), done.root().unwrap());
+        old += todo;
+        old += done;
         storage
             .with_store(|pile, signer, _runtime| {
-                goals::commit_collection(pile, signer, old_done)?;
+                goals::commit_collection(pile, signer, old)?;
                 Ok(())
             })
             .unwrap();
         // A raw commit only commits; an ordinary Goals write after it
         // attaches the frontier, as on a maintained owner.
         faculty
-            .note(&format!("{finished:x}"), "finished before the DAG", Default::default())
+            .note(
+                &format!("{goal:x}"),
+                "finished before the DAG",
+                Default::default(),
+            )
             .unwrap();
-        let linked = faculty.link_legacy_status().unwrap();
-        assert!(linked.written >= 1, "{linked:?}");
-        let again = import(&imported.pile, Some(&imported.key)).unwrap();
-        assert_eq!(again.goals_commit, imported.report.goals_commit);
-        // The replay committed the same seed bytes: the seed status is still
-        // the one event the move superseded, and the move is the one head.
-        assert_eq!(head(moved), [(achieved, "achieved".to_owned())]);
-        let (goal_facts, _) = {
-            let mut pile = open_pile_strict_as(&imported.pile, signer.verifying_key()).unwrap();
-            let read = goals::materialize_collection(&mut pile, &signer).unwrap();
-            pile.close().unwrap();
-            read
+        assert_eq!(faculty.link_legacy_status().unwrap().written, 1);
+        assert_eq!(head(goal), [(done_id, "done".to_owned())]);
+
+        let first = import(&pile, Some(&key)).unwrap();
+        let heads = head(goal);
+        let seeded = heads.iter().find(|(id, _)| *id != done_id).unwrap().clone();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads.contains(&(done_id, "done".to_owned())));
+        assert_eq!(seeded.1, "curious");
+        // The other seed goals start fresh at one curious head.
+        let seed = build(&load_signer(&pile, Some(&key)).unwrap().verifying_key()).unwrap();
+        for other in goals::goal_ids(seed.goals.facts()) {
+            if other != goal {
+                let words: Vec<String> = head(other).into_iter().map(|(_, w)| w).collect();
+                assert_eq!(words, ["curious"]);
+            }
+        }
+
+        let replay = |expected: &[(Id, String)]| {
+            let bytes = std::fs::metadata(&pile).unwrap().len();
+            let again = import(&pile, Some(&key)).unwrap();
+            assert_eq!(again.knowledge_commit, first.knowledge_commit);
+            assert_eq!(again.goals_commit, first.goals_commit);
+            assert_eq!(std::fs::metadata(&pile).unwrap().len(), bytes);
+            assert_eq!(head(goal), expected);
         };
-        use triblespace::macros::{find, pattern};
-        let seed_statuses: Vec<Id> = find!(
+        replay(&heads);
+        let joined = faculty
+            .move_goal(&format!("{goal:x}"), "achieved", None)
+            .unwrap()
+            .event;
+        let merged = [(joined, "achieved".to_owned())];
+        assert_eq!(head(goal), merged);
+        replay(&merged);
+        assert_eq!(faculty.link_legacy_status().unwrap().written, 0);
+
+        // Every status event of the goal, and every edge between them: the
+        // migration's link, the seed observing nothing, the move both heads.
+        let signer = load_signer(&pile, Some(&key)).unwrap();
+        let mut opened = open_pile_strict_as(&pile, signer.verifying_key()).unwrap();
+        let (facts, _) = goals::materialize_collection(&mut opened, &signer).unwrap();
+        opened.close().unwrap();
+        let events: BTreeSet<Id> = find!(
             event: Id,
-            pattern!(&goal_facts, [{ ?event @
-                triblespace::core::metadata::tag: &crate::schemas::compass::KIND_STATUS_ID,
-                crate::schemas::compass::board::status_of: &moved,
+            pattern!(&facts, [{ ?event @ metadata::tag: &KIND_STATUS_ID, board::status_of: &goal }])
+        )
+        .collect();
+        assert_eq!(events, BTreeSet::from([todo_id, done_id, seeded.0, joined]));
+        let edges: BTreeSet<(Id, Id)> = find!(
+            (event: Id, seen: Id),
+            pattern!(&facts, [{ ?event @
+                metadata::tag: &KIND_STATUS_ID,
+                board::status_of: &goal,
+                metadata::supersedes: ?seen,
             }])
         )
-        .filter(|event| *event != achieved)
         .collect();
-        assert_eq!(seed_statuses, [seed_status]);
-        assert_eq!(head(finished).iter().map(|(_, w)| w.as_str()).collect::<Vec<_>>(), ["done"]);
-        assert_eq!(faculty.link_legacy_status().unwrap().written, 0);
+        assert_eq!(
+            edges,
+            BTreeSet::from([(done_id, todo_id), (joined, done_id), (joined, seeded.0)])
+        );
+    }
+
+    /// A status-only change to the seed is a different generation.
+    #[test]
+    fn generation_covers_the_seed_status() {
+        assert_eq!(generation(), generation_with(SEED_STATUS));
+        assert_ne!(generation_with("curious"), generation_with("todo"));
     }
 
     #[test]

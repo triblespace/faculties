@@ -9,6 +9,14 @@ generation advances only the recognizable imported source strand of each
 onboarding entry; edits you made remain visible as frontier forks and must be
 reconciled explicitly.
 
+Each starter goal begins at one `curious` status. A pile first seeded before
+goal statuses formed a history graph holds that older seed's `todo` status
+instead, and importing a current generation adds its `curious` status beside
+whatever the goal reached since. `goals show` then lists both as concurrent
+statuses. That is expected after this one change of meaning. Your next
+ordinary `goals move` sees both and joins them, and later replays leave the
+goal where you moved it.
+
 == Step 1: orient your environment (10 min)
 
   + `ls $(dirname $(which knowledge))` — see what faculties exist

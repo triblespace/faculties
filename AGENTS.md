@@ -91,6 +91,11 @@ only the recognizable imported source strand. Recipient edits are never
 silently superseded: they remain visible as frontier forks for explicit
 reconciliation.
 
+Each seeded goal starts at one ordinary `curious` status event. A pile seeded
+before the Goals status DAG holds that generation's `todo` event instead, so
+a current import leaves two status heads on such goals; the recipient's next
+ordinary move joins them. Replaying one generation is still exact.
+
 ## CI / releases
 
 * Run temporary-pile tests without live deployment environment overrides,

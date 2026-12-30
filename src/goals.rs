@@ -270,11 +270,10 @@ pub fn status_fragment(
 }
 
 /// A status event as writers made them before the status DAG: no DAG tag
-/// and no links. Ordinary writers never make these any more. Two uses
-/// remain: tests build them to stand for old history, which the legacy
-/// migration links, and the bootstrap seed keeps its fixed `todo` status in
-/// these exact bytes, so replaying any generation of the seed re-commits the
-/// same event instead of adding a fresh head to a goal that has moved on.
+/// and no links. No production writer makes these any more. Tests, here and
+/// in dependent crates, build them to stand for old history: what the legacy
+/// migration links, and what a bootstrap generation from before the DAG
+/// seeded (`todo`, at the seed goal's own fixed time).
 pub fn legacy_status_fragment(
     goal: Id,
     status: impl Into<String>,
@@ -604,9 +603,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                sole_status(warm.facts(), goal)
-                .unwrap()
-                .1,
+                sole_status(warm.facts(), goal).unwrap().1,
                 crate::schemas::compass::text_handle("curious"),
             );
 
@@ -633,13 +630,10 @@ mod tests {
                     BTreeSet::from([goal]),
                 );
                 assert_eq!(
-                    sole_status(resident.facts(), goal)
-                    .unwrap()
-                    .1,
+                    sole_status(resident.facts(), goal).unwrap().1,
                     crate::schemas::compass::text_handle("curious"),
                 );
-                assert!(sole_status(resident.facts(), new_goal)
-                .is_none());
+                assert!(sole_status(resident.facts(), new_goal).is_none());
                 assert_eq!(
                     resident
                         .store_snapshot()
@@ -662,9 +656,7 @@ mod tests {
                 BTreeSet::from([goal, new_goal]),
             );
             assert_eq!(
-                sole_status(current.facts(), goal)
-                .unwrap()
-                .1,
+                sole_status(current.facts(), goal).unwrap().1,
                 crate::schemas::compass::text_handle("achieved"),
             );
         });
@@ -710,9 +702,7 @@ mod tests {
                 .unwrap();
             assert_eq!(goal_ids(resident.facts()), BTreeSet::from([goal]));
             assert_eq!(
-                sole_status(resident.facts(), goal)
-                .unwrap()
-                .1,
+                sole_status(resident.facts(), goal).unwrap().1,
                 crate::schemas::compass::text_handle("curious"),
             );
             assert!(!resident.store_snapshot().contains_blob(cold).unwrap());
@@ -736,9 +726,7 @@ mod tests {
                 .unwrap();
             assert_eq!(goal_ids(current.facts()), BTreeSet::from([goal, new_goal]));
             assert_eq!(
-                sole_status(current.facts(), goal)
-                .unwrap()
-                .1,
+                sole_status(current.facts(), goal).unwrap().1,
                 crate::schemas::compass::text_handle("achieved"),
             );
         });

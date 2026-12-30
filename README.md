@@ -895,7 +895,9 @@ The logical seed is built deterministically from the checked-in
 directly with the recipient's durable key into deterministic collections whose
 READ and WRITE policies are rooted at that key. No release-builder signature,
 authority census, branch identity, or seed private key is transplanted.
-Re-running `bootstrap import` with the same key is exactly idempotent.
+Re-running the same bootstrap generation with the same key is exactly
+idempotent. On a pile first seeded before the Goals status DAG, a later import
+adds a second status head to each seed goal; the next ordinary move joins them.
 
 For each of the 21 Knowledge entries, a later bootstrap generation advances only
 the recognizable imported source strand. Recipient edits are never silently

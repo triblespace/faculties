@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Bootstrap seeds each starter goal with an ordinary first status event of
+  its DAG, `curious`, instead of re-writing the `todo` event of generations
+  before the status DAG. The bootstrap generation digest now covers the seed
+  status. On a pile first seeded before the DAG, importing this generation
+  adds the new event as a second head beside whatever the goal reached; the
+  next ordinary move joins them, and replays leave the goal where it was
+  moved. Old events are not changed.
+
 - The dashboard is read-only. The Goals board remains visible. The priority
   game is available through the Goals tools. Dashboard captures omit the game
   card, so Decisions now follows Goals. The viewer no longer takes an author
