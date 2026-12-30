@@ -43,14 +43,15 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use anybytes::View;
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::SigningKey;
-use triblespace::core::collection::{
-    CollectionCommit, CollectionRead, CollectionSnapshotExt,
-    CollectionStoreExt,
-};
+#[cfg(test)]
+use triblespace::core::collection::CollectionSnapshotExt;
+use triblespace::core::collection::{CollectionCommit, CollectionRead, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
-use triblespace::core::repo::pile::{Pile, PileSnapshot};
-use triblespace::core::repo::{BlobStoreGet, CapabilityProofRead, SnapshotSource};
+#[cfg(test)]
+use triblespace::core::repo::pile::Pile;
+use triblespace::core::repo::pile::PileSnapshot;
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::macros::entity;
 use triblespace::prelude::*;
 
@@ -553,7 +554,6 @@ mod tests {
     use super::*;
     use hifitime::Epoch;
     use std::collections::BTreeSet;
-    use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
     use triblespace::core::repo::memoryrepo::MemoryRepo;
     use triblespace::macros::{find, pattern};
 
