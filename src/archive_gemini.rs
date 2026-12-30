@@ -1,4 +1,4 @@
-//! DOM-free projection of Google Takeout's Gemini Apps activity HTML.
+//! DOM-free projection of Google Takeout's Gemini Apps and AI Mode activity HTML.
 //!
 //! Takeout does not expose Gemini's native conversation/message identifiers.
 //! Each activity card is therefore retained byte-for-byte and addressed by a
@@ -60,14 +60,43 @@ struct RenderedCell {
     assets: Vec<HtmlAsset>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActivityKind {
+    GeminiApps,
+    AiMode,
+}
+
+impl ActivityKind {
+    fn model_label(self) -> &'static str {
+        match self {
+            Self::GeminiApps => "Gemini Apps",
+            Self::AiMode => "AI Mode",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AiModeRole {
+    User,
+    Assistant,
+}
+
+struct AiModeTurn {
+    role: AiModeRole,
+    text: String,
+    assets: Vec<HtmlAsset>,
+}
+
 struct ParsedCard {
     raw: Bytes,
+    kind: ActivityKind,
     timestamp: Option<Inline<NsTAIInterval>>,
     prompted: bool,
     input: String,
     output: String,
     input_assets: Vec<HtmlAsset>,
     output_assets: Vec<HtmlAsset>,
+    turns: Vec<AiModeTurn>,
 }
 
 /// Project one activity HTML file, or all Gemini activity files below a Takeout.
@@ -169,10 +198,13 @@ fn parse_content(
         .with_context(|| format!("scan Gemini activity cards in {}", path.display()))?;
     let mut parsed = Vec::new();
     for raw in cards {
-        if !is_gemini_card(&raw)? {
+        let Some(kind) = card_kind(&raw)? else {
             continue;
-        }
-        let parsed_card = parse_card(raw.clone())?;
+        };
+        let parsed_card = match kind {
+            ActivityKind::GeminiApps => parse_card(raw.clone())?,
+            ActivityKind::AiMode => parse_ai_mode_card(raw.clone())?,
+        };
         // A card whose layout is not understood keeps its visible text as a
         // perceived event: no source bytes are stored, so nothing else would.
         let fallback = match parsed_card {
@@ -181,12 +213,14 @@ fn parse_content(
         };
         parsed.push(parsed_card.unwrap_or(ParsedCard {
             raw,
+            kind,
             timestamp: None,
             prompted: false,
             input: fallback,
             output: String::new(),
             input_assets: Vec::new(),
             output_assets: Vec::new(),
+            turns: Vec::new(),
         }));
     }
     if parsed.is_empty() {
@@ -216,7 +250,52 @@ fn parse_content(
         };
         *occurrence += 1;
 
-        if card.prompted {
+        if !card.turns.is_empty() {
+            // AI Mode exports a whole multi-turn thread inside one card.
+            // Preserve the exact role sequence from each heading without
+            // zipping prompts and responses by ordinal.
+            let mut prev_locator = None::<View<str>>;
+            for (turn_index, turn) in card.turns.into_iter().enumerate() {
+                let (direction, role_name, raw_model) = match turn.role {
+                    AiModeRole::User => (schema::content_fact::direction::IN, "user", None),
+                    AiModeRole::Assistant => (
+                        schema::content_fact::direction::OUT,
+                        "assistant",
+                        Some(archive_source::owned_text(card.kind.model_label())),
+                    ),
+                };
+                let mut parts = Vec::new();
+                if !turn.text.is_empty() {
+                    parts.push(SourcePart::text(
+                        schema::content_fact::modality::TEXT,
+                        direction,
+                        archive_source::owned_text(turn.text),
+                    ));
+                }
+                append_assets(resolve, turn.assets, direction, &mut parts, &mut stats)?;
+                if parts.is_empty() {
+                    continue;
+                }
+                let locator = archive_source::owned_text(format!(
+                    "{card_anchor}/turn/{turn_index}/{role_name}"
+                ));
+                records.push(SourceRecord {
+                    locator: locator.clone(),
+                    predecessors: prev_locator.into_iter().collect(),
+                    block_timestamp: card.timestamp,
+                    parts,
+                    links: Vec::new(),
+                    claims: SourceClaims {
+                        timestamp: card.timestamp,
+                        raw_author: Some(archive_source::owned_text(role_name)),
+                        raw_role: Some(archive_source::owned_text(role_name)),
+                        raw_model,
+                        ..SourceClaims::default()
+                    },
+                });
+                prev_locator = Some(locator);
+            }
+        } else if card.prompted {
             let mut local_user = None::<View<str>>;
             let mut input_parts = Vec::new();
             if !card.input.is_empty() {
@@ -278,15 +357,15 @@ fn parse_content(
                         timestamp: card.timestamp,
                         raw_author: Some(archive_source::owned_text("assistant")),
                         raw_role: Some(archive_source::owned_text("assistant")),
-                        raw_model: Some(archive_source::owned_text("Gemini Apps")),
+                        raw_model: Some(archive_source::owned_text(card.kind.model_label())),
                         ..SourceClaims::default()
                     },
                 });
             }
         } else {
-            // Non-prompt cards (for example "Created Gemini Canvas") are
-            // activity the agent was shown: perceived, without inventing
-            // dialogue edges.
+            // Non-prompt cards (for example "Created Gemini Canvas" or
+            // "Used AI Mode") are activity the agent was shown: perceived,
+            // without inventing dialogue edges.
             let mut parts = Vec::new();
             if !card.input.is_empty() {
                 parts.push(SourcePart::text(
@@ -315,7 +394,7 @@ fn parse_content(
                     timestamp: card.timestamp,
                     raw_author: Some(archive_source::owned_text("google")),
                     raw_role: Some(archive_source::owned_text("activity")),
-                    raw_model: Some(archive_source::owned_text("Gemini Apps")),
+                    raw_model: Some(archive_source::owned_text(card.kind.model_label())),
                     ..SourceClaims::default()
                 },
             });
@@ -419,12 +498,14 @@ fn parse_card(raw: Bytes) -> Result<Option<ParsedCard>> {
         let input = clean_input(&rendered.text, prompted);
         return Ok(Some(ParsedCard {
             raw,
+            kind: ActivityKind::GeminiApps,
             timestamp: None,
             prompted,
             input,
             output: String::new(),
             input_assets: rendered.assets,
             output_assets: Vec::new(),
+            turns: Vec::new(),
         }));
     };
 
@@ -442,25 +523,161 @@ fn parse_card(raw: Bytes) -> Result<Option<ParsedCard>> {
     }
     Ok(Some(ParsedCard {
         raw,
+        kind: ActivityKind::GeminiApps,
         timestamp,
         prompted,
         input,
         output,
         input_assets,
         output_assets,
+        turns: Vec::new(),
     }))
 }
 
-fn is_gemini_card(card: &Bytes) -> Result<bool> {
-    let Some(header) = find_div_inner_by_classes(card, &["header-cell"], &[])? else {
-        return Ok(false);
+struct AiModeHeading {
+    role: AiModeRole,
+    heading_start: usize,
+    body_start: usize,
+}
+
+fn scan_ai_mode_headings(cell: &Bytes) -> Result<Vec<AiModeHeading>> {
+    let mut headings = Vec::new();
+    let bytes = cell.as_ref();
+    let mut position = 0usize;
+    while let Some(tag) = next_tag(cell, position)? {
+        position = tag.end;
+        if tag.closing || tag.self_closing || !tag_name_is(cell, tag, b"p") {
+            continue;
+        }
+        let Some(strong_open) = next_tag(cell, tag.end)? else {
+            break;
+        };
+        if !bytes[tag.end..strong_open.start]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+            || strong_open.closing
+            || strong_open.self_closing
+            || !tag_name_is(cell, strong_open, b"strong")
+        {
+            continue;
+        }
+        let Some(strong_close) = next_tag(cell, strong_open.end)? else {
+            break;
+        };
+        if !strong_close.closing || !tag_name_is(cell, strong_close, b"strong") {
+            continue;
+        }
+        let mut label = String::new();
+        append_decoded(&mut label, &bytes[strong_open.end..strong_close.start])?;
+        let role = match label.trim() {
+            "Your prompt:" => AiModeRole::User,
+            "Search's response:" => AiModeRole::Assistant,
+            _ => continue,
+        };
+        let mut body_start = strong_close.end;
+        if let Some(after) = next_tag(cell, strong_close.end)? {
+            if bytes[strong_close.end..after.start]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+                && ((!after.closing && tag_name_is(cell, after, b"br"))
+                    || (after.closing && tag_name_is(cell, after, b"p")))
+            {
+                body_start = after.end;
+            }
+        }
+        headings.push(AiModeHeading {
+            role,
+            heading_start: tag.start,
+            body_start,
+        });
+        position = body_start;
+    }
+    Ok(headings)
+}
+
+fn parse_ai_mode_card(raw: Bytes) -> Result<Option<ParsedCard>> {
+    let Some(cell) = find_div_inner_by_classes(
+        &raw,
+        &["content-cell", "mdl-cell--6-col", "mdl-typography--body-1"],
+        &["mdl-typography--text-right"],
+    )?
+    else {
+        return Ok(None);
     };
-    let title = render_cell(&header)?.text;
-    Ok(title
+    let headings = scan_ai_mode_headings(&cell)?;
+    if headings.is_empty() {
+        let rendered = render_cell(&cell)?;
+        let Some((timestamp_start, _timestamp_end, timestamp)) = find_timestamp(&rendered.text)
+        else {
+            return Ok(Some(ParsedCard {
+                raw,
+                kind: ActivityKind::AiMode,
+                timestamp: None,
+                prompted: false,
+                input: clean_input(&rendered.text, false),
+                output: String::new(),
+                input_assets: rendered.assets,
+                output_assets: Vec::new(),
+                turns: Vec::new(),
+            }));
+        };
+        let input = clean_input(&rendered.text[..timestamp_start], false);
+        return Ok(Some(ParsedCard {
+            raw,
+            kind: ActivityKind::AiMode,
+            timestamp,
+            prompted: false,
+            input,
+            output: String::new(),
+            input_assets: rendered.assets,
+            output_assets: Vec::new(),
+            turns: Vec::new(),
+        }));
+    }
+
+    let preamble = render_cell(&cell.slice(0..headings[0].heading_start))?;
+    let timestamp = find_timestamp(&preamble.text).and_then(|(_, _, ts)| ts);
+    let mut turns = Vec::with_capacity(headings.len());
+    for (index, heading) in headings.iter().enumerate() {
+        let body_end = headings
+            .get(index + 1)
+            .map_or(cell.len(), |next| next.heading_start);
+        let rendered = render_ai_mode_cell(&cell.slice(heading.body_start..body_end))?;
+        turns.push(AiModeTurn {
+            role: heading.role,
+            text: clean_ai_mode_output(&rendered.text),
+            assets: rendered.assets,
+        });
+    }
+    Ok(Some(ParsedCard {
+        raw,
+        kind: ActivityKind::AiMode,
+        timestamp,
+        prompted: false,
+        input: String::new(),
+        output: String::new(),
+        input_assets: Vec::new(),
+        output_assets: Vec::new(),
+        turns,
+    }))
+}
+
+fn card_kind(card: &Bytes) -> Result<Option<ActivityKind>> {
+    let Some(header) = find_div_inner_by_classes(card, &["header-cell"], &[])? else {
+        return Ok(None);
+    };
+    let title = render_cell(&header)?
+        .text
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
-        .contains("Gemini Apps"))
+        .join(" ");
+    if title.contains("Gemini Apps") {
+        Ok(Some(ActivityKind::GeminiApps))
+    } else if title == "AI Mode" {
+        Ok(Some(ActivityKind::AiMode))
+    } else {
+        Ok(None)
+    }
 }
 
 fn scan_outer_cards(input: &Bytes) -> Result<Vec<Bytes>> {
@@ -535,17 +752,46 @@ fn find_div_inner_by_classes(
 }
 
 fn render_cell(input: &Bytes) -> Result<RenderedCell> {
+    render_cell_inner(input, false)
+}
+
+fn render_ai_mode_cell(input: &Bytes) -> Result<RenderedCell> {
+    render_cell_inner(input, true)
+}
+
+fn render_cell_inner(input: &Bytes, separate_table_cells: bool) -> Result<RenderedCell> {
     let mut rendered = RenderedCell::default();
     let mut position = 0usize;
+    let mut row_has_cell = false;
     while let Some(tag) = next_tag(input, position)? {
         append_decoded(&mut rendered.text, &input.as_ref()[position..tag.start])?;
         position = tag.end;
         let name = tag_name(input, tag);
         if !tag.closing && name.eq_ignore_ascii_case(b"br") {
             push_newline(&mut rendered.text);
+        } else if separate_table_cells && matches_ascii_name(name, &[b"tr"]) {
+            push_newline(&mut rendered.text);
+            row_has_cell = false;
+        } else if separate_table_cells && !tag.closing && matches_ascii_name(name, &[b"td", b"th"])
+        {
+            if row_has_cell {
+                while rendered.text.ends_with('\n') {
+                    rendered.text.pop();
+                }
+                rendered.text.push_str(" | ");
+            }
+            row_has_cell = true;
         } else if (tag.closing
-            && matches_ascii_name(name, &[b"p", b"div", b"li", b"h1", b"h2", b"h3", b"h4"]))
-            || (!tag.closing && matches_ascii_name(name, &[b"li", b"h1", b"h2", b"h3", b"h4"]))
+            && (matches_ascii_name(name, &[b"p", b"div", b"li", b"h1", b"h2", b"h3", b"h4"])
+                || (separate_table_cells
+                    && matches_ascii_name(
+                        name,
+                        &[b"table", b"thead", b"tbody", b"pre", b"blockquote"],
+                    ))))
+            || (!tag.closing
+                && (matches_ascii_name(name, &[b"li", b"h1", b"h2", b"h3", b"h4"])
+                    || (separate_table_cells
+                        && matches_ascii_name(name, &[b"table", b"pre", b"blockquote", b"hr"]))))
         {
             push_newline(&mut rendered.text);
         }
@@ -636,6 +882,14 @@ fn clean_output(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clean_ai_mode_output(text: &str) -> String {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1521,5 +1775,125 @@ mod tests {
         assert_eq!(emitted, 3, "the shared prompt and two answers");
         assert_eq!(summary.stats.projections_emitted, emitted);
         assert_eq!(summary.stats.content_parts, emitted);
+    }
+
+    fn ai_mode_card(body: &str) -> String {
+        format!(
+            "<div class=\"outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp\"><div class=\"mdl-grid\"><div class=\"header-cell mdl-cell mdl-cell--12-col\"><p class=\"mdl-typography--title\">AI Mode<br></p></div><div class=\"content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1\">{body}</div><div class=\"content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1 mdl-typography--text-right\"></div></div></div>"
+        )
+    }
+
+    fn assistant_card(body: &str) -> String {
+        format!(
+            "<div class=\"outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp\"><div class=\"mdl-grid\"><div class=\"header-cell mdl-cell mdl-cell--12-col\"><p class=\"mdl-typography--title\">Assistant<br></p></div><div class=\"content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1\">{body}</div><div class=\"content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1 mdl-typography--text-right\"></div></div></div>"
+        )
+    }
+
+    #[test]
+    fn ai_mode_multi_turn_chains_roles_tables_and_non_br_headings() {
+        let multi = ai_mode_card(
+            "Searched for&nbsp;<a href=\"https://www.google.com/?udm=50\">first prompt</a><br>30 Dec 2026, 03:34:29 CET<br>\
+             <p><strong>Your prompt:</strong><br>\nfirst prompt</p>\n\
+             <p><strong>Search&#39;s response:</strong><br>\nReply with a table and plain response: mention.</p>\n\
+             <table><thead><tr><th>Concept</th><th>Core Idea</th><th>Example (Water)</th></tr></thead>\
+             <tbody><tr><td><strong>Modo Hoc</strong></td><td>Raw parts</td><td>Just atoms</td></tr></tbody></table>\n\
+             <p><strong>Your prompt:</strong></p>\n<ol><li><p>ordered item prompt</p></li></ol>\n\
+             <p><strong>Your prompt:</strong><br>\nconsecutive follow-up prompt</p>\n\
+             <p><strong>Search&#39;s response:</strong><br>\nfinal reply</p>\n<pre><code>    indented\n        deeper\n</code></pre>",
+        );
+        let activity_only = ai_mode_card("Used&nbsp;AI Mode<br>4 Dec 2026, 02:06:07 CET<br>");
+        let legacy_assistant =
+            assistant_card("Said&nbsp;set a timer<br>12 Jan 2017, 08:00:00 CET<br>");
+
+        let html = format!("{PREFIX}{multi}{activity_only}{legacy_assistant}{SUFFIX}");
+        let mut emitted = Vec::new();
+        let summary = project_bytes(
+            "Takeout/My Activity/AI Mode/My Activity.html",
+            Bytes::from_source(html.into_bytes()),
+            &std::collections::BTreeMap::new(),
+            |projected| {
+                emitted.push(projected);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(summary.cards_seen, 2, "Assistant card must be ignored");
+        assert_eq!(summary.records_emitted, 6, "1 activity + 5 chained turns");
+        assert_eq!(emitted.len(), 6);
+
+        // Verify parsed turns directly on the multi-turn card:
+        let raw_multi = Bytes::from_source(multi.into_bytes());
+        let parsed = parse_ai_mode_card(raw_multi).unwrap().unwrap();
+        assert_eq!(parsed.turns.len(), 5);
+        assert_eq!(
+            parsed.turns.iter().map(|t| t.role).collect::<Vec<_>>(),
+            vec![
+                AiModeRole::User,
+                AiModeRole::Assistant,
+                AiModeRole::User,
+                AiModeRole::User,
+                AiModeRole::Assistant,
+            ]
+        );
+        assert_eq!(parsed.turns[0].text, "first prompt");
+        assert!(parsed.turns[1]
+            .text
+            .contains("Concept | Core Idea | Example (Water)"));
+        assert!(parsed.turns[1]
+            .text
+            .contains("Modo Hoc | Raw parts | Just atoms"));
+        assert_eq!(parsed.turns[2].text, "ordered item prompt");
+        assert_eq!(parsed.turns[3].text, "consecutive follow-up prompt");
+        assert_eq!(
+            parsed.turns[4].text,
+            "final reply\n    indented\n        deeper"
+        );
+
+        // Verify sequential predecessor chain across the 5 multi-turn blocks:
+        let chain_blocks: Vec<Id> = emitted
+            .iter()
+            .filter(|p| {
+                exists!(pattern!(&p.fragment, [
+                    { _?b @ schema::block::holds: _?f },
+                    { _?f @ schema::content_fact::modality: &schema::content_fact::modality::TEXT },
+                ]))
+            })
+            .map(|p| projected_block(&p.fragment))
+            .collect();
+        assert_eq!(chain_blocks.len(), 5);
+        // Exactly one root (no previous) and 4 linked children forming a path of length 5.
+        let mut predecessors = HashMap::<Id, Id>::new();
+        for p in &emitted {
+            let block = projected_block(&p.fragment);
+            for (prev,) in find!(
+                (prev: Id),
+                pattern!(&p.fragment, [{ block @ schema::block::previous: ?prev }])
+            ) {
+                predecessors.insert(block, prev);
+            }
+        }
+        let mut roots = 0usize;
+        for &b in &chain_blocks {
+            if !predecessors.contains_key(&b) {
+                roots += 1;
+            }
+        }
+        assert_eq!(roots, 1, "single root for one AI Mode thread");
+        assert_eq!(predecessors.len(), 4, "4 predecessor edges across 5 turns");
+    }
+
+    #[test]
+    fn gemini_apps_tables_remain_byte_unchanged() {
+        let legacy = card(
+            "Prompted&nbsp;show table<br>18 Sept 2025, 12:02:52 CET<br><table><tr><th>A</th><th>B</th></tr></table>",
+        );
+        let parsed = parse_card(Bytes::from_source(legacy.into_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed.output, "AB",
+            "Gemini Apps render_cell stays unchanged"
+        );
     }
 }
