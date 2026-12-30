@@ -30,7 +30,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "goals_priority_pair",
         description: "Offer two open goals with no priority path between them, using the viewer's priority game. Read details with goals_show, then vote with goals_prioritize or pass the two IDs in skip next time. This read records nothing.",
-        input_schema: r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0,"description":"Optional repeatable tie-break seed."},"skip":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","pattern":"^[a-fA-F0-9]{32}$"}},"description":"Pairs of full goal IDs to omit on this call, in either order."}},"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0,"maximum":9223372036854775807,"description":"Optional repeatable tie-break seed."},"skip":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","pattern":"^[a-fA-F0-9]{32}$"}},"description":"Pairs of full goal IDs to omit on this call, in either order."}},"additionalProperties":false}"#,
     },
     Tool {
         name: "goals_move",
@@ -100,9 +100,20 @@ struct ListArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PairArguments {
+    #[serde(default, deserialize_with = "pair_seed")]
     seed: Option<u64>,
     #[serde(default)]
     skip: Vec<[String; 2]>,
+}
+
+fn pair_seed<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let seed = Option::<u64>::deserialize(deserializer)?;
+    if seed.is_some_and(|seed| seed > i64::MAX as u64) {
+        return Err(serde::de::Error::custom(
+            "seed must be at most 9223372036854775807",
+        ));
+    }
+    Ok(seed)
 }
 
 #[derive(Deserialize)]
@@ -286,5 +297,17 @@ impl Faculty for Goals {
             }
             other => bail!("Goals MCP has no tool {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_pair_seed_preserves_signed_integer_boundary() {
+        let args: PairArguments = serde_json::from_str(r#"{"seed":9223372036854775807}"#).unwrap();
+        assert_eq!(args.seed, Some(i64::MAX as u64));
+        assert!(serde_json::from_str::<PairArguments>(r#"{"seed":9223372036854775808}"#).is_err());
     }
 }
