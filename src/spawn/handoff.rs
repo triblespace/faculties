@@ -817,7 +817,13 @@ impl Handoff {
             Err(error @ StdinWriteError::Ambiguous(_)) => Err(error.into_error()),
             Err(StdinWriteError::NotSubmitted(error)) => {
                 if path == Path::Stdin {
-                    let _ = self.withdraw_unwritten_stdin(run, binding, delivery);
+                    if let Err(withdraw_error) =
+                        self.withdraw_unwritten_stdin(run, binding, delivery)
+                    {
+                        return Err(anyhow::anyhow!(
+                            "{error:#}; withdrawing the unwritten offer also failed: {withdraw_error:#}"
+                        ));
+                    }
                 }
                 Err(error)
             }
@@ -830,7 +836,7 @@ impl Handoff {
     fn withdraw_unwritten_stdin(&self, run: Id, binding: Id, delivery: Id) -> Result<()> {
         self.locked(|read| {
             let Read::Found(sidecar) = read else {
-                return Ok(((), false));
+                bail!("the offer sidecar cannot be read; unwritten offer was not withdrawn");
             };
             let mut changed = false;
             if !sidecar.fenced.contains(&run) {
@@ -3682,5 +3688,81 @@ mod tests {
                 .unwrap(),
             Answer::Held
         );
+    }
+
+    #[test]
+    fn hand_off_stdin_not_submitted_surfaces_withdrawal_errors() {
+        // Case 1: Sidecar write/rename fails while withdrawing an unwritten offer.
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = Handoff::new(dir.path(), "stdin-err-io");
+        let run1 = *ufoid();
+        let binding1 = *ufoid();
+        let delivery1 = *ufoid();
+        handoff.open(run1, 0).unwrap();
+        handoff.stopped(run1, true).unwrap();
+        let offer1 = Offer {
+            delivery: delivery1,
+            binding: binding1,
+            run: run1,
+            conversation: "conv-io".into(),
+            from: 0,
+            report: "News: io".into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(offer1).unwrap(), Answer::Pending);
+        let tmp_blocker = dir.path().join("stdin-err-io.offer.json.tmp");
+        let err = handoff
+            .hand_off_stdin(run1, |_| {
+                std::fs::create_dir(&tmp_blocker).unwrap();
+                Err(StdinWriteError::NotSubmitted(anyhow::anyhow!(
+                    "broken pipe at 0"
+                )))
+            })
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("broken pipe at 0"), "{message}");
+        assert!(
+            message.contains("withdrawing the unwritten offer also failed"),
+            "{message}"
+        );
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Stdin)
+        );
+        std::fs::remove_dir(&tmp_blocker).unwrap();
+
+        // Case 2: Sidecar becomes unreadable/corrupt while write is in flight.
+        let handoff2 = Handoff::new(dir.path(), "stdin-err-corrupt");
+        let run2 = *ufoid();
+        let binding2 = *ufoid();
+        let delivery2 = *ufoid();
+        handoff2.open(run2, 0).unwrap();
+        handoff2.stopped(run2, true).unwrap();
+        let offer2 = Offer {
+            delivery: delivery2,
+            binding: binding2,
+            run: run2,
+            conversation: "conv-corrupt".into(),
+            from: 0,
+            report: "News: corrupt".into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff2.deliver(offer2).unwrap(), Answer::Pending);
+        let sidecar_path = dir.path().join("stdin-err-corrupt.offer.json");
+        let err2 = handoff2
+            .hand_off_stdin(run2, |_| {
+                std::fs::write(&sidecar_path, b"{not json").unwrap();
+                Err(StdinWriteError::NotSubmitted(anyhow::anyhow!(
+                    "broken pipe at 0"
+                )))
+            })
+            .unwrap_err();
+        let message2 = format!("{err2:#}");
+        assert!(message2.contains("broken pipe at 0"), "{message2}");
+        assert!(
+            message2.contains("withdrawing the unwritten offer also failed"),
+            "{message2}"
+        );
+        assert!(message2.contains("cannot be read"), "{message2}");
     }
 }
