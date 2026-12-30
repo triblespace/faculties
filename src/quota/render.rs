@@ -4,9 +4,6 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Europe::Berlin;
 use serde_json::{json, Value};
 
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
-
 use super::{ProviderStatusView, QuotaGroup, QuotaView, RecordedObservation, StatusOutcome};
 use crate::out::Out;
 use crate::quota::status::{PageItem, STATUS_STALE_AFTER_SECONDS};
@@ -15,10 +12,6 @@ use anyhow::Result;
 use triblespace::prelude::Id;
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
-
-/// Remaining-percentage ceiling at or below which a shorter sub-window burst
-/// cap still surfaces in the compact Orient overview as a burst-cap warning.
-const BURST_WARN_REMAINING_PERCENT: f64 = 20.0;
 
 /// Compact age like "42s" / "17m" / "7h05m" / "3d".
 pub(crate) fn format_age(seconds: i64) -> String {
@@ -306,88 +299,6 @@ fn pace_summary(derived: &Derived) -> String {
     }
 }
 
-/// Longest recorded window (in seconds) per `(provider_name, provider, account)`.
-/// Any strictly shorter window for the same account is a short-term burst cap
-/// beside its longer pacing budget, rather than an independent pacing target.
-fn longest_window_per_account(groups: &[QuotaGroup]) -> BTreeMap<(Option<&str>, Id, &str), i64> {
-    let mut longest = BTreeMap::new();
-    for group in groups {
-        let key = (
-            group.provider_name.as_deref(),
-            group.provider,
-            group.account.as_str(),
-        );
-        longest
-            .entry(key)
-            .and_modify(|max: &mut i64| {
-                if group.window_secs > *max {
-                    *max = group.window_secs;
-                }
-            })
-            .or_insert(group.window_secs);
-    }
-    longest
-}
-
-/// If `group` is a strictly shorter sub-window beside a longer pacing window
-/// for the same account, return that longer window's duration in seconds.
-fn burst_subwindow_of(
-    group: &QuotaGroup,
-    longest: &BTreeMap<(Option<&str>, Id, &str), i64>,
-) -> Option<i64> {
-    let key = (
-        group.provider_name.as_deref(),
-        group.provider,
-        group.account.as_str(),
-    );
-    longest
-        .get(&key)
-        .copied()
-        .filter(|&max_secs| group.window_secs < max_secs)
-}
-
-/// True when a sub-window burst cap is fresh, unexpired, and tight enough
-/// (`<= BURST_WARN_REMAINING_PERCENT` remaining) to surface in the compact
-/// Orient overview.
-fn burst_is_tight(group: &QuotaGroup, derived: &Derived) -> bool {
-    !derived.stale
-        && derived.pace != Some(Pace::Reset)
-        && group
-            .used_percent
-            .iter()
-            .any(|&used| remaining_percent(used) <= BURST_WARN_REMAINING_PERCENT)
-}
-
-/// Display groups longest window first within each `(provider, account)` so
-/// overall pacing budgets (`7d`) appear ahead of short-term burst caps (`5h`).
-fn ordered_for_display(groups: &[QuotaGroup]) -> Vec<&QuotaGroup> {
-    let mut ordered: Vec<&QuotaGroup> = groups.iter().collect();
-    ordered.sort_by(|left, right| {
-        (
-            &left.provider_name,
-            left.provider,
-            &left.account,
-            Reverse(left.window_secs),
-            &left.bucket,
-        )
-            .cmp(&(
-                &right.provider_name,
-                right.provider,
-                &right.account,
-                Reverse(right.window_secs),
-                &right.bucket,
-            ))
-    });
-    ordered
-}
-
-fn pacing_field(derived: &Derived, burst_of: Option<i64>) -> String {
-    match burst_of {
-        Some(parent_secs) => format!("burst cap (paced by {})", format_window(parent_secs)),
-        None => format!("pace {}", pace_summary(derived)),
-    }
-}
-
 fn joined<T>(values: &[T], format: impl Fn(&T) -> String) -> String {
     match values {
         [] => "missing".to_owned(),
@@ -420,8 +331,8 @@ pub fn record(receipt: &RecordedObservation, output: &mut Out<'_>) -> Result<()>
 
 pub fn show(view: &QuotaView, output: &mut Out<'_>) -> Result<()> {
     output.line(format!(
-        "quota: {} observations examined, {} groups shown (the latest per provider, account, \
-         window and bucket, by observed time)",
+        "quota: {} observations examined, {} groups shown (the latest weekly reading per provider, \
+         account and bucket, by observed time)",
         view.examined,
         view.groups.len()
     ))?;
@@ -433,22 +344,20 @@ pub fn show(view: &QuotaView, output: &mut Out<'_>) -> Result<()> {
         STALE_AFTER_SECONDS / 3_600
     ))?;
     if view.groups.is_empty() {
-        output.line("- (no observations recorded)")?;
+        output.line("- (no weekly observations available)")?;
     }
-    let longest = longest_window_per_account(&view.groups);
-    for group in ordered_for_display(&view.groups) {
+    for group in &view.groups {
         let derived = derive(view.now, group);
-        let burst_of = burst_subwindow_of(group, &longest);
         let stale = if derived.stale { " STALE" } else { "" };
         output.line(format!(
-            "{} {}{} acct {}: quota {}; window {}; {}; age {}{}; resets {}; host {}",
+            "{} {}{} acct {}: quota {}; window {}; pace {}; age {}{}; resets {}; host {}",
             provider_label(&group.provider_name, group.provider),
             format_window(group.window_secs),
             bucket_label(group.bucket.as_deref()),
             short_account(&group.account),
             quota_summary(group),
             window_summary(&derived),
-            pacing_field(&derived, burst_of),
+            pace_summary(&derived),
             format_age(derived.age_seconds),
             stale,
             joined(&group.resets_at, |at| format_instant(
@@ -566,28 +475,23 @@ pub fn section(view: &QuotaView) -> String {
         .iter()
         .map(|group| group.account.as_str())
         .collect();
-    let longest = longest_window_per_account(&view.groups);
     let mut text = String::from("Quota:\n");
-    for group in ordered_for_display(&view.groups) {
+    for group in &view.groups {
         let derived = derive(view.now, group);
-        let burst_of = burst_subwindow_of(group, &longest);
-        if burst_of.is_some() && !burst_is_tight(group, &derived) {
-            continue;
-        }
         let account = if accounts.len() > 1 {
             format!(" acct {}", short_account(&group.account))
         } else {
             String::new()
         };
         text.push_str(&format!(
-            "- {} {}{}{}: quota {}; window {}; {}; age {}{}; resets {}\n",
+            "- {} {}{}{}: quota {}; window {}; pace {}; age {}{}; resets {}\n",
             provider_label(&group.provider_name, group.provider),
             format_window(group.window_secs),
             bucket_label(group.bucket.as_deref()),
             account,
             quota_summary(group),
             window_summary(&derived),
-            pacing_field(&derived, burst_of),
+            pace_summary(&derived),
             format_age(derived.age_seconds),
             if derived.stale { " STALE" } else { "" },
             joined(&group.resets_at, |at| format_instant(
@@ -612,12 +516,11 @@ pub fn show_json(view: &QuotaView, output: &mut Out<'_>) -> Result<()> {
             many => Value::Array(many.iter().cloned().map(Into::into).collect()),
         }
     }
-    let longest = longest_window_per_account(&view.groups);
-    let groups: Vec<Value> = ordered_for_display(&view.groups)
-        .into_iter()
+    let groups: Vec<Value> = view
+        .groups
+        .iter()
         .map(|group| {
             let derived = derive(view.now, group);
-            let burst_of = burst_subwindow_of(group, &longest);
             let resets: Vec<i64> = group
                 .resets_at
                 .iter()
@@ -636,7 +539,6 @@ pub fn show_json(view: &QuotaView, output: &mut Out<'_>) -> Result<()> {
                 "account": group.account,
                 "window_secs": group.window_secs,
                 "bucket": group.bucket,
-                "burst_subwindow_of_secs": burst_of,
                 "used_percent": one_or_many(&group.used_percent),
                 "remaining_percent": one_or_many(&remaining),
                 "elapsed_percent": derived.elapsed,
@@ -796,116 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn subwindow_burst_caps_are_deprioritized_in_show_and_hidden_in_orient_unless_tight() {
-        const NOW: i64 = 1_792_886_255;
-        let gemini_id = id_hex!("44444444444444444444444444444444");
-        let make = |window_secs, bucket: &str, used, age, resets_in| QuotaGroup {
-            event: id_hex!("11111111111111111111111111111111"),
-            provider: gemini_id,
-            provider_name: Some("gemini".to_owned()),
-            account: "482e91f4d606".to_owned(),
-            window_secs,
-            bucket: Some(bucket.to_owned()),
-            observed: quota::unix_to_tai_ns(NOW - age),
-            used_percent: vec![used],
-            resets_at: vec![quota::unix_to_tai_ns(NOW + resets_in)],
-            host: vec!["sky".to_owned()],
-        };
-
-        // 1. Relaxed 5h burst (5% used) beside 7d weekly (52.67% used):
-        //    - orient section omits 5h completely and shows only 7d.
-        //    - quota_show shows 7d first with pace, then 5h labelled burst cap.
-        let mut view = QuotaView {
-            now: quota::unix_to_tai_ns(NOW),
-            examined: 2,
-            groups: vec![
-                make(18_000, "gemini-5h", 5.0, 60, 4 * 3_600),
-                make(604_800, "gemini-weekly", 52.67, 60, 21 * 3_600),
-            ],
-            status_examined: 0,
-            statuses: Vec::new(),
-            status_error: None,
-        };
-        let orient = section(&view);
-        assert!(
-            orient.contains("gemini 7d bucket gemini-weekly"),
-            "{orient}"
-        );
-        assert!(
-            !orient.contains("gemini-5h"),
-            "relaxed 5h burst must be omitted from orient: {orient}"
-        );
-
-        let mut shown = String::new();
-        show(
-            &view,
-            &mut Out::new(&mut |part| {
-                if let crate::out::Part::Text { text } = part {
-                    shown.push_str(&text);
-                }
-                Ok(())
-            }),
-        )
-        .unwrap();
-        let pos_7d = shown
-            .find("gemini 7d bucket gemini-weekly")
-            .expect("7d present");
-        let pos_5h = shown
-            .find("gemini 5h bucket gemini-5h")
-            .expect("5h present in quota_show");
-        assert!(
-            pos_7d < pos_5h,
-            "7d must appear before 5h in quota_show:\n{shown}"
-        );
-        assert!(shown.contains("burst cap (paced by 7d)"), "{shown}");
-        assert!(
-            !shown[pos_5h..].contains("vs even usage"),
-            "5h burst must not show pace heuristic:\n{shown}"
-        );
-
-        // JSON carries burst_subwindow_of_secs with 7d first, 5h second.
-        let mut json_text = String::new();
-        show_json(
-            &view,
-            &mut Out::new(&mut |part| {
-                if let crate::out::Part::Text { text } = part {
-                    json_text.push_str(&text);
-                }
-                Ok(())
-            }),
-        )
-        .unwrap();
-        let doc: Value = serde_json::from_str(&json_text).unwrap();
-        assert_eq!(doc["groups"][0]["window_secs"], 604_800);
-        assert_eq!(doc["groups"][0]["burst_subwindow_of_secs"], Value::Null);
-        assert_eq!(doc["groups"][1]["window_secs"], 18_000);
-        assert_eq!(doc["groups"][1]["burst_subwindow_of_secs"], 604_800);
-
-        // 2. Tight, fresh, unexpired 5h burst (85% used -> 15% remaining <= 20%):
-        //    surfaces in orient below 7d, labelled burst cap (no pace heuristic).
-        view.groups[0].used_percent = vec![85.0];
-        let orient_tight = section(&view);
-        let o_7d = orient_tight.find("gemini 7d bucket gemini-weekly").unwrap();
-        let o_5h = orient_tight
-            .find("gemini 5h bucket gemini-5h")
-            .expect("tight 5h should surface");
-        assert!(o_7d < o_5h, "{orient_tight}");
-        assert!(
-            orient_tight[o_5h..].contains("burst cap (paced by 7d)"),
-            "{orient_tight}"
-        );
-
-        // 3. Stale or already-reset 5h burst does NOT clutter orient even at 100% used.
-        view.groups[0].used_percent = vec![100.0];
-        view.groups[0].observed = quota::unix_to_tai_ns(NOW - 7 * 3_600);
-        assert!(!section(&view).contains("gemini-5h"));
-
-        view.groups[0].observed = quota::unix_to_tai_ns(NOW - 60);
-        view.groups[0].resets_at = vec![view.now];
-        assert!(!section(&view).contains("gemini-5h"));
-    }
-
-    #[test]
     fn the_orient_section_is_one_line_per_group() {
         const NOW: i64 = 1_792_886_255;
         let group =
@@ -925,7 +717,7 @@ mod tests {
             now: quota::unix_to_tai_ns(NOW),
             examined: 2,
             groups: vec![
-                group("claude", 18_000, None, 9.0, 60, 2 * 3_600),
+                group("claude", 604_800, None, 9.0, 60, 241_920),
                 group(
                     "codex",
                     604_800,
@@ -943,10 +735,10 @@ mod tests {
         assert_eq!(
             text,
             "Quota:\n\
-             - claude 5h: quota 91% remaining (9% used); window 40% remaining \
-             (60% elapsed; 2h00m left); pace -51.00 pp vs even usage (under pace); \
-             age 1m; resets 2026-10-25 01:57 UTC = Sun \
-             2026-10-25 02:57 CET\n\
+             - claude 7d: quota 91% remaining (9% used); window 40% remaining \
+             (60% elapsed; 2d19h left); pace -51.00 pp vs even usage (under pace); \
+             age 1m; resets 2026-10-27 19:09 UTC = Tue \
+             2026-10-27 20:09 CET\n\
              - codex 7d bucket codex_other: quota 36% remaining (64% used); window \
              71.43% remaining (28.57% elapsed; 5d00h left); pace +35.43 pp vs even usage \
              (over pace); age 7h00m STALE; resets \
@@ -954,7 +746,7 @@ mod tests {
             "{text}"
         );
         view.groups[1].account = "f0e1d2c3".to_owned();
-        assert!(section(&view).contains("- claude 5h acct a1b2c3d4: quota 91% remaining (9% used)"));
+        assert!(section(&view).contains("- claude 7d acct a1b2c3d4: quota 91% remaining (9% used)"));
         let mut json_text = String::new();
         show_json(
             &view,
@@ -972,7 +764,7 @@ mod tests {
         assert_eq!(first["remaining_percent"], 91.0);
         assert_eq!(first["elapsed_percent"], 60.0);
         assert_eq!(first["window_remaining_percent"], 40.0);
-        assert_eq!(first["window_remaining_secs"], 7200);
+        assert_eq!(first["window_remaining_secs"], 241_920);
         assert_eq!(first["pace_delta_points"], -51.0);
         assert_eq!(first["pace"], "under pace");
         assert_eq!(document["groups"][1]["stale"], true);
@@ -998,7 +790,7 @@ mod tests {
         assert_eq!(pace_summary(&missing), "no verdict");
         view.groups[0].resets_at = vec![view.now + 100, view.now + 200];
         assert_eq!(derive(view.now, &view.groups[0]).remaining_seconds, None);
-        view.groups[0].resets_at = vec![quota::unix_to_tai_ns(NOW + 7200)];
+        view.groups[0].resets_at = vec![quota::unix_to_tai_ns(NOW + 241_920)];
         view.groups[0].used_percent = vec![9.0, 10.0];
         assert_eq!(derive(view.now, &view.groups[0]).pace_delta, None);
         assert_eq!(

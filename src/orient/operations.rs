@@ -11816,7 +11816,7 @@ mod tests {
             crate::quota::Observation {
                 provider: crate::schemas::quota::PROVIDER_CLAUDE,
                 account: "a1b2c3d4".to_owned(),
-                window_secs: 3600,
+                window_secs: 604_800,
                 used_percent: 41.0,
                 resets_at: now + 600,
                 observed_at: now,

@@ -31,7 +31,7 @@ fn bounded_projection_preserves_account_window_bucket_and_equal_time_readings() 
     same_time.used_percent = 71.0;
     same_time.host = "peer".into();
     let mut other_window = over.clone();
-    other_window.window_secs = 7 * DAY as u64;
+    other_window.window_secs = 18_000;
     let mut bucketed = over.clone();
     bucketed.bucket = Some("review".into());
     for reading in [
@@ -58,7 +58,7 @@ fn bounded_projection_preserves_account_window_bucket_and_equal_time_readings() 
     let Projection::Ready(history) = project(view, now, DAY) else {
         panic!("the current observation should be readable");
     };
-    assert_eq!(history.allowances.len(), 5);
+    assert_eq!(history.allowances.len(), 4);
     assert!(history
         .allowances
         .iter()
@@ -83,7 +83,7 @@ fn bounded_projection_preserves_account_window_bucket_and_equal_time_readings() 
             .iter()
             .filter(|group| group.key.window == i128::from(7 * DAY) * SECOND)
             .count(),
-        1
+        4
     );
     let main = history
         .allowances
@@ -174,7 +174,7 @@ fn routed_dashboard_opens_quota_and_paints_recorded_points() {
     assert!(frame
         .text
         .iter()
-        .any(|text| text.starts_with("Claude · 5h")));
+        .any(|text| text.starts_with("Claude · 7d")));
     assert!(frame.text.iter().any(|text| text.starts_with("Account ")));
     assert!(frame
         .text
@@ -226,7 +226,7 @@ fn routed_dashboard_opens_quota_and_paints_recorded_points() {
     let frame = frame_containing(
         Target::Quota,
         observe(&mut pile, &signer, Some(empty)),
-        "No quota observations in this range.",
+        "No weekly quota observations in this range.",
     );
     assert!(frame.dots.is_empty());
     pile.close().unwrap();
@@ -523,7 +523,7 @@ fn reading(account: &str, observed_at: i64, used_percent: f64) -> Observation {
     Observation {
         provider: PROVIDER_CLAUDE,
         account: account.into(),
-        window_secs: 5 * 3_600,
+        window_secs: 7 * DAY as u64,
         used_percent,
         resets_at: observed_at + 3_600,
         observed_at,
@@ -716,13 +716,13 @@ fn a_stranded_foundation_shows_what_is_here_and_never_an_empty_history() {
     let frame = frame_containing(
         Target::Quota,
         observed,
-        "No quota observations here in this range; some could not be loaded.",
+        "No weekly quota observations here in this range; some could not be loaded.",
     );
     assert!(frame.text.iter().any(|text| text.contains(&away)));
     assert!(!frame
         .text
         .iter()
-        .any(|text| text == "No quota observations in this range."));
+        .any(|text| text == "No weekly quota observations in this range."));
     pile.close().unwrap();
 }
 
@@ -793,7 +793,7 @@ fn codex_and_gemini_project_alongside_claude_without_leaking_digests() {
     let Projection::Ready(history) = project(view, unix_to_tai_ns(now), DAY) else {
         panic!("projection should be ready");
     };
-    assert_eq!(history.allowances.len(), 5);
+    assert_eq!(history.allowances.len(), 4);
     assert!(history
         .allowances
         .iter()
@@ -811,9 +811,10 @@ fn codex_and_gemini_project_alongside_claude_without_leaking_digests() {
             .count(),
         2
     );
-    assert!(history.allowances.iter().any(
-        |a| a.label.starts_with("Gemini · Account ") && a.label.ends_with(" · 5h · gemini-5h")
-    ));
+    assert!(history
+        .allowances
+        .iter()
+        .all(|a| !a.label.contains("gemini-5h")));
     assert!(history
         .allowances
         .iter()
@@ -824,7 +825,7 @@ fn codex_and_gemini_project_alongside_claude_without_leaking_digests() {
 }
 
 /// Synthetic allowances at `now` (unix seconds): one over pace, one under,
-/// one stale, in three providers and two window lengths.
+/// one stale, in three providers.
 fn paced_fixture(now: i64) -> Vec<Observation> {
     use crate::schemas::quota::{PROVIDER_CODEX, PROVIDER_GEMINI};
     vec![
@@ -854,12 +855,12 @@ fn paced_fixture(now: i64) -> Vec<Observation> {
         Observation {
             provider: PROVIDER_GEMINI,
             account: "synthetic-gemini".into(),
-            window_secs: 5 * 3_600,
+            window_secs: 7 * DAY as u64,
             used_percent: 40.0,
             resets_at: now + 3_600,
             observed_at: now - 7 * 3_600,
             host: "fixture".into(),
-            bucket: Some("gemini-5h".into()),
+            bucket: Some("gemini-weekly".into()),
         },
     ]
 }
@@ -944,8 +945,8 @@ fn rows_state_pace_in_words_and_show_each_account_once() {
     pile.close().unwrap();
 }
 
-/// Astra's case through the card: a 5h window read an hour ago at 50%
-/// elapsed with 60% used. The window is now 70% through, but the row says
+/// Astra's case through the card: a week read an hour ago at 50%
+/// elapsed with 60% used. The window is now past halfway, but the row says
 /// what the reading says: 10 pp over even pace, at that reading.
 #[test]
 fn the_row_compares_at_the_reading_not_at_now() {
@@ -961,10 +962,10 @@ fn the_row_compares_at_the_reading_not_at_now() {
         collection,
         Observation {
             provider: PROVIDER_CLAUDE,
-            account: "synthetic-five-hour".into(),
-            window_secs: 5 * 3_600,
+            account: "synthetic-weekly".into(),
+            window_secs: 7 * DAY as u64,
             used_percent: 60.0,
-            resets_at: observed + 9_000,
+            resets_at: observed + 302_400,
             observed_at: observed,
             host: "fixture".into(),
             bucket: None,
@@ -998,7 +999,7 @@ fn a_row_at_even_pace_says_so() {
     let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
     let collection = pile.collection("quota", open()).unwrap();
     let now = tai_ns_to_unix(crate::clock::tai_nanoseconds_now().unwrap());
-    // 2.5h of a 5h window gone when read: 50% elapsed, 50% used.
+    // Half a week gone when read: 50% elapsed, 50% used.
     publish(
         &mut pile,
         &signer,
@@ -1006,9 +1007,9 @@ fn a_row_at_even_pace_says_so() {
         Observation {
             provider: PROVIDER_CLAUDE,
             account: "synthetic-even".into(),
-            window_secs: 5 * 3_600,
+            window_secs: 7 * DAY as u64,
             used_percent: 50.0,
-            resets_at: now - 60 + 9_000,
+            resets_at: now - 60 + 302_400,
             observed_at: now - 60,
             host: "fixture".into(),
             bucket: None,
@@ -1103,27 +1104,27 @@ fn capture_fixture(now: i64) -> Vec<Observation> {
         host: "fixture".into(),
         bucket: Some("codex".into()),
     });
-    // Astra's case: a 5h window read an hour ago at 50% elapsed, 60% used.
+    // Astra's case: a week read an hour ago at 50% elapsed, 60% used.
     rows.push(Observation {
         provider: PROVIDER_CLAUDE,
         account: "synthetic-claude".into(),
-        window_secs: 5 * 3_600,
+        window_secs: 7 * DAY as u64,
         used_percent: 60.0,
-        resets_at: now - 3_600 + 9_000,
+        resets_at: now - 3_600 + 302_400,
         observed_at: now - 3_600,
         host: "fixture".into(),
-        bucket: Some("five-hour".into()),
+        bucket: Some("weekly".into()),
     });
     // Exactly even: 50% used at 50% elapsed.
     rows.push(Observation {
         provider: crate::schemas::quota::PROVIDER_GEMINI,
         account: "synthetic-gemini-b".into(),
-        window_secs: 5 * 3_600,
+        window_secs: 7 * DAY as u64,
         used_percent: 50.0,
-        resets_at: now - 120 + 9_000,
+        resets_at: now - 120 + 302_400,
         observed_at: now - 120,
         host: "fixture".into(),
-        bucket: Some("gemini-5h".into()),
+        bucket: Some("gemini-weekly".into()),
     });
     // Both marks at the left edge: 1% used at 3% elapsed.
     rows.push(Observation {
@@ -1140,12 +1141,12 @@ fn capture_fixture(now: i64) -> Vec<Observation> {
     rows.push(Observation {
         provider: crate::schemas::quota::PROVIDER_CODEX,
         account: "synthetic-codex-c".into(),
-        window_secs: 5 * 3_600,
+        window_secs: 7 * DAY as u64,
         used_percent: 100.0,
-        resets_at: now - 300 + 3_600,
+        resets_at: now - 300 + 120_960,
         observed_at: now - 300,
         host: "fixture".into(),
-        bucket: Some("codex-5h".into()),
+        bucket: Some("codex-weekly".into()),
     });
     let reset = now - 3 * DAY;
     let mut at = now - 7 * DAY + 3_600;

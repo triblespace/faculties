@@ -78,7 +78,7 @@ class QuotaPaceTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("under pace", res.stdout)
 
-    def test_full_short_window_suppresses_weekly_nudge(self):
+    def test_full_short_window_does_not_suppress_weekly_nudge(self):
         now = int(time.time())
         view = {
             "stale_after_secs": 21600,
@@ -105,8 +105,8 @@ class QuotaPaceTest(unittest.TestCase):
         }
         payload = {"content": [{"type": "text", "text": json.dumps(view)}]}
         res = self._run_case(payload, provider="gemini")
-        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertIn("95% used", res.stdout)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("under pace", res.stdout)
 
     def test_mcp_error_returns_not_due(self):
         payload = {

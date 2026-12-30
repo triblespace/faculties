@@ -1401,7 +1401,7 @@ fn quota_provider(provider: Provider) -> Option<Id> {
     }
 }
 
-/// An offer's headroom: the least left in its account's fresh windows, with
+/// An offer's headroom: the least left in its account's fresh weekly buckets, with
 /// the reading that decided it, and how the offer is described. An offer
 /// that names no account is scored by the tightest window over all of its
 /// provider's accounts, since it may draw on any of them. A reading older
@@ -1476,7 +1476,7 @@ fn chosen(offer: &Offer, how: &str, readings: &str) -> Choice {
 }
 
 /// What `auto` picks among a host's offers: the account with the most
-/// headroom left in its tightest fresh window. Candidates are accounts, not
+/// headroom left in its tightest fresh weekly bucket. Candidates are accounts, not
 /// providers: one spent codex account leaves another codex account free.
 /// Candidates are `claude`, `codex`, and `agy` offers (they draw on plan
 /// quotas); `mistral`, which bills money per token, is only ever run when
@@ -14387,7 +14387,7 @@ mod tests {
             .record(crate::quota::Observation {
                 provider,
                 account: account.to_owned(),
-                window_secs: 18_000,
+                window_secs: 604_800,
                 used_percent: used,
                 resets_at: now + 3_600,
                 observed_at: now - 60,
@@ -16103,7 +16103,7 @@ mod tests {
             provider,
             provider_name: None,
             account: "a".to_owned(),
-            window_secs: 18_000,
+            window_secs: 604_800,
             bucket: None,
             observed,
             used_percent: vec![used],

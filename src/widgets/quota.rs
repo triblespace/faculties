@@ -145,7 +145,10 @@ fn project(view: DatasetView<'_>, now: i128, seconds: i64) -> Projection {
     // These maps only order the bounded results of this query.
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut remaining_values = MAX_VALUES;
-    for (index, row) in rows.enumerate() {
+    for (index, row) in rows
+        .filter(|row| row.key.window == crate::quota::WEEK_NS)
+        .enumerate()
+    {
         if index >= MAX_ROWS {
             return Projection::TooManyReadings;
         }
@@ -309,7 +312,7 @@ impl QuotaViewer {
         for note in notes {
             ui.small(format!("Showing what is here: {note}"));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("History");
             for (index, (_, label)) in RANGES.iter().enumerate() {
                 if ui
@@ -372,9 +375,9 @@ impl QuotaViewer {
 /// only empty here.
 fn empty_range_message(notes: &[String]) -> &'static str {
     if notes.is_empty() {
-        "No quota observations in this range."
+        "No weekly quota observations in this range."
     } else {
-        "No quota observations here in this range; some could not be loaded."
+        "No weekly quota observations here in this range; some could not be loaded."
     }
 }
 
@@ -396,7 +399,7 @@ fn draw_history(
         *inspected_at = None;
         *reading_page = 0;
     }
-    ui.small("Latest reading of each allowance in the selected range");
+    ui.small("Latest weekly allowance readings in this range");
     for allowance in paged(ui, allowances, allowance_page) {
         ui.add_space(6.0);
         if draw_allowance(ui, allowance, now, *selected == Some(allowance.key)) {

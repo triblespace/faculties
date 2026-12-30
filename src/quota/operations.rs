@@ -1,8 +1,8 @@
 //! `quota` — immutable provider-reported quota observations.
 //!
 //! Live data is one fixed native collection, `quota`. `record` publishes one
-//! observation; `show` reads the latest per `(provider, account, window,
-//! bucket)` from one frozen view and reports how many observations it examined.
+//! observation. `show` selects the latest weekly reading per provider, account
+//! and bucket. `history` retains all windows.
 //! `provider_status` reads each provider's own status page and publishes one
 //! status observation per page it could read; `show` reports the latest per
 //! provider beside the quota, again with how many it examined.
@@ -282,7 +282,10 @@ fn view_at(
         .map(|row| row.event)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let mut groups = quota::latest_per_group(rows)
+    let weekly = rows
+        .into_iter()
+        .filter(|row| row.key.window == quota::WEEK_NS);
+    let mut groups = quota::latest_per_group(weekly)
         .into_values()
         .map(|row| {
             let event = row.event;
@@ -598,7 +601,7 @@ mod tests {
         use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
         let f = fixture();
         let key = f.pile.with_file_name("quota.key");
-        let first = f.quota.record(reading(3600, 40.0, NOW - 120))?;
+        let first = f.quota.record(reading(604_800, 40.0, NOW - 120))?;
         let old = first.commit.collection();
         fs::rename(
             &key,
@@ -615,9 +618,11 @@ mod tests {
         assert_eq!(historic.show_at(now())?.groups[0].used_percent, [40.0]);
         assert_eq!(historic.history(NOW - 600, NOW)?.observations, 1);
         assert_eq!(fs::metadata(&f.pile)?.len(), before);
-        let err = historic.record(reading(3600, 50.0, NOW - 60)).unwrap_err();
+        let err = historic
+            .record(reading(604_800, 50.0, NOW - 60))
+            .unwrap_err();
         assert!(err.downcast_ref::<KeyedWriteRefused>().is_some(), "{err:#}");
-        let record = f.quota.record(reading(3600, 60.0, NOW - 30))?;
+        let record = f.quota.record(reading(604_800, 60.0, NOW - 30))?;
         assert_ne!(record.commit.collection(), old);
         let Commit::Keyed(commit) = record.commit else {
             panic!("legacy signature")
@@ -636,15 +641,15 @@ mod tests {
         let fixture = fixture();
         fixture
             .quota
-            .record(reading(18_000, 3.0, NOW - 600))
+            .record(reading(604_800, 3.0, NOW - 600))
             .unwrap();
         let later = fixture
             .quota
-            .record(reading(18_000, 7.5, NOW - 60))
+            .record(reading(604_800, 7.5, NOW - 60))
             .unwrap();
         fixture
             .quota
-            .record(reading(18_000, 5.0, NOW - 300))
+            .record(reading(604_800, 5.0, NOW - 300))
             .unwrap();
 
         let view = fixture.quota.show_at(now()).unwrap();
@@ -655,7 +660,7 @@ mod tests {
         assert_eq!(group.used_percent, vec![7.5]);
         assert_eq!(group.provider_name.as_deref(), Some("claude"));
         assert_eq!(group.account, "a1b2c3d4");
-        assert_eq!(group.window_secs, 18_000);
+        assert_eq!(group.window_secs, 604_800);
         assert_eq!(group.host, vec!["sky".to_owned()]);
         assert_eq!(quota::tai_ns_to_unix(group.observed), NOW - 60);
         assert_eq!(group.resets_at.len(), 1);
@@ -744,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn two_windows_and_two_providers_are_separate_groups() {
+    fn only_weekly_groups_inform_pacing_across_providers() {
         let fixture = fixture();
         fixture
             .quota
@@ -767,11 +772,7 @@ mod tests {
             .collect();
         assert_eq!(
             shape,
-            vec![
-                (Some("claude"), 18_000),
-                (Some("claude"), 604_800),
-                (Some("codex"), 604_800)
-            ]
+            vec![(Some("claude"), 604_800), (Some("codex"), 604_800)]
         );
     }
 
@@ -887,7 +888,11 @@ mod tests {
 
         let view = fixture.quota.show_at(now()).unwrap();
         assert_eq!(view.examined, 1);
-        assert_eq!(view.groups.len(), 1);
+        assert!(view.groups.is_empty());
+        assert_eq!(
+            fixture.quota.history(NOW - 90, NOW).unwrap().observations,
+            1
+        );
     }
 
     #[test]
@@ -902,17 +907,16 @@ mod tests {
             .unwrap();
 
         let view = fixture.quota.show_at(now()).unwrap();
-        assert_eq!(view.groups.len(), 2);
+        assert_eq!(view.groups.len(), 1);
         let text = rendered(&view);
         assert!(
-            text.contains("2 observations examined, 2 groups shown"),
+            text.contains("2 observations examined, 1 groups shown"),
             "{text}"
         );
         let weekly = text.lines().find(|line| line.contains(" 7d ")).unwrap();
         assert!(weekly.contains("60% remaining (40% used)"), "{text}");
         assert!(weekly.contains("STALE"), "{text}");
-        let five_hour = text.lines().find(|line| line.contains(" 5h ")).unwrap();
-        assert!(!five_hour.contains("STALE"), "{text}");
+        assert!(!text.contains(" 5h "));
     }
 
     const OPENAI_OUTAGE: &[u8] = include_bytes!("fixtures/openai_outage.json");
@@ -941,7 +945,7 @@ mod tests {
         let fixture = fixture();
         fixture
             .quota
-            .record(reading(18_000, 3.0, NOW - 60))
+            .record(reading(604_800, 3.0, NOW - 60))
             .unwrap();
         let outcomes = fixture
             .quota
@@ -1041,7 +1045,10 @@ mod tests {
             text.contains("0 observations examined, 0 groups shown"),
             "{text}"
         );
-        assert!(text.contains("- (no observations recorded)"), "{text}");
+        assert!(
+            text.contains("- (no weekly observations available)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1142,15 +1149,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage(directory.path());
         let quota = Quota::with_storage(storage.clone());
-        quota
-            .record(reading(5 * HOUR as u64, 40.0, NOW - 120))
-            .unwrap();
+        quota.record(reading(604_800, 40.0, NOW - 120)).unwrap();
         let away = strand_in(&storage, DEFAULT_SCOPE_ID, unrelated_fragment());
         let named = |notes: &[String]| notes.iter().any(|note| note.contains(&away));
 
-        quota
-            .record(reading(5 * HOUR as u64, 55.0, NOW - 60))
-            .unwrap();
+        quota.record(reading(604_800, 55.0, NOW - 60)).unwrap();
         let shown = quota.show_read_at(now()).unwrap();
         assert!(named(&shown.notes), "{:?}", shown.notes);
         assert_eq!(shown.groups.len(), 1);
@@ -1172,7 +1175,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage(directory.path());
         let quota = Quota::with_storage(storage.clone());
-        quota.record(reading(3600, 40.0, NOW - 120)).unwrap();
+        quota.record(reading(604_800, 40.0, NOW - 120)).unwrap();
         let pending = malformed_in(&storage, DEFAULT_SCOPE_ID);
         let shown = quota.show_read_at(now()).unwrap();
         assert_eq!(shown.groups[0].used_percent, [40.0]);
@@ -1275,7 +1278,7 @@ mod tests {
 
         let view = fixture.quota.show_at(now()).unwrap();
         assert_eq!(view.examined, 5);
-        assert_eq!(view.groups.len(), 5);
+        assert_eq!(view.groups.len(), 4);
         let text = rendered(&view);
         assert!(text.contains("claude 7d acct 111111111111…"), "{text}");
         assert!(
@@ -1286,10 +1289,7 @@ mod tests {
             text.contains("codex 7d bucket codex acct 333333333333…"),
             "{text}"
         );
-        assert!(
-            text.contains("gemini 5h bucket gemini-5h acct 444444444444…"),
-            "{text}"
-        );
+        assert!(!text.contains("gemini-5h"), "{text}");
         assert!(
             text.contains("gemini 7d bucket gemini-weekly acct 444444444444…"),
             "{text}"

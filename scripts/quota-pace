@@ -8,9 +8,7 @@
 # the local Erlkonig owner (zero separate pile opens, no on-disk verdict cache
 # so workspace/owner selection is never crossed across calls). Due when some
 # fresh weekly reading for the provider has used% more than --margin points
-# below elapsed%, and no fresh reading for it is nearly exhausted (>= 90% used,
-# e.g. the 5-hour window), since then more work cannot start anyway. A stale,
-# missing or unreadable reading is never due: no nudge from unknown utilization.
+# below elapsed%. A stale, missing or unreadable reading is never due: no nudge from unknown utilization.
 # A reading whose window has reset since it was observed says nothing about the
 # new window and is ignored.
 # Prints one line saying why.
@@ -93,17 +91,10 @@ def decide():
         view = parse_quota_view(out.stdout)
     except ValueError as e:
         return False, "quota_show invalid output: %s" % e
-    fresh = [g for g in view.get("groups", [])
-             if g.get("provider") == provider and not g.get("stale")
+    weekly = [g for g in view.get("groups", [])
+             if g.get("provider") == provider and g.get("window_secs") == WEEK and not g.get("stale")
              and int(g.get("resets_at") or 0) > now
              and g.get("used_percent") is not None and g.get("elapsed_percent") is not None]
-    if not fresh:
-        return False, "%s: no fresh reading" % provider
-    full = [g for g in fresh if g["used_percent"] >= 90]
-    if full:
-        g = full[0]
-        return False, "%s: a %ds window is %.0f%% used" % (provider, g["window_secs"], g["used_percent"])
-    weekly = [g for g in fresh if g.get("window_secs") == WEEK]
     if not weekly:
         return False, "%s: no fresh weekly reading" % provider
     behind = [g for g in weekly if g["elapsed_percent"] - g["used_percent"] > margin]
