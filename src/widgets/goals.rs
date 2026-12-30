@@ -1,4 +1,4 @@
-//! Full-featured GORBIE-embeddable goals (kanban) board widget.
+//! Read-only goals board for GORBIE.
 //!
 //! Renders goals from a triblespace pile's `goals` branch grouped into
 //! kanban columns by their latest status (default: todo / doing / blocked /
@@ -411,17 +411,6 @@ fn produce_items(
 
 // ── Widget ───────────────────────────────────────────────────────────
 
-/// GORBIE-embeddable kanban-style goals board.
-///
-/// Full-featured: supports composing goals, moving status, adding notes,
-/// parent/child nesting with per-subtree collapse, priority arrow badges,
-/// and colorhashed tag chips. See the module docs for details.
-///
-/// ```ignore
-/// let mut board = GoalsBoard::default();
-/// // Inside a GORBIE card, with `goals_ws`:
-/// board.render(ctx, goals_ws);
-/// ```
 /// Axis the user picks to organise the goal list. Switching the axis
 /// re-shapes the rendered stream but doesn't touch the underlying data —
 /// status (per-card colored stripe) is shown regardless.
@@ -445,6 +434,8 @@ struct RenderItem {
     depth: usize,
 }
 
+/// Browse goals, their notes and priority relationships. Sorting and
+/// collapsing subtrees change only the local view.
 pub struct GoalsBoard {
     /// Rebuilt when the workspace's head advances.
     live: Option<GoalsLive>,

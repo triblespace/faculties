@@ -384,6 +384,12 @@ next request, for example `{"skip":[["<first id>","<second id>"]]}`.
 Skips apply only to that request. An optional integer `seed` repeats the
 selection for the same board and skips. Only a vote changes priority.
 
+To ask for clarification, use `goals_note` with `tags: ["unclear"]`.
+Use `tags: ["recheck"]` when a goal may no longer apply. The picker leaves
+that goal out until an answer supersedes each outstanding request. Pass
+the request's note ID in the answer's `supersedes` array. Neither tag
+changes the goal's status or priority.
+
 #### Literal values and transport-specific UX
 
 MCP prose and names are literal: `@-`, `@path`, and `@@text` do not read
