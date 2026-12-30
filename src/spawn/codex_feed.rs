@@ -14,10 +14,23 @@ pub const THREAD_START: &str = "thread-start";
 pub const WAKE: &str = "wake";
 
 pub fn write(out: &mut dyn Write, value: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *out, value)?;
-    out.write_all(b"\n")?;
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    out.write_all(&bytes)?;
     out.flush()?;
     Ok(())
+}
+
+/// Write one JSON-RPC line to an unbuffered Codex app-server stdin sink,
+/// preserving definitive zero-byte non-submission evidence.
+pub(super) fn write_stdin(
+    out: &mut dyn Write,
+    value: &Value,
+) -> std::result::Result<(), super::handoff::StdinWriteError> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|error| super::handoff::StdinWriteError::NotSubmitted(error.into()))?;
+    bytes.push(b'\n');
+    super::operations::write_stdin_bytes(out, &bytes)
 }
 
 pub fn initialize() -> Value {
@@ -607,7 +620,7 @@ mod tests {
             })
             .unwrap();
         handoff.stopped(run, false).unwrap();
-        assert!(handoff.steer_from(run, 42, |_| Ok(())).unwrap());
+        assert!(handoff.steer_stdin_from(run, 42, |_| Ok(())).unwrap());
         handoff
             .retry_rejected(run, delivery, |_| Ok(Some("thread:43".into())))
             .unwrap();
@@ -656,5 +669,123 @@ mod tests {
         assert_eq!(reader.turns.thread_id.as_deref(), Some(main));
         assert_eq!(reader.turns.last_completed.as_deref(), Some(turn));
         assert!(reader.turns.idle_since(0));
+    }
+
+    #[test]
+    fn codex_write_stdin_withdraws_only_on_zero_byte_broken_pipe() {
+        use super::super::handoff::{Answer, Handoff, Offer, OfferState, Path as Ingress};
+        use std::io::ErrorKind;
+        use triblespace::prelude::ufoid;
+
+        struct Sink {
+            steps: std::collections::VecDeque<std::io::Result<usize>>,
+            flush_err: Option<std::io::Error>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(n)) => Ok(n.min(buf.len())),
+                    Some(Err(err)) => Err(err),
+                    None => Ok(buf.len()),
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                match self.flush_err.take() {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
+        }
+
+        let os_epipe = || {
+            #[cfg(unix)]
+            {
+                std::io::Error::from_raw_os_error(libc::EPIPE)
+            }
+            #[cfg(not(unix))]
+            {
+                std::io::Error::new(ErrorKind::BrokenPipe, "broken pipe")
+            }
+        };
+        let hosted_fence = || std::io::Error::new(ErrorKind::BrokenPipe, "hosted input fenced");
+
+        let cases: [(&str, Sink, bool); 5] = [
+            (
+                "os-epipe",
+                Sink {
+                    steps: [Err(os_epipe())].into(),
+                    flush_err: None,
+                },
+                true,
+            ),
+            (
+                "hosted-fence",
+                Sink {
+                    steps: [Err(hosted_fence())].into(),
+                    flush_err: None,
+                },
+                true,
+            ),
+            (
+                "partial-then-epipe",
+                Sink {
+                    steps: [Ok(4), Err(os_epipe())].into(),
+                    flush_err: None,
+                },
+                false,
+            ),
+            (
+                "flush-epipe",
+                Sink {
+                    steps: std::collections::VecDeque::new(),
+                    flush_err: Some(os_epipe()),
+                },
+                false,
+            ),
+            (
+                "would-block",
+                Sink {
+                    steps: [Err(std::io::Error::new(ErrorKind::WouldBlock, "eagain"))].into(),
+                    flush_err: None,
+                },
+                false,
+            ),
+        ];
+
+        for (label, mut sink, expect_withdrawn) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let handoff = Handoff::new(dir.path(), label);
+            let run = *ufoid();
+            let binding = *ufoid();
+            let delivery = *ufoid();
+            handoff.open(run, 0).unwrap();
+            handoff.stopped(run, true).unwrap();
+            let offer = Offer {
+                delivery,
+                binding,
+                run,
+                conversation: "thread-1".into(),
+                from: 0,
+                report: "News: codex line".into(),
+                state: OfferState::Prepared,
+            };
+            assert_eq!(handoff.deliver(offer).unwrap(), Answer::Pending, "{label}");
+            let res = handoff.hand_off_stdin_from(run, 0, |text| {
+                write_stdin(&mut sink, &turn_start("1", "thread-1", text, "high", "cid"))
+            });
+            assert!(res.is_err(), "{label}");
+            handoff.close(run).unwrap();
+            let state = handoff.offer().unwrap().unwrap().state;
+            let verdict = handoff
+                .lookup(binding, delivery, true, |_| Ok(String::new()))
+                .unwrap();
+            if expect_withdrawn {
+                assert_eq!(state, OfferState::Withdrawn, "{label}");
+                assert_eq!(verdict, Answer::NotSubmitted, "{label}");
+            } else {
+                assert_eq!(state, OfferState::Handing(Ingress::Stdin), "{label}");
+                assert_eq!(verdict, Answer::Held, "{label}");
+            }
+        }
     }
 }

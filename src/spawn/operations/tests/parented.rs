@@ -1173,7 +1173,7 @@ fn reaped_claude_leaves_the_offer_verdict_for_a_different_provider() {
         let handoff = Handoff::new(&node.launch.state_dir, name);
         handoff.open(run, 0).unwrap();
         handoff.deliver(offer.clone()).unwrap();
-        assert!(handoff.steer_from(run, 0, |_| Ok(())).unwrap());
+        assert!(handoff.steer_stdin_from(run, 0, |_| Ok(())).unwrap());
         let project = f.directory.path().join("claude-projects/-lane");
         std::fs::create_dir_all(&project).unwrap();
         let path = project.join(format!("{session}.jsonl"));
@@ -1214,7 +1214,6 @@ fn reaped_claude_leaves_the_offer_verdict_for_a_different_provider() {
     }
 }
 
-
 /// A Codex `usage_limit_exceeded` refusal on the final turn can happen right
 /// before a different provider replaces Codex. Reaping the run must record the
 /// verdict in the sidecar so the successor does not need a Codex reader.
@@ -1250,7 +1249,7 @@ fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
         let handoff = Handoff::new(&node.launch.state_dir, name);
         handoff.open(run, 0).unwrap();
         handoff.deliver(offer.clone()).unwrap();
-        assert!(handoff.steer_from(run, 0, |_| Ok(())).unwrap());
+        assert!(handoff.steer_stdin_from(run, 0, |_| Ok(())).unwrap());
 
         let sessions_dir =
             hosted::codex_home(&node.launch.state_dir, name, run).join("sessions/2026/12/25");
@@ -1324,7 +1323,8 @@ fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
 
         let mut transcript = String::new();
         if ending == "prior_ambiguous" {
-            let prior_start = json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}});
+            let prior_start =
+                json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t0"}});
             let prior_user = json!({
                 "type": "response_item",
                 "payload": {
@@ -1334,22 +1334,29 @@ fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
                 }
             });
             let prior_abort = json!({"type": "event_msg", "payload": {"type": "turn_aborted"}});
-            transcript.push_str(&format!("{prior_start}
+            transcript.push_str(&format!(
+                "{prior_start}
 {prior_user}
 {prior_abort}
-"));
+"
+            ));
         }
         if ending != "steer_quota" {
-            transcript.push_str(&format!("{started}
-"));
+            transcript.push_str(&format!(
+                "{started}
+"
+            ));
         }
-        transcript.push_str(&format!("{user}
+        transcript.push_str(&format!(
+            "{user}
 {user_item}
 {token_count}
 {refusal}
-"));
+"
+        ));
         if ending == "retry" {
-            let retry_start = json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}});
+            let retry_start =
+                json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t2"}});
             let retry_user = json!({
                 "type": "response_item",
                 "payload": {
@@ -1366,12 +1373,16 @@ fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
                     "content": [{"type": "output_text", "text": "handled"}]
                 }
             });
-            transcript.push_str(&format!("{retry_start}
+            transcript.push_str(&format!(
+                "{retry_start}
 {retry_user}
 {retry_ans}
-"));
+"
+            ));
         } else if ending == "trailing" {
-            transcript.push_str(r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}"#);
+            transcript.push_str(
+                r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}"#,
+            );
             transcript.push('\n');
         } else if ending == "torn" {
             transcript.push_str(r#"{"type":"event_msg""#);
@@ -1395,7 +1406,10 @@ fn reaped_codex_leaves_the_offer_verdict_for_a_different_provider() {
             .unwrap();
         match expected {
             "retry" => assert_eq!(status, Answer::NotSubmitted, "{ending}"),
-            "accepted" => assert!(matches!(status, Answer::Accepted { .. }), "{ending}: {status:?}"),
+            "accepted" => assert!(
+                matches!(status, Answer::Accepted { .. }),
+                "{ending}: {status:?}"
+            ),
             _ => assert_eq!(status, Answer::Held, "{ending}"),
         }
     }

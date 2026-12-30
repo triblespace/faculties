@@ -2714,6 +2714,65 @@ pub enum AgentEnd {
     Stopped,
 }
 
+/// Write `bytes` to an unbuffered agent stdin sink, distinguishing a proven
+/// zero-byte `BrokenPipe` (closed OS pipe `EPIPE` or hosted input fenced
+/// before writing any byte) from any partial write, flush error, or other I/O
+/// failure. Callers must pass an unbuffered sink whose `write` reports
+/// positive progress before any `BrokenPipe` (not `LineWriter`).
+pub(super) fn write_stdin_bytes(
+    out: &mut dyn std::io::Write,
+    bytes: &[u8],
+) -> std::result::Result<(), super::handoff::StdinWriteError> {
+    use super::handoff::StdinWriteError;
+    use std::io::ErrorKind;
+
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match out.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(StdinWriteError::Ambiguous(anyhow!(
+                    "write zero bytes to agent input after {written} byte(s)"
+                )));
+            }
+            Ok(n) => written += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if written == 0 && error.kind() == ErrorKind::BrokenPipe => {
+                let detail = match error.raw_os_error() {
+                    Some(code) => format!("os error {code}"),
+                    None => "fenced/synthetic".to_owned(),
+                };
+                return Err(StdinWriteError::NotSubmitted(anyhow!(
+                    "the agent's input closed before any byte was written ({detail}): {error}"
+                )));
+            }
+            Err(error) => {
+                return Err(StdinWriteError::Ambiguous(anyhow!(
+                    "writing agent input failed after {written} byte(s): {error}"
+                )));
+            }
+        }
+    }
+    out.flush().map_err(|error| {
+        StdinWriteError::Ambiguous(anyhow!(
+            "flushing agent input failed after {written} byte(s): {error}"
+        ))
+    })
+}
+
+/// Write `text` in `provider`'s stream-json input format to an unbuffered
+/// agent stdin sink, preserving zero-byte non-submission evidence.
+fn send_stdin_as(
+    provider: Provider,
+    out: &mut dyn std::io::Write,
+    text: &str,
+) -> std::result::Result<(), super::handoff::StdinWriteError> {
+    let event = match provider {
+        Provider::Claude => super::claude_feed::user_message(text),
+        _ => super::agy::user_event(text),
+    };
+    write_stdin_bytes(out, event.as_bytes())
+}
+
 /// Write `text` as one user event: whether all of it was written and
 /// flushed. Anything less is doubt, and an event in doubt counts as not
 /// shown: showing news twice is cheap, losing it is not.
@@ -2723,11 +2782,7 @@ fn send(out: &mut dyn std::io::Write, text: &str) -> bool {
 
 /// [`send`] in the event format of `provider`'s stream-json input.
 fn send_as(provider: Provider, out: &mut dyn std::io::Write, text: &str) -> bool {
-    let event = match provider {
-        Provider::Claude => super::claude_feed::user_message(text),
-        _ => super::agy::user_event(text),
-    };
-    out.write_all(event.as_bytes()).is_ok() && out.flush().is_ok()
+    send_stdin_as(provider, out, text).is_ok()
 }
 
 /// A fed Claude's feeder's own reading of its run: its report, its
@@ -3760,10 +3815,7 @@ impl Spawn {
     /// enough, as a search that could not tell which conversation was its
     /// own records none either. No run is no previous context. `Err` says what
     /// is missing.
-    fn previous_context_archived(
-        &self,
-        persona: Id,
-    ) -> Result<std::result::Result<(), String>> {
+    fn previous_context_archived(&self, persona: Id) -> Result<std::result::Result<(), String>> {
         let latest = self.observe(|facts, reader| {
             let mut runs = find!(
                 (run: Id, started: IntervalValue),
@@ -4034,228 +4086,230 @@ impl Spawn {
     ) -> Result<Launched> {
         let mut wrote = false;
         let result = (|| -> Result<Launched> {
-        if !super::EFFORTS.contains(&effort) {
-            bail!(
-                "effort {:?} is not one of {}",
-                effort,
-                super::EFFORTS.join(", ")
-            );
-        }
-        let workdir = std::fs::canonicalize(workdir)
-            .with_context(|| format!("workdir {}", workdir.display()))?;
-        if !workdir.is_dir() {
-            bail!("workdir {} is not a directory", workdir.display());
-        }
-        let workdir_text = workdir
-            .to_str()
-            .ok_or_else(|| anyhow!("workdir {} is not UTF-8", workdir.display()))?
-            .to_owned();
-        super::require_unit_safe("workdir", &workdir_text)?;
-        if let Some(percent) = cover_wish.percent {
-            cover::check_percent(percent)?;
-        }
-        if cover_wish.window == Some(0) {
-            bail!("--window 0 is not a context window");
-        }
-        let (provider, wanted_account, provider_reason) = match &zooid.provider_switch {
-            Some(switch) => (
-                provider,
-                switch.to_account.clone(),
-                format!(
-                    "switched from {} ({}): {}",
-                    switch.from_provider, switch.error_reason, switch.choice_reason
-                ),
-            ),
-            None => {
-                let scheduled = zooid.declare.as_ref().is_some_and(|d| d.launch.scheduled);
-                let (provider, account, reason) = self.resolve_provider(provider, scheduled)?;
-                (provider, account.or_else(|| zooid.account.clone()), reason)
+            if !super::EFFORTS.contains(&effort) {
+                bail!(
+                    "effort {:?} is not one of {}",
+                    effort,
+                    super::EFFORTS.join(", ")
+                );
             }
-        };
-        let (mut spawn_fragment, mut spawn, brief_handle) = super::spawn_core(&brief.text)?;
-        // A named zooid given another brief since it began runs that brief
-        // as itself, not as the zooid the brief alone would name.
-        if let Some(zooid) = self.rebriefed_zooid(brief_handle, zooid.name.as_deref())? {
-            spawn = zooid;
-            spawn_fragment = Fragment::empty();
-            spawn_fragment.put::<blobencodings::UTF8String, _>(brief.text.clone());
-        }
-        let relations = Relations::with_storage(self.storage.clone());
-        let spawner = match relations.person_state(spawner_label)? {
-            Some(state) if !state.retired => state.person,
-            Some(_) => bail!("spawner {spawner_label} is retired"),
-            None => bail!("no persona matches spawner {spawner_label}"),
-        };
-        let naming = self.naming(spawn, brief_handle, spawner, zooid.name.as_deref())?;
-        let name = naming.name.clone();
-        self.require_current_brief(spawn, &name, brief_handle)?;
-        if naming.fresh {
-            spawn_fragment += super::name_fragment(spawn, &name, naming.origin);
-        }
-        let unit = super::unit_for(&name);
-        // What the run records as its unit: the node's scope for a run a
-        // node parents, which `zooid wait` reads. The bare unit stays what
-        // a launcher starts and a launch's vacancy check reads.
-        let recorded_unit = if self.launch.parent_owned {
-            format!("{unit}.scope")
-        } else {
-            unit.clone()
-        };
-        // The login of the account chosen or carried over replaces the
-        // host's default; an account with no login here runs on the default.
-        let chosen_launch;
-        let mut provider_reason = provider_reason;
-        let login_for_offer = |account: Option<&str>| match account {
-            Some(account) => self
-                .launch
-                .codex_auth
-                .iter()
-                .find(|login| login.is_file() && login_account(login).as_deref() == Some(account))
-                .cloned(),
-            None => self
-                .launch
-                .codex_auth
-                .iter()
-                .find(|login| login.is_file() && login_account(login).is_none())
-                .or_else(|| self.launch.codex_auth.iter().find(|login| login.is_file()))
-                .cloned(),
-        };
-        // An account with no login here is not run on blindly: the default
-        // login may be the spent one. This host's own codex logins are
-        // scored as `auto` scores them, and the default runs only when none
-        // has known headroom.
-        let login = match wanted_account.filter(|_| provider == Provider::Codex) {
-            Some(account) => match login_for_offer(Some(&account)) {
-                Some(login) => Some(login),
+            let workdir = std::fs::canonicalize(workdir)
+                .with_context(|| format!("workdir {}", workdir.display()))?;
+            if !workdir.is_dir() {
+                bail!("workdir {} is not a directory", workdir.display());
+            }
+            let workdir_text = workdir
+                .to_str()
+                .ok_or_else(|| anyhow!("workdir {} is not UTF-8", workdir.display()))?
+                .to_owned();
+            super::require_unit_safe("workdir", &workdir_text)?;
+            if let Some(percent) = cover_wish.percent {
+                cover::check_percent(percent)?;
+            }
+            if cover_wish.window == Some(0) {
+                bail!("--window 0 is not a context window");
+            }
+            let (provider, wanted_account, provider_reason) = match &zooid.provider_switch {
+                Some(switch) => (
+                    provider,
+                    switch.to_account.clone(),
+                    format!(
+                        "switched from {} ({}): {}",
+                        switch.from_provider, switch.error_reason, switch.choice_reason
+                    ),
+                ),
                 None => {
-                    let short = &account[..account.len().min(8)];
-                    let local: Vec<Offer> = self
-                        .launch
-                        .runnable_offers()
-                        .into_iter()
-                        .filter(|offer| offer.provider == Provider::Codex)
-                        .collect();
-                    let choice =
-                        crate::quota::operations::Quota::with_storage(self.storage.clone())
-                            .show()
-                            .and_then(|view| choose_provider(&view, &local));
-                    match choice {
-                        Ok(choice) => {
-                            provider_reason.push_str(&format!(
-                                "; account {short} has no codex login on this host, so {}",
-                                choice.reason.replacen("auto chose", "it chose", 1)
-                            ));
-                            login_for_offer(choice.account.as_deref())
-                        }
-                        Err(error) => {
-                            provider_reason.push_str(&format!(
-                                "; account {short} has no codex login on this host, and no \
+                    let scheduled = zooid.declare.as_ref().is_some_and(|d| d.launch.scheduled);
+                    let (provider, account, reason) = self.resolve_provider(provider, scheduled)?;
+                    (provider, account.or_else(|| zooid.account.clone()), reason)
+                }
+            };
+            let (mut spawn_fragment, mut spawn, brief_handle) = super::spawn_core(&brief.text)?;
+            // A named zooid given another brief since it began runs that brief
+            // as itself, not as the zooid the brief alone would name.
+            if let Some(zooid) = self.rebriefed_zooid(brief_handle, zooid.name.as_deref())? {
+                spawn = zooid;
+                spawn_fragment = Fragment::empty();
+                spawn_fragment.put::<blobencodings::UTF8String, _>(brief.text.clone());
+            }
+            let relations = Relations::with_storage(self.storage.clone());
+            let spawner = match relations.person_state(spawner_label)? {
+                Some(state) if !state.retired => state.person,
+                Some(_) => bail!("spawner {spawner_label} is retired"),
+                None => bail!("no persona matches spawner {spawner_label}"),
+            };
+            let naming = self.naming(spawn, brief_handle, spawner, zooid.name.as_deref())?;
+            let name = naming.name.clone();
+            self.require_current_brief(spawn, &name, brief_handle)?;
+            if naming.fresh {
+                spawn_fragment += super::name_fragment(spawn, &name, naming.origin);
+            }
+            let unit = super::unit_for(&name);
+            // What the run records as its unit: the node's scope for a run a
+            // node parents, which `zooid wait` reads. The bare unit stays what
+            // a launcher starts and a launch's vacancy check reads.
+            let recorded_unit = if self.launch.parent_owned {
+                format!("{unit}.scope")
+            } else {
+                unit.clone()
+            };
+            // The login of the account chosen or carried over replaces the
+            // host's default; an account with no login here runs on the default.
+            let chosen_launch;
+            let mut provider_reason = provider_reason;
+            let login_for_offer = |account: Option<&str>| match account {
+                Some(account) => self
+                    .launch
+                    .codex_auth
+                    .iter()
+                    .find(|login| {
+                        login.is_file() && login_account(login).as_deref() == Some(account)
+                    })
+                    .cloned(),
+                None => self
+                    .launch
+                    .codex_auth
+                    .iter()
+                    .find(|login| login.is_file() && login_account(login).is_none())
+                    .or_else(|| self.launch.codex_auth.iter().find(|login| login.is_file()))
+                    .cloned(),
+            };
+            // An account with no login here is not run on blindly: the default
+            // login may be the spent one. This host's own codex logins are
+            // scored as `auto` scores them, and the default runs only when none
+            // has known headroom.
+            let login = match wanted_account.filter(|_| provider == Provider::Codex) {
+                Some(account) => match login_for_offer(Some(&account)) {
+                    Some(login) => Some(login),
+                    None => {
+                        let short = &account[..account.len().min(8)];
+                        let local: Vec<Offer> = self
+                            .launch
+                            .runnable_offers()
+                            .into_iter()
+                            .filter(|offer| offer.provider == Provider::Codex)
+                            .collect();
+                        let choice =
+                            crate::quota::operations::Quota::with_storage(self.storage.clone())
+                                .show()
+                                .and_then(|view| choose_provider(&view, &local));
+                        match choice {
+                            Ok(choice) => {
+                                provider_reason.push_str(&format!(
+                                    "; account {short} has no codex login on this host, so {}",
+                                    choice.reason.replacen("auto chose", "it chose", 1)
+                                ));
+                                login_for_offer(choice.account.as_deref())
+                            }
+                            Err(error) => {
+                                provider_reason.push_str(&format!(
+                                    "; account {short} has no codex login on this host, and no \
                                  login here has known headroom ({error:#}), so it runs on the \
                                  default login"
-                            ));
-                            self.launch
-                                .codex_auth
-                                .iter()
-                                .find(|login| login.is_file())
-                                .cloned()
+                                ));
+                                self.launch
+                                    .codex_auth
+                                    .iter()
+                                    .find(|login| login.is_file())
+                                    .cloned()
+                            }
                         }
                     }
+                },
+                None if provider == Provider::Codex => {
+                    if zooid.provider_switch.is_some() {
+                        login_for_offer(None)
+                    } else {
+                        self.launch
+                            .codex_auth
+                            .iter()
+                            .find(|login| login.is_file())
+                            .cloned()
+                    }
                 }
-            },
-            None if provider == Provider::Codex => {
-                if zooid.provider_switch.is_some() {
-                    login_for_offer(None)
-                } else {
-                    self.launch
-                        .codex_auth
-                        .iter()
-                        .find(|login| login.is_file())
-                        .cloned()
+                None => None,
+            };
+            let launch = match login {
+                Some(login) => {
+                    let mut with_login = self.launch.clone();
+                    with_login.codex_auth.retain(|other| *other != login);
+                    with_login.codex_auth.insert(0, login);
+                    chosen_launch = with_login;
+                    &chosen_launch
                 }
+                None => &self.launch,
+            };
+            // The account the run's login draws on, whatever chose it.
+            let account = match provider {
+                Provider::Codex => launch
+                    .codex_auth
+                    .first()
+                    .and_then(|login| login_account(login)),
+                Provider::Claude => launch.claude_account(),
+                _ => None,
+            };
+            let files = [
+                ("prompt", launch.file(&name, "prompt")),
+                ("script", launch.file(&name, "sh")),
+                ("report", launch.file(&name, "report")),
+                ("log", launch.file(&name, "log")),
+                ("brief", launch.file(&name, "brief")),
+            ];
+            for (what, path) in &files {
+                super::require_unit_safe(what, &path.display().to_string())?;
             }
-            None => None,
-        };
-        let launch = match login {
-            Some(login) => {
-                let mut with_login = self.launch.clone();
-                with_login.codex_auth.retain(|other| *other != login);
-                with_login.codex_auth.insert(0, login);
-                chosen_launch = with_login;
-                &chosen_launch
-            }
-            None => &self.launch,
-        };
-        // The account the run's login draws on, whatever chose it.
-        let account = match provider {
-            Provider::Codex => launch
-                .codex_auth
-                .first()
-                .and_then(|login| login_account(login)),
-            Provider::Claude => launch.claude_account(),
-            _ => None,
-        };
-        let files = [
-            ("prompt", launch.file(&name, "prompt")),
-            ("script", launch.file(&name, "sh")),
-            ("report", launch.file(&name, "report")),
-            ("log", launch.file(&name, "log")),
-            ("brief", launch.file(&name, "brief")),
-        ];
-        for (what, path) in &files {
-            super::require_unit_safe(what, &path.display().to_string())?;
-        }
-        let [(_, prompt_path), (_, script_path), (_, report_path), (_, log_path), (_, brief_path)] =
-            files;
-        let mcp_config = launch.file(&name, "mcp.json");
-        let settings = launch.file(&name, "settings.json");
-        super::require_unit_safe("settings", &settings.display().to_string())?;
-        let agy_home = launch.file(&name, "agy");
-        super::require_unit_safe("agy home", &agy_home.display().to_string())?;
-        if provider == Provider::Agy {
-            if let Some(token) = &launch.agy_token {
-                if super::agy::resolve_token(token).is_none() {
-                    bail!(
+            let [(_, prompt_path), (_, script_path), (_, report_path), (_, log_path), (_, brief_path)] =
+                files;
+            let mcp_config = launch.file(&name, "mcp.json");
+            let settings = launch.file(&name, "settings.json");
+            super::require_unit_safe("settings", &settings.display().to_string())?;
+            let agy_home = launch.file(&name, "agy");
+            super::require_unit_safe("agy home", &agy_home.display().to_string())?;
+            if provider == Provider::Agy {
+                if let Some(token) = &launch.agy_token {
+                    if super::agy::resolve_token(token).is_none() {
+                        bail!(
                         "agy is not logged in here: {} does not exist, so an agy zooid would be \
                          refused. Nothing was started; log in with the official CLI, or pass \
                          another --provider",
                         super::agy::missing_token_description(token)
                     );
+                    }
                 }
             }
-        }
-        let faculties = if let Some(hosted) = &launch.hosted_mcp {
-            hosted.validate()?;
-            PathBuf::new()
-        } else {
-            let faculties = launch.faculties_binary()?;
-            super::require_unit_safe("faculties binary", &faculties.display().to_string())?;
-            faculties
-        };
-        let (model, model_unset) = launch.model_for(provider);
-        if provider == Provider::Codex {
-            if let Some(auth) = launch.codex_auth.first() {
-                if !auth.exists() {
-                    bail!(
-                        "codex is not logged in here: {} does not exist, so a codex zooid \
+            let faculties = if let Some(hosted) = &launch.hosted_mcp {
+                hosted.validate()?;
+                PathBuf::new()
+            } else {
+                let faculties = launch.faculties_binary()?;
+                super::require_unit_safe("faculties binary", &faculties.display().to_string())?;
+                faculties
+            };
+            let (model, model_unset) = launch.model_for(provider);
+            if provider == Provider::Codex {
+                if let Some(auth) = launch.codex_auth.first() {
+                    if !auth.exists() {
+                        bail!(
+                            "codex is not logged in here: {} does not exist, so a codex zooid \
                          would be refused by the API. Nothing was started; run `codex login`, \
                          or pass --provider claude",
-                        auth.display()
-                    );
+                            auth.display()
+                        );
+                    }
                 }
             }
-        }
-        let routes = self.pinned_routes()?;
-        if let Some(env) = &launch.colony_env {
-            let text = std::fs::read_to_string(env).with_context(|| {
-                format!(
-                    "colony environment {} is unreadable; a zooid without it would write to \
+            let routes = self.pinned_routes()?;
+            if let Some(env) = &launch.colony_env {
+                let text = std::fs::read_to_string(env).with_context(|| {
+                    format!(
+                        "colony environment {} is unreadable; a zooid without it would write to \
                      private collections",
-                    env.display()
-                )
-            })?;
-            let missing = super::missing_routes(&text, &routes);
-            if !missing.is_empty() {
-                bail!(
+                        env.display()
+                    )
+                })?;
+                let missing = super::missing_routes(&text, &routes);
+                if !missing.is_empty() {
+                    bail!(
                     "this launch resolved no route for {}, which {} names: it would record the \
                      run, and pin the zooid, to signer-private collections nobody else reads. \
                      Run it from a shell that has the colony routes (set -a; . {}; set +a).",
@@ -4263,727 +4317,741 @@ impl Spawn {
                     env.display(),
                     env.display()
                 );
-            }
-        }
-        let pile = std::fs::canonicalize(self.storage.path())
-            .with_context(|| format!("pile {}", self.storage.path().display()))?;
-        // The key the launch itself signs with: resolved beside the pile as
-        // given, as its Storage resolves it, never beside the pile's
-        // canonical path. On sky the home pile is a symlink into
-        // custody/, whose adjacent key the colony does not admit; deriving
-        // the key from the canonical pile wrote that one into the script,
-        // and the zooid's settlement failed hours after it had run (1 Dec).
-        let key = crate::storage::signer_path(self.storage.path(), self.storage.key_path());
-        let key = std::fs::canonicalize(&key).with_context(|| format!("key {}", key.display()))?;
-        // Before anything is written: a run whose settlement cannot record
-        // its end, or message its spawner, must not start.
-        self.require_settlement_signer(&key)?;
-
-        // Held until the run record is published (or the failed launch has
-        // retired the persona), so a replayed settlement of an earlier run
-        // either sees this run or waits for it.
-        let _zooid_lock = self.zooid_lock(&name)?;
-        // The name, decided again now that it is held: another brief's zooid
-        // may have taken a new name, under this lock, while this one waited.
-        let held = self.naming(spawn, brief_handle, spawner, zooid.name.as_deref())?;
-        if held.name != name {
-            bail!(
-                "{name} was this zooid's name when the launch began, and is {} now that its \
-                 lock is held; nothing was started. Launch it again",
-                held.name
-            );
-        }
-        // Its brief, decided again too: one recorded while this launch
-        // waited is the brief its next run starts from.
-        self.require_current_brief(spawn, &name, brief_handle)?;
-        // Spawning is declaring (JP, 29 Nov): the zooid exists, then says
-        // where it lives, then a context starts. The zooid's own facts go
-        // first so its declaration is never about a zooid nobody can name,
-        // and the declaration stands even if the start below fails.
-        let (declaring, placement) = match &zooid.declare {
-            Some(wish) => {
-                wrote = true;
-                self.publish(spawn_fragment.clone())?;
-                let (place, host_label) =
-                    self.resolve_place(super::declaration::PlaceWish::Here)?;
-                let declared = self.declare_zooid(spawn, place, host_label, wish, spawner)?;
-                let placement = (declared.declaration, wish.launch.scheduled);
-                (Some(declared), Some(placement))
-            }
-            None => (None, self.standing_here(spawn)?),
-        };
-        let realises = placement.map(|(id, _)| id);
-        let scheduled = placement.is_some_and(|(_, scheduled)| scheduled);
-        if let Some(expected) = zooid.realising {
-            if realises != Some(expected) {
-                let standing = self.standing_heads(spawn)?;
-                return Err(anyhow!(super::declaration::Refused(
-                    super::Refusal::Changed { expected, standing }
-                )));
-            }
-            if zooid.first_only {
-                if let Some(run) = self.realised_by(spawn, expected)? {
-                    return Err(anyhow!(super::declaration::Refused(
-                        super::Refusal::AlreadyRealised { run }
-                    )));
                 }
             }
-        }
-        if scheduled && !matches!(provider, Provider::Codex | Provider::Claude) {
-            bail!(
-                "scheduled runs require claude or codex; resolved {}",
-                provider.name()
-            );
-        }
-        if let Some(occurrence) = zooid.occurrence {
-            // Again under the lock: a realiser that read the occurrence
-            // pending may have waited here while another started it.
-            let found = self
-                .occurrences(spawn)?
-                .into_iter()
-                .find(|o| o.id == occurrence)
-                .ok_or_else(|| anyhow!("occurrence {occurrence:x} is not {name}'s"))?;
-            // The zooid still lives here (a move or a rest while this launch
-            // waited refuses), and the turn is still this host's to run.
-            if realises.is_none() {
-                return Err(anyhow!(super::declaration::Refused(
-                    super::Refusal::NotPlacedHere("no one declaration places it here".to_owned())
-                )));
+            let pile = std::fs::canonicalize(self.storage.path())
+                .with_context(|| format!("pile {}", self.storage.path().display()))?;
+            // The key the launch itself signs with: resolved beside the pile as
+            // given, as its Storage resolves it, never beside the pile's
+            // canonical path. On sky the home pile is a symlink into
+            // custody/, whose adjacent key the colony does not admit; deriving
+            // the key from the canonical pile wrote that one into the script,
+            // and the zooid's settlement failed hours after it had run (1 Dec).
+            let key = crate::storage::signer_path(self.storage.path(), self.storage.key_path());
+            let key =
+                std::fs::canonicalize(&key).with_context(|| format!("key {}", key.display()))?;
+            // Before anything is written: a run whose settlement cannot record
+            // its end, or message its spawner, must not start.
+            self.require_settlement_signer(&key)?;
+
+            // Held until the run record is published (or the failed launch has
+            // retired the persona), so a replayed settlement of an earlier run
+            // either sees this run or waits for it.
+            let _zooid_lock = self.zooid_lock(&name)?;
+            // The name, decided again now that it is held: another brief's zooid
+            // may have taken a new name, under this lock, while this one waited.
+            let held = self.naming(spawn, brief_handle, spawner, zooid.name.as_deref())?;
+            if held.name != name {
+                bail!(
+                    "{name} was this zooid's name when the launch began, and is {} now that its \
+                 lock is held; nothing was started. Launch it again",
+                    held.name
+                );
             }
-            if let Some(refusal) =
-                super::declaration::occurrence_refusal(&found, self.local_host()?)
-            {
-                return Err(anyhow!(super::declaration::Refused(refusal)));
+            // Its brief, decided again too: one recorded while this launch
+            // waited is the brief its next run starts from.
+            self.require_current_brief(spawn, &name, brief_handle)?;
+            // Spawning is declaring (JP, 29 Nov): the zooid exists, then says
+            // where it lives, then a context starts. The zooid's own facts go
+            // first so its declaration is never about a zooid nobody can name,
+            // and the declaration stands even if the start below fails.
+            let (declaring, placement) = match &zooid.declare {
+                Some(wish) => {
+                    wrote = true;
+                    self.publish(spawn_fragment.clone())?;
+                    let (place, host_label) =
+                        self.resolve_place(super::declaration::PlaceWish::Here)?;
+                    let declared = self.declare_zooid(spawn, place, host_label, wish, spawner)?;
+                    let placement = (declared.declaration, wish.launch.scheduled);
+                    (Some(declared), Some(placement))
+                }
+                None => (None, self.standing_here(spawn)?),
+            };
+            let realises = placement.map(|(id, _)| id);
+            let scheduled = placement.is_some_and(|(_, scheduled)| scheduled);
+            if let Some(expected) = zooid.realising {
+                if realises != Some(expected) {
+                    let standing = self.standing_heads(spawn)?;
+                    return Err(anyhow!(super::declaration::Refused(
+                        super::Refusal::Changed { expected, standing }
+                    )));
+                }
+                if zooid.first_only {
+                    if let Some(run) = self.realised_by(spawn, expected)? {
+                        return Err(anyhow!(super::declaration::Refused(
+                            super::Refusal::AlreadyRealised { run }
+                        )));
+                    }
+                }
             }
-        }
-        // A run a node parents runs until that node finishes it, and no
-        // unit says so: while one has no end, nothing else of its zooid
-        // starts, whichever configuration launches.
-        if let Some(open) = self.unfinished_parented(Some(spawn))?.first() {
-            bail!(
+            if scheduled && !matches!(provider, Provider::Codex | Provider::Claude) {
+                bail!(
+                    "scheduled runs require claude or codex; resolved {}",
+                    provider.name()
+                );
+            }
+            if let Some(occurrence) = zooid.occurrence {
+                // Again under the lock: a realiser that read the occurrence
+                // pending may have waited here while another started it.
+                let found = self
+                    .occurrences(spawn)?
+                    .into_iter()
+                    .find(|o| o.id == occurrence)
+                    .ok_or_else(|| anyhow!("occurrence {occurrence:x} is not {name}'s"))?;
+                // The zooid still lives here (a move or a rest while this launch
+                // waited refuses), and the turn is still this host's to run.
+                if realises.is_none() {
+                    return Err(anyhow!(super::declaration::Refused(
+                        super::Refusal::NotPlacedHere(
+                            "no one declaration places it here".to_owned()
+                        )
+                    )));
+                }
+                if let Some(refusal) =
+                    super::declaration::occurrence_refusal(&found, self.local_host()?)
+                {
+                    return Err(anyhow!(super::declaration::Refused(refusal)));
+                }
+            }
+            // A run a node parents runs until that node finishes it, and no
+            // unit says so: while one has no end, nothing else of its zooid
+            // starts, whichever configuration launches.
+            if let Some(open) = self.unfinished_parented(Some(spawn))?.first() {
+                bail!(
                 "{name} is running: its run {:x} is parented by a node and has no recorded end. \
                  Its next context starts once that node has finished it.",
                 open.run
             );
-        }
-        // Whether this launch made the persona live: only then does a launch
-        // that never started retire it again. A launch adopts a live one: no
-        // kind of zooid is special (JP, 29 Nov), so every persona outlives
-        // its runs until the zooid rests.
-        let mut revived = true;
-        let persona = match relations.person_state(&name)? {
-            Some(state) if !state.retired => {
-                // A persona is live between its contexts: what must not happen
-                // twice is the unit.
-                match self.launcher.state(&unit) {
-                    Ok(unit_state) if !is_running(&unit_state) => {
-                        revived = false;
-                        state.person
-                    }
-                    Ok(unit_state) => bail!(
+            }
+            // Whether this launch made the persona live: only then does a launch
+            // that never started retire it again. A launch adopts a live one: no
+            // kind of zooid is special (JP, 29 Nov), so every persona outlives
+            // its runs until the zooid rests.
+            let mut revived = true;
+            let persona = match relations.person_state(&name)? {
+                Some(state) if !state.retired => {
+                    // A persona is live between its contexts: what must not happen
+                    // twice is the unit.
+                    match self.launcher.state(&unit) {
+                        Ok(unit_state) if !is_running(&unit_state) => {
+                            revived = false;
+                            state.person
+                        }
+                        Ok(unit_state) => bail!(
                         "{name} is running: unit {unit} is {unit_state}. Its next context starts \
                          once this one has ended and settled."
                     ),
-                    Err(error) => bail!(
+                        Err(error) => bail!(
                         "whether {name}'s unit {unit} runs is unknown ({error:#}); nothing was \
                          started"
                     ),
-                }
-            }
-            Some(state) => {
-                // `Relations::unretire` loads its strict Rank9 view before
-                // `RelationsStorage::update` commits; an `IncompleteAttachedRead`
-                // from it is strictly pre-write, while any error after it
-                // returns `Ok` occurs post-write.
-                relations.unretire(&name)?;
-                wrote = true;
-                state.person
-            }
-            None => {
-                wrote = true;
-                relations
-                    .add(
-                        ProfileInput {
-                            label: name.clone(),
-                            affinities: vec!["zooid".to_owned()],
-                            note: Some(format!(
-                                "Zooid spawned from brief {}.",
-                                super::handle_text(brief_handle)
-                            )),
-                            ..Default::default()
-                        },
-                        None,
-                        &[],
-                    )?
-                    .person
-            }
-        };
-
-        let mut started = false;
-        let launched = (|| -> Result<Launched> {
-            let about = brief.about.as_str();
-            // With no semantic score available, both Memory and Knowledge can still
-            // use the brief lexically. A failed device allocation can panic.
-            let lexical = || WakeTint {
-                about: about.to_owned(),
-                scores: None,
-                ..Default::default()
-            };
-            let (mut tint, lexical_fallback) = if about.trim().is_empty() {
-                (lexical(), None)
-            } else {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.renderer.tint(&self.storage, about)
-                })) {
-                    Ok(Ok(tint)) => {
-                        let reason = (!tint.has_memory_scores()
-                            && tint.knowledge_contents.is_none()
-                            && !tint.diagnostics.is_empty())
-                        .then(|| tint.diagnostics.join(", "));
-                        (tint, reason)
                     }
-                    Ok(Err(error)) => (lexical(), Some(format!("{error:#}"))),
-                    Err(panic) => (
-                        lexical(),
-                        Some(format!("tint panicked: {}", panic_text(&*panic))),
-                    ),
+                }
+                Some(state) => {
+                    // `Relations::unretire` loads its strict Rank9 view before
+                    // `RelationsStorage::update` commits; an `IncompleteAttachedRead`
+                    // from it is strictly pre-write, while any error after it
+                    // returns `Ok` occurs post-write.
+                    relations.unretire(&name)?;
+                    wrote = true;
+                    state.person
+                }
+                None => {
+                    wrote = true;
+                    relations
+                        .add(
+                            ProfileInput {
+                                label: name.clone(),
+                                affinities: vec!["zooid".to_owned()],
+                                note: Some(format!(
+                                    "Zooid spawned from brief {}.",
+                                    super::handle_text(brief_handle)
+                                )),
+                                ..Default::default()
+                            },
+                            None,
+                            &[],
+                        )?
+                        .person
                 }
             };
-            tint.keep_standing_beliefs = true;
-            let tint = (!about.trim().is_empty()).then_some(&tint);
-            // Which context this launch starts or continues ([`LocalContext`]).
-            let context = match &self.launch.local {
-                Some(template) if provider == Provider::Local && names_resume(template) => {
-                    self.local_context(&name, zooid.previous_context)?
-                }
-                _ => LocalContext {
-                    starts_after: zooid.previous_context,
-                    next_context: zooid.previous_context.is_some(),
-                    ..LocalContext::default()
-                },
-            };
-            // A next context's wake prefers its own writing, for the whole context.
-            let returning = if !context.next_context && zooid.realising.is_some() {
-                self.observe(|facts, _| {
-                    Ok(exists!(pattern!(facts, [{ _?prior @
-                        metadata::tag: KIND_RUN, attrs::of: spawn, attrs::persona: persona,
-                        metadata::finished_at: _?end,
-                    }])))
-                })?
-            } else {
-                false
-            };
-            let preferred_author = (context.next_context || returning).then_some(persona);
-            // A scheduled context exits after its reply. Ordinary Claude and agy
-            // runs receive news between turns, as does Codex under a node.
-            // Standalone Codex uses its single-turn exec path.
-            let fed = !scheduled
-                && (matches!(provider, Provider::Agy | Provider::Claude)
-                    || (provider == Provider::Codex && launch.parent_owned));
-            // A fed Claude's feeder is told whose events it writes, and
-            // where its context ends.
-            let feed_args = if provider == Provider::Codex {
-                vec![
-                    "--provider".into(),
-                    "codex".into(),
-                    "--context-percent".into(),
-                    super::codex_feed::DEFAULT_CONTEXT_PERCENT.to_string(),
-                ]
-            } else if provider == Provider::Claude {
-                vec![
-                    "--provider".to_owned(),
-                    Provider::Claude.name().to_owned(),
-                    "--context-percent".to_owned(),
-                    launch.claude_context_percent.to_string(),
-                ]
-            } else {
-                Vec::new()
-            };
-            // Every agy run reads its wake by tools: agy cuts one user event
-            // and non-fed agy takes its prompt as one `--print=` argument
-            // (under Linux's per-arg limit), whereas a whole wake is several
-            // times larger.
-            let wake_by_files = provider == Provider::Agy;
-            // A next context is told its predecessor: which run, where its
-            // conversation is archived, how to read what of it has not
-            // become memories or knowledge, when it lived, and where its
-            // journal stopped. A local predecessor lived in Drive, whose
-            // history is the zooid's own (`zooid/<name>`), so it is also
-            // named by the node it ended at, which this context's archiving
-            // does not move.
-            let previous = match context.starts_after {
-                Some(previous) => Some(self.previous_context(
-                    &name,
-                    previous,
-                    context.predecessor_end,
-                    zooid.provider_switch.clone(),
-                )?),
-                None => None,
-            };
-            let preamble_for = |by_files| {
-                if scheduled {
-                    super::scheduled_preamble(&name, spawner_label, by_files, previous.as_ref())
-                } else {
-                    super::preamble(
-                        &name,
-                        spawner_label,
-                        provider == Provider::Local,
-                        fed,
-                        by_files,
-                        previous.as_ref(),
-                    )
-                }
-            };
-            let preamble = preamble_for(wake_by_files);
-            let assemble = |wake: &str| super::assemble_prompt(wake, &preamble, &brief.text);
-            // A local executor reads its own wake: its first input is the rest.
-            let first_input = (provider == Provider::Local)
-                .then(|| super::assemble_brief(&preamble, &brief.text));
-            let (wake, prompt, cover) = self.size_cover(
-                provider,
-                model.as_deref(),
-                tint,
-                preferred_author,
-                cover_wish,
-                &assemble,
-            )?;
-            let resumes = context.resumes;
-            // An agy zooid continues its own conversation until agy
-            // summarises it or reports it full; a context that ended, or
-            // none, starts fresh into the cover.
-            let agy_resume = match provider {
-                Provider::Agy => self.agy_resume(spawn, &workdir_text, &agy_home),
-                _ => AgyResume::default(),
-            };
-            // A continued conversation is not fed the cover: the run records
-            // none, so nothing claims it received one.
-            let (prompt, cover) = match &agy_resume.conversation {
-                Some(conversation) => (
-                    super::agy_resume_prompt(&name, spawner_label, conversation, previous.as_ref()),
-                    None,
-                ),
-                None => (prompt, cover),
-            };
-            // A fresh context that reads its wake by tools is first given who it
-            // is, its brief and the wake's parts. The run records that first
-            // input as its prompt, exactly as it was given, and the wake the
-            // parts hold beside it.
-            //
-            // Claude's stream-json reader cut a large line at 65,381 characters.
-            // Both Codex exec and app-server limit the first input to
-            // 1,048,576 characters. Keep it inline whenever it fits:
-            // a tool result may be clipped in context.
-            let wake_by_files = wake_by_files
-                || (!wake.is_empty()
-                    && match provider {
-                        Provider::Codex => prompt.chars().count() > 1_048_576,
-                        Provider::Claude => prompt.len() > 32_768,
-                        _ => false,
-                    });
-            let preamble = if wake_by_files && provider != Provider::Agy {
-                preamble_for(true)
-            } else {
-                preamble
-            };
-            let wake_dir = launch.wake_dir(&name);
-            let (agent_input, wake_parts) =
-                if wake_by_files && agy_resume.conversation.is_none() && !wake.is_empty() {
-                    let parts = super::wake_files::files(&wake_dir, &wake);
-                    let reading = super::wake_files::reading(&parts, provider);
-                    let input = super::wake_files::first_input(&preamble, &brief.text, &reading);
-                    (input, parts)
-                } else {
-                    (prompt.clone(), Vec::new())
+
+            let mut started = false;
+            let launched = (|| -> Result<Launched> {
+                let about = brief.about.as_str();
+                // With no semantic score available, both Memory and Knowledge can still
+                // use the brief lexically. A failed device allocation can panic.
+                let lexical = || WakeTint {
+                    about: about.to_owned(),
+                    scores: None,
+                    ..Default::default()
                 };
-            if provider == Provider::Agy {
-                if agent_input.len() > super::wake_files::EVENT_BYTES {
-                    bail!(
-                        "{name}'s first input, who it is, the brief and how to read the \
+                let (mut tint, lexical_fallback) = if about.trim().is_empty() {
+                    (lexical(), None)
+                } else {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.renderer.tint(&self.storage, about)
+                    })) {
+                        Ok(Ok(tint)) => {
+                            let reason = (!tint.has_memory_scores()
+                                && tint.knowledge_contents.is_none()
+                                && !tint.diagnostics.is_empty())
+                            .then(|| tint.diagnostics.join(", "));
+                            (tint, reason)
+                        }
+                        Ok(Err(error)) => (lexical(), Some(format!("{error:#}"))),
+                        Err(panic) => (
+                            lexical(),
+                            Some(format!("tint panicked: {}", panic_text(&*panic))),
+                        ),
+                    }
+                };
+                tint.keep_standing_beliefs = true;
+                let tint = (!about.trim().is_empty()).then_some(&tint);
+                // Which context this launch starts or continues ([`LocalContext`]).
+                let context = match &self.launch.local {
+                    Some(template) if provider == Provider::Local && names_resume(template) => {
+                        self.local_context(&name, zooid.previous_context)?
+                    }
+                    _ => LocalContext {
+                        starts_after: zooid.previous_context,
+                        next_context: zooid.previous_context.is_some(),
+                        ..LocalContext::default()
+                    },
+                };
+                // A next context's wake prefers its own writing, for the whole context.
+                let returning = if !context.next_context && zooid.realising.is_some() {
+                    self.observe(|facts, _| {
+                        Ok(exists!(pattern!(facts, [{ _?prior @
+                            metadata::tag: KIND_RUN, attrs::of: spawn, attrs::persona: persona,
+                            metadata::finished_at: _?end,
+                        }])))
+                    })?
+                } else {
+                    false
+                };
+                let preferred_author = (context.next_context || returning).then_some(persona);
+                // A scheduled context exits after its reply. Ordinary Claude and agy
+                // runs receive news between turns, as does Codex under a node.
+                // Standalone Codex uses its single-turn exec path.
+                let fed = !scheduled
+                    && (matches!(provider, Provider::Agy | Provider::Claude)
+                        || (provider == Provider::Codex && launch.parent_owned));
+                // A fed Claude's feeder is told whose events it writes, and
+                // where its context ends.
+                let feed_args = if provider == Provider::Codex {
+                    vec![
+                        "--provider".into(),
+                        "codex".into(),
+                        "--context-percent".into(),
+                        super::codex_feed::DEFAULT_CONTEXT_PERCENT.to_string(),
+                    ]
+                } else if provider == Provider::Claude {
+                    vec![
+                        "--provider".to_owned(),
+                        Provider::Claude.name().to_owned(),
+                        "--context-percent".to_owned(),
+                        launch.claude_context_percent.to_string(),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                // Every agy run reads its wake by tools: agy cuts one user event
+                // and non-fed agy takes its prompt as one `--print=` argument
+                // (under Linux's per-arg limit), whereas a whole wake is several
+                // times larger.
+                let wake_by_files = provider == Provider::Agy;
+                // A next context is told its predecessor: which run, where its
+                // conversation is archived, how to read what of it has not
+                // become memories or knowledge, when it lived, and where its
+                // journal stopped. A local predecessor lived in Drive, whose
+                // history is the zooid's own (`zooid/<name>`), so it is also
+                // named by the node it ended at, which this context's archiving
+                // does not move.
+                let previous = match context.starts_after {
+                    Some(previous) => Some(self.previous_context(
+                        &name,
+                        previous,
+                        context.predecessor_end,
+                        zooid.provider_switch.clone(),
+                    )?),
+                    None => None,
+                };
+                let preamble_for = |by_files| {
+                    if scheduled {
+                        super::scheduled_preamble(&name, spawner_label, by_files, previous.as_ref())
+                    } else {
+                        super::preamble(
+                            &name,
+                            spawner_label,
+                            provider == Provider::Local,
+                            fed,
+                            by_files,
+                            previous.as_ref(),
+                        )
+                    }
+                };
+                let preamble = preamble_for(wake_by_files);
+                let assemble = |wake: &str| super::assemble_prompt(wake, &preamble, &brief.text);
+                // A local executor reads its own wake: its first input is the rest.
+                let first_input = (provider == Provider::Local)
+                    .then(|| super::assemble_brief(&preamble, &brief.text));
+                let (wake, prompt, cover) = self.size_cover(
+                    provider,
+                    model.as_deref(),
+                    tint,
+                    preferred_author,
+                    cover_wish,
+                    &assemble,
+                )?;
+                let resumes = context.resumes;
+                // An agy zooid continues its own conversation until agy
+                // summarises it or reports it full; a context that ended, or
+                // none, starts fresh into the cover.
+                let agy_resume = match provider {
+                    Provider::Agy => self.agy_resume(spawn, &workdir_text, &agy_home),
+                    _ => AgyResume::default(),
+                };
+                // A continued conversation is not fed the cover: the run records
+                // none, so nothing claims it received one.
+                let (prompt, cover) = match &agy_resume.conversation {
+                    Some(conversation) => (
+                        super::agy_resume_prompt(
+                            &name,
+                            spawner_label,
+                            conversation,
+                            previous.as_ref(),
+                        ),
+                        None,
+                    ),
+                    None => (prompt, cover),
+                };
+                // A fresh context that reads its wake by tools is first given who it
+                // is, its brief and the wake's parts. The run records that first
+                // input as its prompt, exactly as it was given, and the wake the
+                // parts hold beside it.
+                //
+                // Claude's stream-json reader cut a large line at 65,381 characters.
+                // Both Codex exec and app-server limit the first input to
+                // 1,048,576 characters. Keep it inline whenever it fits:
+                // a tool result may be clipped in context.
+                let wake_by_files = wake_by_files
+                    || (!wake.is_empty()
+                        && match provider {
+                            Provider::Codex => prompt.chars().count() > 1_048_576,
+                            Provider::Claude => prompt.len() > 32_768,
+                            _ => false,
+                        });
+                let preamble = if wake_by_files && provider != Provider::Agy {
+                    preamble_for(true)
+                } else {
+                    preamble
+                };
+                let wake_dir = launch.wake_dir(&name);
+                let (agent_input, wake_parts) =
+                    if wake_by_files && agy_resume.conversation.is_none() && !wake.is_empty() {
+                        let parts = super::wake_files::files(&wake_dir, &wake);
+                        let reading = super::wake_files::reading(&parts, provider);
+                        let input =
+                            super::wake_files::first_input(&preamble, &brief.text, &reading);
+                        (input, parts)
+                    } else {
+                        (prompt.clone(), Vec::new())
+                    };
+                if provider == Provider::Agy {
+                    if agent_input.len() > super::wake_files::EVENT_BYTES {
+                        bail!(
+                            "{name}'s first input, who it is, the brief and how to read the \
                          wake, is {} bytes, more than the {} one user event is given: \
                          nothing was started. A shorter brief fits",
-                        agent_input.len(),
-                        super::wake_files::EVENT_BYTES
-                    );
-                }
-                if !fed && agent_input.contains('\0') {
-                    bail!(
-                        "{name}'s first input contains a NUL byte, which cannot be passed \
+                            agent_input.len(),
+                            super::wake_files::EVENT_BYTES
+                        );
+                    }
+                    if !fed && agent_input.contains('\0') {
+                        bail!(
+                            "{name}'s first input contains a NUL byte, which cannot be passed \
                          as an agy --print argument: nothing was started"
-                    );
-                }
-            }
-            let provider_reason = match provider {
-                Provider::Agy => format!("{provider_reason}; {}", agy_resume.reason),
-                _ => provider_reason.clone(),
-            };
-            // A zooid that goes on starts a fresh context only once its
-            // previous context is archived: what it lived is in the archive
-            // before a new context forgets it. It goes on when its persona is
-            // live (adopted by this launch), and always when this is a next
-            // context, whose first input names the predecessor's tail to read:
-            // that tail must be archived even if the persona was revived. One
-            // woken from rest by hand (a retired persona revived, no
-            // predecessor named) starts fresh. No kind of zooid plays a part.
-            if (!revived || zooid.previous_context.is_some()) && agy_resume.conversation.is_none() {
-                match self.previous_context_archived(persona) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(why)) => bail!("{name}'s next context was not started: {why}"),
-                    Err(error) => {
-                        return Err(super::declaration::attest_prewrite_incomplete(
-                            error,
-                            wrote,
-                            "checking whether its previous context is archived",
-                        )
-                        .context(format!("{name}'s next context was not started")));
+                        );
                     }
                 }
-            }
-            wrote = true;
-            let (run_fragment, run) = super::run_fragment(&RunFacts {
-                spawn,
-                started_at: crate::clock::point_now()?,
-                persona,
-                spawner,
-                unit: recorded_unit.clone(),
-                workdir: workdir_text.clone(),
-                effort: effort.to_owned(),
-                prompt: agent_input.clone(),
-                wake: (!wake_parts.is_empty()).then(|| wake.clone()),
-                provider: provider.name().to_owned(),
-                provider_reason: provider_reason.clone(),
-                account: account.clone(),
-                model: model.clone(),
-                model_unset: model_unset.clone(),
-                untinted: None,
-                resumes,
-                cover: cover.clone(),
-                resident: zooid.resident,
-                previous_context: context.starts_after,
-            });
-            let claude_session = (provider == Provider::Claude).then(|| claude_session_for(run));
-            let codex_home = if provider == Provider::Codex {
-                let home = hosted::codex_home(&launch.state_dir, &name, run);
-                super::require_unit_safe("codex home", &home.display().to_string())?;
-                home
-            } else {
-                PathBuf::new()
-            };
-            let text = |path: &Path| path.display().to_string();
-            let vibe_home = if provider == Provider::Mistral {
-                std::fs::create_dir_all(&launch.state_dir)?;
-                let state = std::fs::canonicalize(&launch.state_dir)?;
-                let home = state.join(format!("{name}.{run:x}.vibe"));
-                let path = home.to_str().context("Vibe home is not UTF-8")?;
-                super::require_unit_safe("vibe home", path)?;
-                home
-            } else {
-                PathBuf::new()
-            };
-            let vibe_out = vibe_home.join("output");
-            let usage_path = (provider == Provider::Mistral).then(|| vibe_out.join("export.json"));
-            let mut agent = self.agent(
-                provider,
-                effort,
-                &RunFiles {
-                    name: name.clone(),
-                    workdir: workdir.clone(),
-                    script: script_path.clone(),
-                    prompt: prompt_path.clone(),
-                    report: report_path.clone(),
-                    mcp_config: mcp_config.clone(),
-                    settings: settings.clone(),
-                    codex_home: codex_home.clone(),
-                    vibe_home: vibe_home.clone(),
-                    vibe_out: vibe_out.clone(),
-                    agy_home: agy_home.clone(),
-                    agy_conversation: agy_resume.conversation.clone(),
-                    resume: resumes,
-                    brief: brief_path.clone(),
-                    spawner: spawner_label.to_owned(),
-                    fed,
-                    claude_session: claude_session.clone(),
-                },
-            )?;
-            if let Some(input) = &first_input {
-                // Local executors read their own wake. Bind the hosted cue to
-                // the exact file and its text, including on a resumed run.
-                let handle = super::handle_text(super::text_handle(input));
-                let scope = if let Some(workspace) = self.storage.selected_workspace() {
-                    Some(serde_json::Value::String(format!("{:x}", workspace.id)))
-                } else {
-                    self.storage.collection_routes().map(|routes| {
-                        let descriptors = routes
-                            .iter()
-                            .map(|(role, root)| {
-                                (
-                                    format!("{role:x}"),
-                                    serde_json::Value::String(hex::encode(root.raw)),
-                                )
-                            })
-                            .collect();
-                        serde_json::Value::Object(descriptors)
-                    })
+                let provider_reason = match provider {
+                    Provider::Agy => format!("{provider_reason}; {}", agy_resume.reason),
+                    _ => provider_reason.clone(),
                 };
-                agent.env.push((
-                    "SPAWN_BRIEF_TOPIC".to_owned(),
-                    serde_json::to_string(&(&brief_path, handle, about, scope))?,
-                ));
-                // Whose writing the executor's own wake prefers, the same
-                // author this launch's wake was rendered with.
-                if let Some(author) = preferred_author {
-                    agent
-                        .env
-                        .push(("SPAWN_PREFERRED_AUTHOR".to_owned(), format!("{author:x}")));
-                }
-                // The journal budget the run records, so what the executor's
-                // wake selection is given is what the run says it was sized at.
-                if let Some(cover) = &cover {
-                    agent.env.push((
-                        "SPAWN_MEMORY_CHARS".to_owned(),
-                        cover.memory_budget.to_string(),
-                    ));
-                }
-            }
-            let (hosted_mcp_parts, hosted_mcp_extra_parts) = match &launch.hosted_mcp {
-                Some(hosted) => {
-                    let cred = hosted.credential_path(&name, run);
-                    let cred_text = text(&cred);
-                    super::require_shell_path("hosted MCP credential", &cred_text)?;
-                    let mut extra = Vec::with_capacity(hosted.extra_servers.len());
-                    for server in &hosted.extra_servers {
-                        let extra_cred = hosted.server_credential_path(&name, run, server);
-                        let extra_cred_text = text(&extra_cred);
-                        super::require_shell_path("hosted MCP credential", &extra_cred_text)?;
-                        extra.push((server.clone(), extra_cred_text));
+                // A zooid that goes on starts a fresh context only once its
+                // previous context is archived: what it lived is in the archive
+                // before a new context forgets it. It goes on when its persona is
+                // live (adopted by this launch), and always when this is a next
+                // context, whose first input names the predecessor's tail to read:
+                // that tail must be archived even if the persona was revived. One
+                // woken from rest by hand (a retired persona revived, no
+                // predecessor named) starts fresh. No kind of zooid plays a part.
+                if (!revived || zooid.previous_context.is_some())
+                    && agy_resume.conversation.is_none()
+                {
+                    match self.previous_context_archived(persona) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(why)) => bail!("{name}'s next context was not started: {why}"),
+                        Err(error) => {
+                            return Err(super::declaration::attest_prewrite_incomplete(
+                                error,
+                                wrote,
+                                "checking whether its previous context is archived",
+                            )
+                            .context(format!("{name}'s next context was not started")));
+                        }
                     }
-                    (
-                        Some((text(&hosted.program), cred_text, hosted.url.clone())),
-                        extra,
-                    )
                 }
-                None => (None, Vec::new()),
-            };
-            let hosted_mcp_extra_refs: Vec<(&str, &str)> = hosted_mcp_extra_parts
-                .iter()
-                .map(|(server, cred)| (server.as_str(), cred.as_str()))
-                .collect();
-            let extra_server_names: Vec<&str> = hosted_mcp_extra_parts
-                .iter()
-                .map(|(server, _)| server.as_str())
-                .collect();
-            let script = super::unit_script(&ScriptFacts {
-                name: &name,
-                run,
-                pile: &text(&pile),
-                key: &text(&key),
-                path: &launch.path,
-                next_path: &launch.next_context_path(),
-                colony_env: launch.colony_env.as_deref().map(text).as_deref(),
-                routes: &routes,
-                agent: &agent.argv,
-                agent_env: &agent.env,
-                agent_secrets: &agent.secrets,
-                secrets: &launch.secrets,
-                usage: usage_path.as_deref().map(text).as_deref(),
-                stdout_is_report: agent.stdout_is_report,
-                prompt: &text(&prompt_path),
-                report: &text(&report_path),
-                log: &text(&log_path),
-                spawn: &launch.spawn,
-                spawn_args: &launch.spawn_args,
-                faculties: &text(&faculties),
-                home: (provider == Provider::Agy)
-                    .then(|| text(&launch.real_home))
-                    .as_deref(),
-                feed: fed,
-                feed_args: &feed_args,
-                parent_input: launch.parent_owned,
-                prompt_arg: (provider == Provider::Agy && !fed).then_some("--print="),
-                hosted_mcp: hosted_mcp_parts
-                    .as_ref()
-                    .map(|(p, c, u)| (p.as_str(), c.as_str(), u.as_str())),
-                hosted_mcp_extra: &hosted_mcp_extra_refs,
-            });
-            std::fs::create_dir_all(&launch.state_dir)
-                .with_context(|| format!("create {}", launch.state_dir.display()))?;
-            match provider {
-                Provider::Codex => codex_home_for_run(
-                    &codex_home,
-                    launch.codex_auth.first().map(PathBuf::as_path),
-                    &codex_mcp_config_with_servers(&script_path, &extra_server_names),
-                )?,
-                Provider::Mistral => vibe_home_for_run(
-                    &vibe_home,
-                    &vibe_config_with_servers(
-                        &script_path,
-                        &launch.mistral_model,
-                        vibe_thinking(effort),
-                        &extra_server_names,
-                    ),
-                )?,
-                Provider::Claude => {
-                    std::fs::write(
-                        &mcp_config,
-                        claude_mcp_config_with_servers(&script_path, &extra_server_names),
-                    )
-                    .with_context(|| format!("write {}", mcp_config.display()))?;
-                    // News for fed runs arrives through the feeder. A scheduled
-                    // turn also needs no inbox hooks.
-                    std::fs::write(&settings, "{}\n")
-                        .with_context(|| format!("write {}", settings.display()))?;
-                }
-                Provider::Agy => {
-                    super::agy::prepare_home(
-                        &agy_home,
-                        &launch.real_home,
-                        launch.agy_token.as_deref(),
-                        &super::agy::mcp_config_with_servers(&script_path, &extra_server_names),
-                        // The hooks judge only this context's part of a
-                        // continued conversation: a summary before it began
-                        // must not end it at once.
-                        &super::agy::hooks_config(
-                            &script_path,
-                            fed,
-                            agy_resume
-                                .conversation
-                                .as_ref()
-                                .and(agy_resume.start)
-                                .unwrap_or(0),
-                        ),
-                    )?;
-                    std::fs::write(&settings, super::agy::settings(&workdir))
-                        .with_context(|| format!("write {}", settings.display()))?;
-                }
-                // The executor's own configuration is the host's.
-                Provider::Local => {}
-                Provider::Auto => bail!("{} reached the launch unresolved", provider.name()),
-            }
-            if !wake_parts.is_empty() {
-                super::wake_files::write(&wake_dir, &wake_parts)?;
-            }
-            std::fs::write(&prompt_path, &agent_input)?;
-            if let Some(first_input) = &first_input {
-                std::fs::write(&brief_path, first_input)?;
-            }
-            std::fs::write(&script_path, script)?;
-            match std::fs::remove_file(&report_path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error).context("remove the previous report");
-                }
-                _ => {}
-            }
-            // A node-owned run is committed before any process exists: the
-            // node starts the child once its record is published.
-            let child = if launch.parent_owned {
-                if provider == Provider::Local {
-                    bail!(
-                        "a node does not parent a local run yet: its unit's cgroup delegation \
-                         and runtime limit have no node-owned counterpart. Nothing was started"
-                    );
-                }
-                Some(parent::ChildSpec {
-                    name: name.clone(),
-                    run,
+                wrote = true;
+                let (run_fragment, run) = super::run_fragment(&RunFacts {
+                    spawn,
+                    started_at: crate::clock::point_now()?,
+                    persona,
+                    spawner,
                     unit: recorded_unit.clone(),
-                    program: PathBuf::from("/bin/bash"),
-                    args: vec![text(&script_path)],
-                    workdir: workdir.clone(),
-                    log: log_path.clone(),
-                    fed,
+                    workdir: workdir_text.clone(),
+                    effort: effort.to_owned(),
+                    prompt: agent_input.clone(),
+                    wake: (!wake_parts.is_empty()).then(|| wake.clone()),
+                    provider: provider.name().to_owned(),
+                    provider_reason: provider_reason.clone(),
+                    account: account.clone(),
+                    model: model.clone(),
+                    model_unset: model_unset.clone(),
+                    untinted: None,
+                    resumes,
+                    cover: cover.clone(),
+                    resident: zooid.resident,
+                    previous_context: context.starts_after,
+                });
+                let claude_session =
+                    (provider == Provider::Claude).then(|| claude_session_for(run));
+                let codex_home = if provider == Provider::Codex {
+                    let home = hosted::codex_home(&launch.state_dir, &name, run);
+                    super::require_unit_safe("codex home", &home.display().to_string())?;
+                    home
+                } else {
+                    PathBuf::new()
+                };
+                let text = |path: &Path| path.display().to_string();
+                let vibe_home = if provider == Provider::Mistral {
+                    std::fs::create_dir_all(&launch.state_dir)?;
+                    let state = std::fs::canonicalize(&launch.state_dir)?;
+                    let home = state.join(format!("{name}.{run:x}.vibe"));
+                    let path = home.to_str().context("Vibe home is not UTF-8")?;
+                    super::require_unit_safe("vibe home", path)?;
+                    home
+                } else {
+                    PathBuf::new()
+                };
+                let vibe_out = vibe_home.join("output");
+                let usage_path =
+                    (provider == Provider::Mistral).then(|| vibe_out.join("export.json"));
+                let mut agent = self.agent(
                     provider,
-                    grace: INPUT_CLOSED_GRACE,
-                    memory_max: launch.memory_max.clone(),
-                })
-            } else {
-                self.launcher.start(&UnitSpec {
-                    unit: unit.clone(),
-                    workdir: workdir.clone(),
-                    script: script_path.clone(),
-                    log: log_path.clone(),
-                    memory_max: match (provider, &launch.local_memory_max) {
-                        (Provider::Local, Some(limit)) => limit.clone(),
-                        _ => launch.memory_max.clone(),
+                    effort,
+                    &RunFiles {
+                        name: name.clone(),
+                        workdir: workdir.clone(),
+                        script: script_path.clone(),
+                        prompt: prompt_path.clone(),
+                        report: report_path.clone(),
+                        mcp_config: mcp_config.clone(),
+                        settings: settings.clone(),
+                        codex_home: codex_home.clone(),
+                        vibe_home: vibe_home.clone(),
+                        vibe_out: vibe_out.clone(),
+                        agy_home: agy_home.clone(),
+                        agy_conversation: agy_resume.conversation.clone(),
+                        resume: resumes,
+                        brief: brief_path.clone(),
+                        spawner: spawner_label.to_owned(),
+                        fed,
+                        claude_session: claude_session.clone(),
                     },
-                    runtime_max: (provider == Provider::Local)
-                        .then_some(launch.local_max_runtime)
-                        .flatten(),
-                    interrupt: provider == Provider::Local,
-                })?;
-                started = true;
-                None
-            };
-            let mut record = spawn_fragment;
-            if child.is_some() {
-                let host = self.local_host()?;
-                record += entity! { ExclusiveId::force_ref(&run) @
-                    metadata::tag: TAG_PARENT_OWNED_RUN,
-                    attrs::host: host,
-                };
-            }
-            record += run_fragment;
-            // The brief this run started from: its zooid's brief may change
-            // later, and this run keeps the one it was given.
-            record += entity! { ExclusiveId::force_ref(&run) @ attrs::brief: brief_handle };
-            if provider == Provider::Mistral {
-                let home = record.put::<blobencodings::UTF8String, _>(text(&vibe_home));
-                record += entity! { ExclusiveId::force_ref(&run) @ attrs::vibe_home: home };
-            }
-            if let (Some(conversation), Some(start)) = (&agy_resume.conversation, agy_resume.start)
-            {
-                // A continued conversation is the run's from launch: a later
-                // settlement never has to find it in the home.
-                let locator =
-                    record.put::<blobencodings::UTF8String, _>(format!("session/{conversation}"));
-                record += entity! { ExclusiveId::force_ref(&run) @
-                    crate::schemas::blockdag::source_projection::source_locator: locator,
-                    attrs::archive_start: start,
-                };
-            }
-            if let Some(session) = &claude_session {
-                // Claude's session is the run's from launch, as a continued
-                // agy conversation is: settlement finds its transcript by it.
-                let locator =
-                    record.put::<blobencodings::UTF8String, _>(format!("session/{session}"));
-                record += entity! { ExclusiveId::force_ref(&run) @
-                    crate::schemas::blockdag::source_projection::source_locator: locator,
-                };
-            }
-            if let Some(build) = &launch.own_build {
-                let build = record.put::<blobencodings::UTF8String, _>(build.clone());
-                record += entity! { ExclusiveId::force_ref(&run) @ attrs::launched_by: build };
-            }
-            if let Some(why) = &lexical_fallback {
-                record +=
-                    entity! { ExclusiveId::force_ref(&run) @ attrs::lexical_fallback: why.clone() };
-            }
-            if let Some(end) = context.predecessor_end {
-                record += entity! { ExclusiveId::force_ref(&run) @ attrs::predecessor_end: end };
-            }
-            if let Some((goal, revision)) = &brief.goal {
-                record += super::goal_fragment(spawn, *goal, revision);
-            }
-            if let Some(declaration) = realises {
-                record += super::declaration::realises_fragment(run, declaration);
-            }
-            if let Some(occurrence) = zooid.occurrence {
-                record += super::occurrence::started_fragment(run, occurrence);
-            }
-            match &child {
-                Some(_) => {
-                    self.publish(record).context(
-                        "the node-owned run's record was not published; nothing was started",
-                    )?;
-                    // Committed: from here the run is the node's to finish.
-                    started = true;
+                )?;
+                if let Some(input) = &first_input {
+                    // Local executors read their own wake. Bind the hosted cue to
+                    // the exact file and its text, including on a resumed run.
+                    let handle = super::handle_text(super::text_handle(input));
+                    let scope = if let Some(workspace) = self.storage.selected_workspace() {
+                        Some(serde_json::Value::String(format!("{:x}", workspace.id)))
+                    } else {
+                        self.storage.collection_routes().map(|routes| {
+                            let descriptors = routes
+                                .iter()
+                                .map(|(role, root)| {
+                                    (
+                                        format!("{role:x}"),
+                                        serde_json::Value::String(hex::encode(root.raw)),
+                                    )
+                                })
+                                .collect();
+                            serde_json::Value::Object(descriptors)
+                        })
+                    };
+                    agent.env.push((
+                        "SPAWN_BRIEF_TOPIC".to_owned(),
+                        serde_json::to_string(&(&brief_path, handle, about, scope))?,
+                    ));
+                    // Whose writing the executor's own wake prefers, the same
+                    // author this launch's wake was rendered with.
+                    if let Some(author) = preferred_author {
+                        agent
+                            .env
+                            .push(("SPAWN_PREFERRED_AUTHOR".to_owned(), format!("{author:x}")));
+                    }
+                    // The journal budget the run records, so what the executor's
+                    // wake selection is given is what the run says it was sized at.
+                    if let Some(cover) = &cover {
+                        agent.env.push((
+                            "SPAWN_MEMORY_CHARS".to_owned(),
+                            cover.memory_budget.to_string(),
+                        ));
+                    }
                 }
-                None => self.publish(record).with_context(|| {
-                    format!("{unit} is running, but its spawn record was not published")
-                })?,
-            }
-            let mut warnings = Vec::new();
-            let mut goal_note = None;
-            if let Some((goal, revision)) = &brief.goal {
-                let note = format!(
+                let (hosted_mcp_parts, hosted_mcp_extra_parts) = match &launch.hosted_mcp {
+                    Some(hosted) => {
+                        let cred = hosted.credential_path(&name, run);
+                        let cred_text = text(&cred);
+                        super::require_shell_path("hosted MCP credential", &cred_text)?;
+                        let mut extra = Vec::with_capacity(hosted.extra_servers.len());
+                        for server in &hosted.extra_servers {
+                            let extra_cred = hosted.server_credential_path(&name, run, server);
+                            let extra_cred_text = text(&extra_cred);
+                            super::require_shell_path("hosted MCP credential", &extra_cred_text)?;
+                            extra.push((server.clone(), extra_cred_text));
+                        }
+                        (
+                            Some((text(&hosted.program), cred_text, hosted.url.clone())),
+                            extra,
+                        )
+                    }
+                    None => (None, Vec::new()),
+                };
+                let hosted_mcp_extra_refs: Vec<(&str, &str)> = hosted_mcp_extra_parts
+                    .iter()
+                    .map(|(server, cred)| (server.as_str(), cred.as_str()))
+                    .collect();
+                let extra_server_names: Vec<&str> = hosted_mcp_extra_parts
+                    .iter()
+                    .map(|(server, _)| server.as_str())
+                    .collect();
+                let script = super::unit_script(&ScriptFacts {
+                    name: &name,
+                    run,
+                    pile: &text(&pile),
+                    key: &text(&key),
+                    path: &launch.path,
+                    next_path: &launch.next_context_path(),
+                    colony_env: launch.colony_env.as_deref().map(text).as_deref(),
+                    routes: &routes,
+                    agent: &agent.argv,
+                    agent_env: &agent.env,
+                    agent_secrets: &agent.secrets,
+                    secrets: &launch.secrets,
+                    usage: usage_path.as_deref().map(text).as_deref(),
+                    stdout_is_report: agent.stdout_is_report,
+                    prompt: &text(&prompt_path),
+                    report: &text(&report_path),
+                    log: &text(&log_path),
+                    spawn: &launch.spawn,
+                    spawn_args: &launch.spawn_args,
+                    faculties: &text(&faculties),
+                    home: (provider == Provider::Agy)
+                        .then(|| text(&launch.real_home))
+                        .as_deref(),
+                    feed: fed,
+                    feed_args: &feed_args,
+                    parent_input: launch.parent_owned,
+                    prompt_arg: (provider == Provider::Agy && !fed).then_some("--print="),
+                    hosted_mcp: hosted_mcp_parts
+                        .as_ref()
+                        .map(|(p, c, u)| (p.as_str(), c.as_str(), u.as_str())),
+                    hosted_mcp_extra: &hosted_mcp_extra_refs,
+                });
+                std::fs::create_dir_all(&launch.state_dir)
+                    .with_context(|| format!("create {}", launch.state_dir.display()))?;
+                match provider {
+                    Provider::Codex => codex_home_for_run(
+                        &codex_home,
+                        launch.codex_auth.first().map(PathBuf::as_path),
+                        &codex_mcp_config_with_servers(&script_path, &extra_server_names),
+                    )?,
+                    Provider::Mistral => vibe_home_for_run(
+                        &vibe_home,
+                        &vibe_config_with_servers(
+                            &script_path,
+                            &launch.mistral_model,
+                            vibe_thinking(effort),
+                            &extra_server_names,
+                        ),
+                    )?,
+                    Provider::Claude => {
+                        std::fs::write(
+                            &mcp_config,
+                            claude_mcp_config_with_servers(&script_path, &extra_server_names),
+                        )
+                        .with_context(|| format!("write {}", mcp_config.display()))?;
+                        // News for fed runs arrives through the feeder. A scheduled
+                        // turn also needs no inbox hooks.
+                        std::fs::write(&settings, "{}\n")
+                            .with_context(|| format!("write {}", settings.display()))?;
+                    }
+                    Provider::Agy => {
+                        super::agy::prepare_home(
+                            &agy_home,
+                            &launch.real_home,
+                            launch.agy_token.as_deref(),
+                            &super::agy::mcp_config_with_servers(&script_path, &extra_server_names),
+                            // The hooks judge only this context's part of a
+                            // continued conversation: a summary before it began
+                            // must not end it at once.
+                            &super::agy::hooks_config(
+                                &script_path,
+                                fed,
+                                agy_resume
+                                    .conversation
+                                    .as_ref()
+                                    .and(agy_resume.start)
+                                    .unwrap_or(0),
+                            ),
+                        )?;
+                        std::fs::write(&settings, super::agy::settings(&workdir))
+                            .with_context(|| format!("write {}", settings.display()))?;
+                    }
+                    // The executor's own configuration is the host's.
+                    Provider::Local => {}
+                    Provider::Auto => bail!("{} reached the launch unresolved", provider.name()),
+                }
+                if !wake_parts.is_empty() {
+                    super::wake_files::write(&wake_dir, &wake_parts)?;
+                }
+                std::fs::write(&prompt_path, &agent_input)?;
+                if let Some(first_input) = &first_input {
+                    std::fs::write(&brief_path, first_input)?;
+                }
+                std::fs::write(&script_path, script)?;
+                match std::fs::remove_file(&report_path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error).context("remove the previous report");
+                    }
+                    _ => {}
+                }
+                // A node-owned run is committed before any process exists: the
+                // node starts the child once its record is published.
+                let child = if launch.parent_owned {
+                    if provider == Provider::Local {
+                        bail!(
+                            "a node does not parent a local run yet: its unit's cgroup delegation \
+                         and runtime limit have no node-owned counterpart. Nothing was started"
+                        );
+                    }
+                    Some(parent::ChildSpec {
+                        name: name.clone(),
+                        run,
+                        unit: recorded_unit.clone(),
+                        program: PathBuf::from("/bin/bash"),
+                        args: vec![text(&script_path)],
+                        workdir: workdir.clone(),
+                        log: log_path.clone(),
+                        fed,
+                        provider,
+                        grace: INPUT_CLOSED_GRACE,
+                        memory_max: launch.memory_max.clone(),
+                    })
+                } else {
+                    self.launcher.start(&UnitSpec {
+                        unit: unit.clone(),
+                        workdir: workdir.clone(),
+                        script: script_path.clone(),
+                        log: log_path.clone(),
+                        memory_max: match (provider, &launch.local_memory_max) {
+                            (Provider::Local, Some(limit)) => limit.clone(),
+                            _ => launch.memory_max.clone(),
+                        },
+                        runtime_max: (provider == Provider::Local)
+                            .then_some(launch.local_max_runtime)
+                            .flatten(),
+                        interrupt: provider == Provider::Local,
+                    })?;
+                    started = true;
+                    None
+                };
+                let mut record = spawn_fragment;
+                if child.is_some() {
+                    let host = self.local_host()?;
+                    record += entity! { ExclusiveId::force_ref(&run) @
+                        metadata::tag: TAG_PARENT_OWNED_RUN,
+                        attrs::host: host,
+                    };
+                }
+                record += run_fragment;
+                // The brief this run started from: its zooid's brief may change
+                // later, and this run keeps the one it was given.
+                record += entity! { ExclusiveId::force_ref(&run) @ attrs::brief: brief_handle };
+                if provider == Provider::Mistral {
+                    let home = record.put::<blobencodings::UTF8String, _>(text(&vibe_home));
+                    record += entity! { ExclusiveId::force_ref(&run) @ attrs::vibe_home: home };
+                }
+                if let (Some(conversation), Some(start)) =
+                    (&agy_resume.conversation, agy_resume.start)
+                {
+                    // A continued conversation is the run's from launch: a later
+                    // settlement never has to find it in the home.
+                    let locator = record
+                        .put::<blobencodings::UTF8String, _>(format!("session/{conversation}"));
+                    record += entity! { ExclusiveId::force_ref(&run) @
+                        crate::schemas::blockdag::source_projection::source_locator: locator,
+                        attrs::archive_start: start,
+                    };
+                }
+                if let Some(session) = &claude_session {
+                    // Claude's session is the run's from launch, as a continued
+                    // agy conversation is: settlement finds its transcript by it.
+                    let locator =
+                        record.put::<blobencodings::UTF8String, _>(format!("session/{session}"));
+                    record += entity! { ExclusiveId::force_ref(&run) @
+                        crate::schemas::blockdag::source_projection::source_locator: locator,
+                    };
+                }
+                if let Some(build) = &launch.own_build {
+                    let build = record.put::<blobencodings::UTF8String, _>(build.clone());
+                    record += entity! { ExclusiveId::force_ref(&run) @ attrs::launched_by: build };
+                }
+                if let Some(why) = &lexical_fallback {
+                    record += entity! { ExclusiveId::force_ref(&run) @ attrs::lexical_fallback: why.clone() };
+                }
+                if let Some(end) = context.predecessor_end {
+                    record +=
+                        entity! { ExclusiveId::force_ref(&run) @ attrs::predecessor_end: end };
+                }
+                if let Some((goal, revision)) = &brief.goal {
+                    record += super::goal_fragment(spawn, *goal, revision);
+                }
+                if let Some(declaration) = realises {
+                    record += super::declaration::realises_fragment(run, declaration);
+                }
+                if let Some(occurrence) = zooid.occurrence {
+                    record += super::occurrence::started_fragment(run, occurrence);
+                }
+                match &child {
+                    Some(_) => {
+                        self.publish(record).context(
+                            "the node-owned run's record was not published; nothing was started",
+                        )?;
+                        // Committed: from here the run is the node's to finish.
+                        started = true;
+                    }
+                    None => self.publish(record).with_context(|| {
+                        format!("{unit} is running, but its spawn record was not published")
+                    })?,
+                }
+                let mut warnings = Vec::new();
+                let mut goal_note = None;
+                if let Some((goal, revision)) = &brief.goal {
+                    let note = format!(
                     "spawned {name} run {run:x} from goal revision {}. `zooid show {name}` reads \
                      it; the goal's status is {name}'s to move.",
                     revision
@@ -4992,70 +5060,73 @@ impl Spawn {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                match Goals::with_storage(self.storage.clone()).note(
-                    &format!("{goal:x}"),
-                    &note,
-                    NoteOptions {
-                        persona: Some(&name),
-                        ..Default::default()
-                    },
-                ) {
-                    Ok(added) => {
-                        goal_note = Some(added.note);
-                        if let Err(error) =
-                            self.publish(super::run_annotation(run, None, None, Some(added.note)))
-                        {
-                            warnings.push(format!(
-                                "the goal note {:x} was added, but recording it on the run \
+                    match Goals::with_storage(self.storage.clone()).note(
+                        &format!("{goal:x}"),
+                        &note,
+                        NoteOptions {
+                            persona: Some(&name),
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(added) => {
+                            goal_note = Some(added.note);
+                            if let Err(error) = self.publish(super::run_annotation(
+                                run,
+                                None,
+                                None,
+                                Some(added.note),
+                            )) {
+                                warnings.push(format!(
+                                    "the goal note {:x} was added, but recording it on the run \
                                  failed: {error:#}",
-                                added.note
-                            ));
+                                    added.note
+                                ));
+                            }
                         }
-                    }
-                    Err(error) => warnings.push(format!(
-                        "{unit} is running, but noting the launch on goal {goal:x} failed: \
+                        Err(error) => warnings.push(format!(
+                            "{unit} is running, but noting the launch on goal {goal:x} failed: \
                          {error:#}"
-                    )),
+                        )),
+                    }
+                }
+                Ok(Launched {
+                    name: name.clone(),
+                    spawn,
+                    run,
+                    persona,
+                    brief: brief_handle,
+                    unit: recorded_unit.clone(),
+                    report: report_path.clone(),
+                    log: log_path.clone(),
+                    prompt_chars: agent_input.chars().count(),
+                    provider,
+                    provider_reason: provider_reason.clone(),
+                    model: model.clone(),
+                    model_unset: model_unset.clone(),
+                    untinted: None,
+                    lexical_fallback,
+                    resumes,
+                    agy_resume: agy_resume.clone(),
+                    cover,
+                    unprefixed: naming.unprefixed.clone(),
+                    goal_note,
+                    declaring: declaring.clone(),
+                    realises,
+                    occurrence: zooid.occurrence,
+                    warnings,
+                    child,
+                })
+            })();
+            if launched.is_err() && !started && revived {
+                // Nothing runs under this persona; leave the brief relaunchable.
+                // A persona that was live before this launch stays as it was.
+                if let Err(error) = relations.retire(&name) {
+                    return launched.map_err(|launch| {
+                        launch.context(format!("retiring {name} afterwards also failed: {error:#}"))
+                    });
                 }
             }
-            Ok(Launched {
-                name: name.clone(),
-                spawn,
-                run,
-                persona,
-                brief: brief_handle,
-                unit: recorded_unit.clone(),
-                report: report_path.clone(),
-                log: log_path.clone(),
-                prompt_chars: agent_input.chars().count(),
-                provider,
-                provider_reason: provider_reason.clone(),
-                model: model.clone(),
-                model_unset: model_unset.clone(),
-                untinted: None,
-                lexical_fallback,
-                resumes,
-                agy_resume: agy_resume.clone(),
-                cover,
-                unprefixed: naming.unprefixed.clone(),
-                goal_note,
-                declaring: declaring.clone(),
-                realises,
-                occurrence: zooid.occurrence,
-                warnings,
-                child,
-            })
-        })();
-        if launched.is_err() && !started && revived {
-            // Nothing runs under this persona; leave the brief relaunchable.
-            // A persona that was live before this launch stays as it was.
-            if let Err(error) = relations.retire(&name) {
-                return launched.map_err(|launch| {
-                    launch.context(format!("retiring {name} afterwards also failed: {error:#}"))
-                });
-            }
-        }
-        launched
+            launched
         })();
         result.map_err(|error| {
             super::declaration::attest_prewrite_incomplete(
@@ -5890,143 +5961,150 @@ impl Spawn {
         wait: Duration,
         poll: Duration,
     ) -> std::result::Result<NextContext, NextContextFailure> {
-        let prepared = (|| -> std::result::Result<std::result::Result<RunRequest, Id>, NextContextFailure> {
-            let unit = super::unit_for(name);
-            let deadline = std::time::Instant::now() + wait;
-            // A node's run has no unit: its end is recorded once its parent
-            // reaped it ([`Self::finish`]), and the end is what is waited for.
-            let parented = self
-                .show_after_write(name)?
-                .runs
-                .iter()
-                .any(|context| context.id == after && context.parent_owned);
-            while !parented {
-                let state = self.launcher.state(&unit);
-                if matches!(&state, Ok(state) if !is_running(state)) {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    let msg = match state {
-                        Ok(state) => format!(
-                            "its unit {unit} is still {state} after {} seconds",
-                            wait.as_secs()
-                        ),
-                        Err(error) => format!(
+        let prepared =
+            (|| -> std::result::Result<std::result::Result<RunRequest, Id>, NextContextFailure> {
+                let unit = super::unit_for(name);
+                let deadline = std::time::Instant::now() + wait;
+                // A node's run has no unit: its end is recorded once its parent
+                // reaped it ([`Self::finish`]), and the end is what is waited for.
+                let parented = self
+                    .show_after_write(name)?
+                    .runs
+                    .iter()
+                    .any(|context| context.id == after && context.parent_owned);
+                while !parented {
+                    let state = self.launcher.state(&unit);
+                    if matches!(&state, Ok(state) if !is_running(state)) {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let msg = match state {
+                            Ok(state) => format!(
+                                "its unit {unit} is still {state} after {} seconds",
+                                wait.as_secs()
+                            ),
+                            Err(error) => format!(
                             "whether its unit {unit} runs is unknown after {} seconds ({error:#})",
                             wait.as_secs()
                         ),
-                    };
-                    return Err(anyhow!(msg).into());
+                        };
+                        return Err(anyhow!(msg).into());
+                    }
+                    std::thread::sleep(poll);
                 }
-                std::thread::sleep(poll);
-            }
-            let view = self.show_after_write(name)?;
-            if let Some(newer) = view
-                .runs
-                .iter()
-                .skip_while(|context| context.id != after)
-                .nth(1)
-            {
-                return Ok(Err(newer.id));
-            }
-            let (context, cause) = next_context_due_with_cause(&view, after, self.local_host()?)
-                .map_err(|why| anyhow!(why))?;
-            let one = |what: &str, values: &[String]| match values {
-                [value] => Ok(value.clone()),
-                _ => Err(anyhow!("run {after:x} records {} {what}", values.len())),
-            };
-            let spawner = match context.spawner.as_slice() {
-                [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
-                several => {
-                    return Err(anyhow!("run {after:x} records {} spawners", several.len()).into())
+                let view = self.show_after_write(name)?;
+                if let Some(newer) = view
+                    .runs
+                    .iter()
+                    .skip_while(|context| context.id != after)
+                    .nth(1)
+                {
+                    return Ok(Err(newer.id));
                 }
-            };
-            // Its brief now: a brief recorded since it began replaces the first.
-            let brief = view.briefed.current_text.clone().ok_or_else(|| {
-                anyhow!(
-                    "its brief {} is not here",
-                    super::handle_text(view.briefed.current)
-                )
-            })?;
-            let (next_provider, provider_switch, account) = match cause {
-                NextContextCause::LimitReached
-                | NextContextCause::HostStopped
-                | NextContextCause::Lost => (
-                    Provider::parse(&one("providers", &context.provider)?)?,
-                    None,
-                    // The account it drew on, when its run recorded exactly one.
-                    match context.account.as_slice() {
-                        [account] => Some(account.clone()),
-                        _ => None,
-                    },
-                ),
-                NextContextCause::ProviderError {
-                    failed_provider,
-                    reason,
-                    excluded,
-                } => {
-                    let quota_view =
-                        crate::quota::operations::Quota::with_storage(self.storage.clone())
-                            .show()
-                            .context("provider-error rollover reads the quota faculty")?;
-                    let (runnable, skipped) = self.launch.runnable_offers_with_skipped();
-                    let choice = choose_fallback_provider(&quota_view, &runnable, &excluded)
-                        .map_err(|error| {
-                            let detail = if skipped.is_empty() {
-                                error
-                            } else {
-                                anyhow!("{error:#}; skipped on this host: {}", skipped.join("; "))
-                            };
-                            NextContextFailure {
-                                error: detail,
-                                blocker_key: Some(fallback_blocker_key(
-                                    &runnable, &excluded, &skipped,
-                                )),
-                            }
-                        })?;
-                    (
-                        choice.provider,
-                        Some(super::ProviderSwitch {
-                            from_provider: failed_provider.name().to_owned(),
-                            error_reason: reason,
-                            to_provider: choice.provider.name().to_owned(),
-                            choice_reason: choice.reason,
-                            to_account: choice.account,
-                        }),
-                        None,
+                let (context, cause) =
+                    next_context_due_with_cause(&view, after, self.local_host()?)
+                        .map_err(|why| anyhow!(why))?;
+                let one = |what: &str, values: &[String]| match values {
+                    [value] => Ok(value.clone()),
+                    _ => Err(anyhow!("run {after:x} records {} {what}", values.len())),
+                };
+                let spawner = match context.spawner.as_slice() {
+                    [spawner] => Relations::with_storage(self.storage.clone()).label(*spawner)?,
+                    several => {
+                        return Err(
+                            anyhow!("run {after:x} records {} spawners", several.len()).into()
+                        )
+                    }
+                };
+                // Its brief now: a brief recorded since it began replaces the first.
+                let brief = view.briefed.current_text.clone().ok_or_else(|| {
+                    anyhow!(
+                        "its brief {} is not here",
+                        super::handle_text(view.briefed.current)
                     )
-                }
-            };
-            Ok(Ok(RunRequest {
-                brief,
-                workdir: PathBuf::from(one("working directories", &context.workdir)?),
-                effort: one("efforts", &context.effort)?,
-                spawner,
-                provider: next_provider,
-                cover: inherited_cover(context, next_provider)?,
-                zooid: ZooidWish {
-                    name: Some(name.to_owned()),
-                    // The predecessor's historical flag, carried as it was;
-                    // no lifecycle decision reads it.
-                    resident: context.resident,
-                    previous_context: Some(after),
-                    declare: None,
-                    realising: None,
-                    first_only: false,
-                    occurrence: None,
-                    provider_switch,
-                    account,
-                },
-            }))
-        })()
-        .map_err(|mut failure| {
-            failure.error = super::declaration::attest_prewrite_incomplete(
-                failure.error,
-                false,
-                "preparing a zooid's next context",
-            );
-            failure
-        })?;
+                })?;
+                let (next_provider, provider_switch, account) = match cause {
+                    NextContextCause::LimitReached
+                    | NextContextCause::HostStopped
+                    | NextContextCause::Lost => (
+                        Provider::parse(&one("providers", &context.provider)?)?,
+                        None,
+                        // The account it drew on, when its run recorded exactly one.
+                        match context.account.as_slice() {
+                            [account] => Some(account.clone()),
+                            _ => None,
+                        },
+                    ),
+                    NextContextCause::ProviderError {
+                        failed_provider,
+                        reason,
+                        excluded,
+                    } => {
+                        let quota_view =
+                            crate::quota::operations::Quota::with_storage(self.storage.clone())
+                                .show()
+                                .context("provider-error rollover reads the quota faculty")?;
+                        let (runnable, skipped) = self.launch.runnable_offers_with_skipped();
+                        let choice = choose_fallback_provider(&quota_view, &runnable, &excluded)
+                            .map_err(|error| {
+                                let detail = if skipped.is_empty() {
+                                    error
+                                } else {
+                                    anyhow!(
+                                        "{error:#}; skipped on this host: {}",
+                                        skipped.join("; ")
+                                    )
+                                };
+                                NextContextFailure {
+                                    error: detail,
+                                    blocker_key: Some(fallback_blocker_key(
+                                        &runnable, &excluded, &skipped,
+                                    )),
+                                }
+                            })?;
+                        (
+                            choice.provider,
+                            Some(super::ProviderSwitch {
+                                from_provider: failed_provider.name().to_owned(),
+                                error_reason: reason,
+                                to_provider: choice.provider.name().to_owned(),
+                                choice_reason: choice.reason,
+                                to_account: choice.account,
+                            }),
+                            None,
+                        )
+                    }
+                };
+                Ok(Ok(RunRequest {
+                    brief,
+                    workdir: PathBuf::from(one("working directories", &context.workdir)?),
+                    effort: one("efforts", &context.effort)?,
+                    spawner,
+                    provider: next_provider,
+                    cover: inherited_cover(context, next_provider)?,
+                    zooid: ZooidWish {
+                        name: Some(name.to_owned()),
+                        // The predecessor's historical flag, carried as it was;
+                        // no lifecycle decision reads it.
+                        resident: context.resident,
+                        previous_context: Some(after),
+                        declare: None,
+                        realising: None,
+                        first_only: false,
+                        occurrence: None,
+                        provider_switch,
+                        account,
+                    },
+                }))
+            })()
+            .map_err(|mut failure| {
+                failure.error = super::declaration::attest_prewrite_incomplete(
+                    failure.error,
+                    false,
+                    "preparing a zooid's next context",
+                );
+                failure
+            })?;
         match prepared {
             Ok(request) => Ok(NextContext::Started(self.run(&request)?)),
             Err(newer) => Ok(NextContext::AlreadyStarted(newer)),
@@ -7061,7 +7139,8 @@ impl Spawn {
     /// does: an open of a live pile costs seconds and takes its lock, and a
     /// held store still sees what other processes write. The run's start
     /// and the conversation it continues are read once, when its record is
-    /// here.
+    /// here. For claimed runs, `out` must be an unbuffered sink whose `write`
+    /// reports positive progress before any `BrokenPipe` (not `LineWriter`).
     pub fn feed(&self, request: &FeedRequest, out: &mut dyn std::io::Write) -> Result<FeedEnd> {
         self.storage.scope(|storage| {
             let held = Spawn {
@@ -7277,16 +7356,9 @@ impl Spawn {
                 } else if let Some(handoff) = &handoff {
                     // The node delivers: an offer goes in only between turns.
                     let mut gone = false;
-                    if let Err(error) =
-                        handoff.hand_off(request.run, super::handoff::Path::Stdin, |text| {
-                            if send(out, text) {
-                                Ok(())
-                            } else {
-                                gone = true;
-                                bail!("the agent's input closed")
-                            }
-                        })
-                    {
+                    if let Err(error) = handoff.hand_off_stdin(request.run, |text| {
+                        send_stdin_as(Provider::Agy, out, text).inspect_err(|_| gone = true)
+                    }) {
                         eprintln!(
                             "zooid feed {}: handing an offer to the agent failed: {error:#}",
                             request.name
@@ -7679,7 +7751,7 @@ impl Spawn {
     /// past its share ends the feeder, as unclaimed. The offer prepared for
     /// the run, if any, goes in as one event, with where its session's
     /// transcript stood just before: one in flight at a time, as the sidecar
-    /// holds one. It goes in mid-turn too ([`super::handoff::Handoff::steer_from`]):
+    /// holds one. It goes in mid-turn too ([`super::handoff::Handoff::steer_stdin_from`]):
     /// the CLI gives it to the model once the running tool ends, between two
     /// steps, and never cuts into one (goal 9757224f; JP, 14 Dec: hear news
     /// as the old windows did, "only if that method doesn't interrupt your
@@ -7724,20 +7796,14 @@ impl Spawn {
         let from = super::claude_feed::transcript_len(transcript.as_deref());
         let written_at = claude.report.position();
         let mut gone = false;
-        let write = |text: &str| {
-            if send_as(Provider::Claude, out, text) {
-                Ok(())
-            } else {
-                gone = true;
-                bail!("the agent's input closed")
-            }
-        };
+        let write =
+            |text: &str| send_stdin_as(Provider::Claude, out, text).inspect_err(|_| gone = true);
         // Mid-turn only once the run's own `init` is read: the CLI has
         // started this run, and the prompt, written first, is its first input.
         let handed = if idle {
-            handoff.hand_off_from(run, from, write)
+            handoff.hand_off_stdin_from(run, from, write)
         } else if turns.started {
-            handoff.steer_from(run, from, write)
+            handoff.steer_stdin_from(run, from, write)
         } else {
             Ok(false)
         };
@@ -8489,9 +8555,7 @@ impl Spawn {
                     )?;
                     let _ = writer.prepare_fact_indexes(
                         source,
-                        triblespace::core::budget::Budget::SourceBytes(
-                            SETTLE_PREPARE_SOURCE_BYTES,
-                        ),
+                        triblespace::core::budget::Budget::SourceBytes(SETTLE_PREPARE_SOURCE_BYTES),
                     )?;
                     triblespace::core::repo::StorageFlush::flush(writer.store())?;
                     Ok(())
@@ -11015,9 +11079,16 @@ mod tests {
         shared
             .with_authored(|writer, runtime| {
                 let node = writer.key().id();
-                let source =
-                    shared.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
-                writer.commit(source, entity! { metadata::name: "unrelated-shared-commit" })?;
+                let source = shared.open_collection_write_as(
+                    writer.store(),
+                    DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                writer.commit(
+                    source,
+                    entity! { metadata::name: "unrelated-shared-commit" },
+                )?;
                 writer.store().flush()?;
                 Ok(())
             })
@@ -11057,8 +11128,8 @@ mod tests {
         assert_eq!(watch.hits, 1, "unchanged pile must hit ScopeWatch");
 
         // Commit a raw unindexed despawn directly into Spawn (no ensure_downstream).
-        let (despawn_fragment, despawn_id) =
-            super::super::declaration::declaration_fragment(&super::super::declaration::DeclarationFacts {
+        let (despawn_fragment, despawn_id) = super::super::declaration::declaration_fragment(
+            &super::super::declaration::DeclarationFacts {
                 zooid: shown_before.id,
                 place: super::super::Place::Rest,
                 model_spec: None,
@@ -11072,12 +11143,17 @@ mod tests {
                 reason: None,
                 despawn: true,
                 report: None,
-            });
+            },
+        );
         shared
             .with_authored(|writer, runtime| {
                 let node = writer.key().id();
-                let source =
-                    shared.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                let source = shared.open_collection_write_as(
+                    writer.store(),
+                    DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
                 writer.commit(source, despawn_fragment)?;
                 writer.store().flush()?;
                 Ok(())
@@ -11096,15 +11172,22 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert_eq!(watch.hits, 2, "watch must cache while awaiting Rank9 update");
+        assert_eq!(
+            watch.hits, 2,
+            "watch must cache while awaiting Rank9 update"
+        );
 
         // Advance ONLY Rank9 (zero new Spawn source commits): ScopeWatch must invalidate
         // on the Rank9 update and immediately observe the despawn.
         shared
             .with_authored(|writer, runtime| {
                 let node = writer.key().id();
-                let source =
-                    shared.open_collection_read_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                let source = shared.open_collection_read_as(
+                    writer.store(),
+                    DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
                 let _ = writer.prepare_fact_indexes(
                     source,
                     triblespace::core::budget::Budget::SourceBytes(16 * 1024 * 1024),
@@ -11126,8 +11209,12 @@ mod tests {
         shared
             .with_authored(|writer, runtime| {
                 let node = writer.key().id();
-                let source =
-                    shared.open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                let source = shared.open_collection_write_as(
+                    writer.store(),
+                    DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
                 writer.commit(source, entity! { metadata::name: "later-shared-commit" })?;
                 writer.store().flush()?;
                 Ok(())
@@ -11162,16 +11249,22 @@ mod tests {
         f.storage
             .with_authored(|writer, runtime| {
                 let node = writer.key().id();
-                let source = f
-                    .storage
-                    .open_collection_write_as(writer.store(), DEFAULT_SCOPE_ID, &node, runtime)?;
+                let source = f.storage.open_collection_write_as(
+                    writer.store(),
+                    DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
                 writer.commit(
                     source,
                     entity! { ExclusiveId::force_ref(&launched.run) @
                         metadata::tag: TAG_COMPACTED_RUN,
                     },
                 )?;
-                writer.commit(source, entity! { metadata::name: "concurrent-shared-write" })?;
+                writer.commit(
+                    source,
+                    entity! { metadata::name: "concurrent-shared-write" },
+                )?;
                 writer.store().flush()?;
                 Ok(())
             })
@@ -16463,7 +16556,9 @@ mod tests {
         assert!(brief.starts_with("# Goal: Build the widget\n"), "{brief}");
         assert!(brief.contains("The larger aim"));
         assert!(brief.contains("Decided: use the small design."));
-        assert!(brief.contains("check off") || brief.contains("to `achieved` with an outcome note"));
+        assert!(
+            brief.contains("check off") || brief.contains("to `achieved` with an outcome note")
+        );
         assert!(brief.trim_end().ends_with("Work in the lane."));
         assert_eq!(view.goal, [goal.goal]);
         let mut revision = view.goal_revision.clone();
@@ -19586,6 +19681,449 @@ mod tests {
         let (_, texts) = feed_once(&spawn, "pipe-test", launched.run, 1);
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(texts[1].contains("unflushed"), "{}", texts[1]);
+    }
+
+    #[test]
+    fn claimed_stdin_withdraws_only_on_proven_zero_byte_broken_pipe() {
+        use super::super::handoff::{Answer, Handoff, Offer, OfferState, Path as Ingress};
+        use std::io::ErrorKind;
+
+        enum Case {
+            #[cfg(unix)]
+            RealOsEpipe,
+            HostedFenceBrokenPipe,
+            InterruptedThenZeroByteEpipe,
+            PartialThenOsEpipe,
+            PartialThenHostedFence,
+            InterruptedThenPartialThenEpipe,
+            FlushBrokenPipe,
+            WriteZeroAtStart,
+            WouldBlockAtStart,
+            OtherErrorAtStart,
+        }
+
+        let cases = [
+            #[cfg(unix)]
+            ("real-os-epipe", Case::RealOsEpipe, true),
+            (
+                "hosted-fence-broken-pipe",
+                Case::HostedFenceBrokenPipe,
+                true,
+            ),
+            (
+                "eintr-then-zero-byte-epipe",
+                Case::InterruptedThenZeroByteEpipe,
+                true,
+            ),
+            ("partial-then-os-epipe", Case::PartialThenOsEpipe, false),
+            (
+                "partial-then-hosted-fence",
+                Case::PartialThenHostedFence,
+                false,
+            ),
+            (
+                "eintr-then-partial-then-epipe",
+                Case::InterruptedThenPartialThenEpipe,
+                false,
+            ),
+            ("flush-broken-pipe", Case::FlushBrokenPipe, false),
+            ("write-zero-at-start", Case::WriteZeroAtStart, false),
+            ("would-block-at-start", Case::WouldBlockAtStart, false),
+            ("other-error-at-start", Case::OtherErrorAtStart, false),
+        ];
+
+        struct ScriptedSink {
+            prompt_done: bool,
+            steps: std::collections::VecDeque<std::io::Result<usize>>,
+            flush_err: Option<std::io::Error>,
+            bytes: Vec<u8>,
+        }
+
+        impl std::io::Write for ScriptedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.prompt_done {
+                    self.bytes.extend_from_slice(buf);
+                    return Ok(buf.len());
+                }
+                match self.steps.pop_front() {
+                    Some(Ok(n)) => {
+                        let take = n.min(buf.len());
+                        self.bytes.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => {
+                        self.bytes.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.prompt_done {
+                    self.prompt_done = true;
+                    return Ok(());
+                }
+                match self.flush_err.take() {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        struct RealPipeAfterPrompt {
+            prompt_done: bool,
+            read_end: Option<std::fs::File>,
+            write_end: std::fs::File,
+        }
+
+        #[cfg(unix)]
+        impl RealPipeAfterPrompt {
+            fn new() -> Self {
+                use std::os::fd::FromRawFd as _;
+                let mut fds = [0i32; 2];
+                assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+                let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+                let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+                Self {
+                    prompt_done: false,
+                    read_end: Some(read_end),
+                    write_end,
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        impl std::io::Write for RealPipeAfterPrompt {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.prompt_done {
+                    return self.write_end.write(buf);
+                }
+                self.write_end.write(buf)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.prompt_done {
+                    self.prompt_done = true;
+                    // Close the reader after the prompt so the next write hits real OS EPIPE.
+                    drop(self.read_end.take());
+                }
+                self.write_end.flush()
+            }
+        }
+
+        let os_epipe = || {
+            #[cfg(unix)]
+            {
+                std::io::Error::from_raw_os_error(libc::EPIPE)
+            }
+            #[cfg(not(unix))]
+            {
+                std::io::Error::new(ErrorKind::BrokenPipe, "broken pipe")
+            }
+        };
+        let hosted_fence = || std::io::Error::new(ErrorKind::BrokenPipe, "hosted input fenced");
+
+        for (label, case, expect_withdrawn) in cases {
+            let f = fixture();
+            let name = format!("stdin-closed-{label}");
+            let mut request = named(&f, "Fed agy claimed closed stdin.", &name, true);
+            request.provider = Provider::Agy;
+            let launched = f.spawn.run(&request).unwrap();
+            let handoff = Handoff::new(&f.spawn.launch.state_dir, &name);
+            let offer = Offer {
+                delivery: *ufoid(),
+                binding: *ufoid(),
+                run: launched.run,
+                conversation: format!("c-{label}"),
+                from: 0,
+                report: format!("News: delivery for {label}"),
+                state: OfferState::Prepared,
+            };
+            assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+            handoff.stopped(launched.run, true).unwrap();
+
+            let feed_req = FeedRequest {
+                name: name.clone(),
+                run: launched.run,
+                interval: Duration::from_millis(1),
+                rounds: Some(2),
+                claimed: true,
+                provider: Provider::Agy,
+                context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
+            };
+
+            let end = match case {
+                #[cfg(unix)]
+                Case::RealOsEpipe => {
+                    let mut out = RealPipeAfterPrompt::new();
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::HostedFenceBrokenPipe => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [Err(hosted_fence())].into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::InterruptedThenZeroByteEpipe => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [
+                            Err(std::io::Error::new(ErrorKind::Interrupted, "eintr")),
+                            Err(os_epipe()),
+                        ]
+                        .into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::PartialThenOsEpipe => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [Ok(1), Err(os_epipe())].into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::PartialThenHostedFence => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [Ok(1), Err(hosted_fence())].into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::InterruptedThenPartialThenEpipe => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [
+                            Err(std::io::Error::new(ErrorKind::Interrupted, "eintr")),
+                            Ok(2),
+                            Err(os_epipe()),
+                        ]
+                        .into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::FlushBrokenPipe => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: std::collections::VecDeque::new(),
+                        flush_err: Some(os_epipe()),
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::WriteZeroAtStart => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [Ok(0)].into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::WouldBlockAtStart => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [Err(std::io::Error::new(ErrorKind::WouldBlock, "eagain"))].into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+                Case::OtherErrorAtStart => {
+                    let mut out = ScriptedSink {
+                        prompt_done: false,
+                        steps: [Err(std::io::Error::new(ErrorKind::Other, "other"))].into(),
+                        flush_err: None,
+                        bytes: Vec::new(),
+                    };
+                    f.spawn.feed(&feed_req, &mut out).unwrap()
+                }
+            };
+
+            assert_eq!(end, FeedEnd::AgentGone, "{label}");
+            assert_eq!(handoff.custody().unwrap(), None, "{label}: fenced");
+            let state = handoff.offer().unwrap().unwrap().state;
+            let verdict = handoff
+                .lookup(offer.binding, offer.delivery, true, |_| Ok(String::new()))
+                .unwrap();
+            if expect_withdrawn {
+                assert_eq!(state, OfferState::Withdrawn, "{label}");
+                assert_eq!(verdict, Answer::NotSubmitted, "{label}");
+                // Successor binding can now deliver immediately without holding.
+                let next_run = *ufoid();
+                handoff.open(next_run, 0).unwrap();
+                let next = Offer {
+                    delivery: *ufoid(),
+                    binding: *ufoid(),
+                    run: next_run,
+                    conversation: format!("c-next-{label}"),
+                    from: 0,
+                    report: "News: successor delivery".into(),
+                    state: OfferState::Prepared,
+                };
+                assert_eq!(handoff.deliver(next).unwrap(), Answer::Pending, "{label}");
+            } else {
+                assert_eq!(state, OfferState::Handing(Ingress::Stdin), "{label}");
+                assert_eq!(verdict, Answer::Held, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn claimed_claude_stdin_withdraws_only_on_proven_zero_byte_broken_pipe() {
+        use super::super::handoff::{Answer, Handoff, Offer, OfferState, Path as Ingress};
+        use std::io::ErrorKind;
+
+        struct Sink {
+            prompt_done: bool,
+            steps: std::collections::VecDeque<std::io::Result<usize>>,
+            flush_err: Option<std::io::Error>,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.prompt_done {
+                    return Ok(buf.len());
+                }
+                match self.steps.pop_front() {
+                    Some(Ok(n)) => Ok(n.min(buf.len())),
+                    Some(Err(err)) => Err(err),
+                    None => Ok(buf.len()),
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.prompt_done {
+                    self.prompt_done = true;
+                    return Ok(());
+                }
+                match self.flush_err.take() {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
+        }
+
+        let os_epipe = || {
+            #[cfg(unix)]
+            {
+                std::io::Error::from_raw_os_error(libc::EPIPE)
+            }
+            #[cfg(not(unix))]
+            {
+                std::io::Error::new(ErrorKind::BrokenPipe, "broken pipe")
+            }
+        };
+        let hosted_fence = || std::io::Error::new(ErrorKind::BrokenPipe, "hosted input fenced");
+
+        let cases: [(&str, bool, Sink, bool); 4] = [
+            (
+                "idle-os-epipe",
+                true,
+                Sink {
+                    prompt_done: false,
+                    steps: [Err(os_epipe())].into(),
+                    flush_err: None,
+                },
+                true,
+            ),
+            (
+                "steer-hosted-fence",
+                false,
+                Sink {
+                    prompt_done: false,
+                    steps: [Err(hosted_fence())].into(),
+                    flush_err: None,
+                },
+                true,
+            ),
+            (
+                "steer-partial-epipe",
+                false,
+                Sink {
+                    prompt_done: false,
+                    steps: [Ok(3), Err(os_epipe())].into(),
+                    flush_err: None,
+                },
+                false,
+            ),
+            (
+                "idle-flush-epipe",
+                true,
+                Sink {
+                    prompt_done: false,
+                    steps: std::collections::VecDeque::new(),
+                    flush_err: Some(os_epipe()),
+                },
+                false,
+            ),
+        ];
+
+        for (label, idle_report, mut sink, expect_withdrawn) in cases {
+            let f = fixture();
+            let name = format!("claude-stdin-{label}");
+            let mut request = named(&f, "Fed claude claimed closed stdin.", &name, true);
+            request.provider = Provider::Claude;
+            let launched = f.spawn.run(&request).unwrap();
+            let session = claude_session_for(launched.run);
+            let mut report_lines = format!(
+                "{}\n",
+                serde_json::json!({"type": "system", "subtype": "init", "session_id": session})
+            );
+            if idle_report {
+                report_lines.push_str(&format!(
+                    "{}\n",
+                    serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "session_id": session})
+                ));
+            }
+            std::fs::write(&launched.report, report_lines).unwrap();
+
+            let handoff = Handoff::new(&f.spawn.launch.state_dir, &name);
+            let offer = Offer {
+                delivery: *ufoid(),
+                binding: *ufoid(),
+                run: launched.run,
+                conversation: session,
+                from: 0,
+                report: format!("News: claude {label}"),
+                state: OfferState::Prepared,
+            };
+            assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+
+            let feed_req = FeedRequest {
+                name: name.clone(),
+                run: launched.run,
+                interval: Duration::from_millis(1),
+                rounds: Some(2),
+                claimed: true,
+                provider: Provider::Claude,
+                context_percent: super::super::claude_feed::DEFAULT_CONTEXT_PERCENT,
+            };
+            let end = f.spawn.feed(&feed_req, &mut sink).unwrap();
+            assert_eq!(end, FeedEnd::AgentGone, "{label}");
+            assert_eq!(handoff.custody().unwrap(), None, "{label}: fenced");
+            let state = handoff.offer().unwrap().unwrap().state;
+            let verdict = handoff
+                .lookup(offer.binding, offer.delivery, true, |_| Ok(String::new()))
+                .unwrap();
+            if expect_withdrawn {
+                assert_eq!(state, OfferState::Withdrawn, "{label}");
+                assert_eq!(verdict, Answer::NotSubmitted, "{label}");
+            } else {
+                assert_eq!(state, OfferState::Handing(Ingress::Stdin), "{label}");
+                assert_eq!(verdict, Answer::Held, "{label}");
+            }
+        }
     }
 
     #[test]

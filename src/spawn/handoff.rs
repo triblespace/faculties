@@ -521,6 +521,27 @@ fn decode(value: &serde_json::Value) -> Option<Sidecar> {
     })
 }
 
+/// Why a claimed stdin hand-off write did not complete.
+#[derive(Debug)]
+pub(crate) enum StdinWriteError {
+    /// Zero bytes entered the agent's stdin sink before it refused with
+    /// `BrokenPipe` (either an already-closed OS pipe or a hosted input
+    /// fenced before writing). Definitive proof of non-submission.
+    NotSubmitted(anyhow::Error),
+    /// One or more bytes may have entered the agent's stdin sink, or flush
+    /// failed, or a non-`BrokenPipe` error occurred. The offer stays
+    /// `Handing` until independent evidence resolves it.
+    Ambiguous(anyhow::Error),
+}
+
+impl StdinWriteError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::NotSubmitted(error) | Self::Ambiguous(error) => error,
+        }
+    }
+}
+
 impl Handoff {
     /// The sidecar of zooid `name` in Spawn's state directory.
     pub fn new(state_dir: &FsPath, name: &str) -> Self {
@@ -653,7 +674,20 @@ impl Handoff {
         path: Path,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
-        self.hand_off_recording(run, path, None, true, write)
+        self.hand_off_recording(run, path, None, true, |text| {
+            write(text).map_err(StdinWriteError::Ambiguous)
+        })
+    }
+
+    /// [`Self::hand_off`] by stdin for a feeder whose sink distinguishes a
+    /// proven zero-byte refusal ([`StdinWriteError::NotSubmitted`]) from an
+    /// ambiguous write failure ([`StdinWriteError::Ambiguous`]).
+    pub(crate) fn hand_off_stdin(
+        &self,
+        run: Id,
+        write: impl FnOnce(&str) -> std::result::Result<(), StdinWriteError>,
+    ) -> Result<bool> {
+        self.hand_off_recording(run, Path::Stdin, None, true, write)
     }
 
     /// [`Self::hand_off`] by stdin for an agent whose record of the offer
@@ -667,6 +701,19 @@ impl Handoff {
         from: u64,
         write: impl FnOnce(&str) -> Result<()>,
     ) -> Result<bool> {
+        self.hand_off_recording(run, Path::Stdin, Some(from), true, |text| {
+            write(text).map_err(StdinWriteError::Ambiguous)
+        })
+    }
+
+    /// [`Self::hand_off_from`] with definitive zero-byte non-submission
+    /// handling ([`StdinWriteError::NotSubmitted`]).
+    pub(crate) fn hand_off_stdin_from(
+        &self,
+        run: Id,
+        from: u64,
+        write: impl FnOnce(&str) -> std::result::Result<(), StdinWriteError>,
+    ) -> Result<bool> {
         self.hand_off_recording(run, Path::Stdin, Some(from), true, write)
     }
 
@@ -674,12 +721,13 @@ impl Handoff {
     /// steers it into the turn, and Claude's CLI gives it to the model once
     /// the running tool ends, as a `queued_command` attachment
     /// ([`super::claude_feed::taken_in`]). This uses the same durable Handing
-    /// intent without claiming that the turn is idle.
-    pub(crate) fn steer_from(
+    /// intent without claiming that the turn is idle, with definitive
+    /// zero-byte non-submission handling ([`StdinWriteError::NotSubmitted`]).
+    pub(crate) fn steer_stdin_from(
         &self,
         run: Id,
         from: u64,
-        write: impl FnOnce(&str) -> Result<()>,
+        write: impl FnOnce(&str) -> std::result::Result<(), StdinWriteError>,
     ) -> Result<bool> {
         self.hand_off_recording(run, Path::Stdin, Some(from), false, write)
     }
@@ -724,9 +772,9 @@ impl Handoff {
         path: Path,
         from: Option<u64>,
         require_idle: bool,
-        write: impl FnOnce(&str) -> Result<()>,
+        write: impl FnOnce(&str) -> std::result::Result<(), StdinWriteError>,
     ) -> Result<bool> {
-        self.locked(|read| {
+        let handed = self.locked(|read| {
             let Read::Found(sidecar) = read else {
                 return Ok((None, false));
             };
@@ -759,11 +807,54 @@ impl Handoff {
                 offer.from = from;
             }
             let text = presented_text(offer.delivery, &offer.report);
-            Ok((Some(text), true))
-        })
-        .and_then(|text: Option<String>| match text {
-            Some(text) => write(&text).map(|()| true),
-            None => Ok(false),
+            Ok((Some((offer.binding, offer.delivery, text)), true))
+        })?;
+        let Some((binding, delivery, text)) = handed else {
+            return Ok(false);
+        };
+        match write(&text) {
+            Ok(()) => Ok(true),
+            Err(error @ StdinWriteError::Ambiguous(_)) => Err(error.into_error()),
+            Err(StdinWriteError::NotSubmitted(error)) => {
+                if path == Path::Stdin {
+                    let _ = self.withdraw_unwritten_stdin(run, binding, delivery);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically fence `run` (without disturbing a successor already in
+    /// custody) and withdraw the exact `Handing(Path::Stdin)` offer whose
+    /// write failed before a single byte entered the pipe.
+    fn withdraw_unwritten_stdin(&self, run: Id, binding: Id, delivery: Id) -> Result<()> {
+        self.locked(|read| {
+            let Read::Found(sidecar) = read else {
+                return Ok(((), false));
+            };
+            let mut changed = false;
+            if !sidecar.fenced.contains(&run) {
+                sidecar.fenced.push(run);
+                let excess = sidecar.fenced.len().saturating_sub(FENCED_KEPT);
+                sidecar.fenced.drain(..excess);
+                changed = true;
+            }
+            if sidecar.live == Some(run) {
+                sidecar.live = None;
+                sidecar.from = 0;
+                changed = true;
+            }
+            if let Some(offer) = sidecar.offer.as_mut() {
+                if offer.run == run
+                    && offer.binding == binding
+                    && offer.delivery == delivery
+                    && offer.state == OfferState::Handing(Path::Stdin)
+                {
+                    offer.state = OfferState::Withdrawn;
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
         })
     }
 
@@ -3478,5 +3569,118 @@ mod tests {
                 &next.report,
             )
             .is_err());
+    }
+
+    #[test]
+    fn hand_off_stdin_not_submitted_withdraws_and_preserves_successor_custody() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = Handoff::new(dir.path(), "stdin-race");
+
+        // Case 1: Normal zero-byte NotSubmitted withdraws offer and fences run.
+        let run1 = *ufoid();
+        let binding1 = *ufoid();
+        let delivery1 = *ufoid();
+        handoff.open(run1, 0).unwrap();
+        handoff.stopped(run1, true).unwrap();
+        let offer1 = Offer {
+            delivery: delivery1,
+            binding: binding1,
+            run: run1,
+            conversation: "conv-1".into(),
+            from: 0,
+            report: "News: one".into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(offer1).unwrap(), Answer::Pending);
+        assert!(handoff
+            .hand_off_stdin(run1, |_| {
+                Err(StdinWriteError::NotSubmitted(anyhow::anyhow!(
+                    "broken pipe at 0"
+                )))
+            })
+            .is_err());
+        assert_eq!(handoff.custody().unwrap(), None);
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Withdrawn
+        );
+        assert_eq!(
+            handoff
+                .lookup(binding1, delivery1, true, |_| Ok(String::new()))
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+
+        // Case 2: Concurrent parent fences run2 and successor run3 takes
+        // custody while write is in flight; NotSubmitted withdraws run2's
+        // offer without disturbing run3's custody.
+        let run2 = *ufoid();
+        let run3 = *ufoid();
+        let binding2 = *ufoid();
+        let delivery2 = *ufoid();
+        handoff.open(run2, 0).unwrap();
+        handoff.stopped(run2, true).unwrap();
+        let offer2 = Offer {
+            delivery: delivery2,
+            binding: binding2,
+            run: run2,
+            conversation: "conv-2".into(),
+            from: 0,
+            report: "News: two".into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(offer2).unwrap(), Answer::Pending);
+        assert!(handoff
+            .hand_off_stdin(run2, |_| {
+                handoff.close(run2).unwrap();
+                handoff.open(run3, 42).unwrap();
+                Err(StdinWriteError::NotSubmitted(anyhow::anyhow!(
+                    "broken pipe at 0"
+                )))
+            })
+            .is_err());
+        assert_eq!(handoff.custody().unwrap(), Some(run3));
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Withdrawn
+        );
+        assert_eq!(
+            handoff
+                .lookup(binding2, delivery2, true, |_| Ok(String::new()))
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+
+        // Case 3: Ambiguous leaves Handing(Stdin) held.
+        let binding3 = *ufoid();
+        let delivery3 = *ufoid();
+        handoff.stopped(run3, true).unwrap();
+        let offer3 = Offer {
+            delivery: delivery3,
+            binding: binding3,
+            run: run3,
+            conversation: "conv-3".into(),
+            from: 0,
+            report: "News: three".into(),
+            state: OfferState::Prepared,
+        };
+        assert_eq!(handoff.deliver(offer3).unwrap(), Answer::Pending);
+        assert!(handoff
+            .hand_off_stdin(run3, |_| {
+                Err(StdinWriteError::Ambiguous(anyhow::anyhow!("partial write")))
+            })
+            .is_err());
+        assert_eq!(handoff.custody().unwrap(), Some(run3));
+        assert_eq!(
+            handoff.offer().unwrap().unwrap().state,
+            OfferState::Handing(Path::Stdin)
+        );
+        handoff.close(run3).unwrap();
+        assert_eq!(
+            handoff
+                .lookup(binding3, delivery3, true, |_| Ok(String::new()))
+                .unwrap(),
+            Answer::Held
+        );
     }
 }

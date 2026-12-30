@@ -399,6 +399,28 @@ enum Command {
     },
 }
 
+/// Unbuffered Unix stdout writer so `zooid feed` never hides partial writes
+/// behind `StdoutLock`'s internal `LineWriter::write_all` loop.
+#[cfg(unix)]
+struct UnbufferedStdout;
+
+#[cfg(unix)]
+impl std::io::Write for UnbufferedStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // SAFETY: `buf.as_ptr()` is valid for `buf.len()` bytes during the call.
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Point stdout at `/dev/null`: the fed agent's input is this process's
 /// stdout, and it ends only once nothing holds it.
 fn close_stdout() -> Result<()> {
@@ -820,18 +842,22 @@ where
         // Like a wait it lasts a context: every read opens the pile afresh.
         let run = Id::from_hex(run.trim()).ok_or_else(|| anyhow!("invalid run id {run}"))?;
         let spawn = Spawn::new(storage, LaunchConfig::from_home_env()?);
-        let end = spawn.feed(
-            &FeedRequest {
-                name: name.clone(),
-                run,
-                interval: Duration::from_secs((*interval).max(1)),
-                rounds: None,
-                claimed: *claimed,
-                provider,
-                context_percent,
-            },
-            &mut std::io::stdout().lock(),
-        )?;
+        let feed_request = FeedRequest {
+            name: name.clone(),
+            run,
+            interval: Duration::from_secs((*interval).max(1)),
+            rounds: None,
+            claimed: *claimed,
+            provider,
+            context_percent,
+        };
+        #[cfg(unix)]
+        let end = {
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            spawn.feed(&feed_request, &mut UnbufferedStdout)?
+        };
+        #[cfg(not(unix))]
+        let end = spawn.feed(&feed_request, &mut std::io::stdout().lock())?;
         eprintln!("zooid feed {name}: ended ({end:?})");
         if let (FeedEnd::ContextOver | FeedEnd::TurnFailed, Some(agent)) = (end, *agent) {
             // The agent sees its input end only once nothing holds the pipe:

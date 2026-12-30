@@ -248,7 +248,7 @@ impl Spawn {
                                 format!("{}-{}", client_id, if idle { "start" } else { "steer" });
                             let at = reader.position();
                             let mut write = |text: &str| {
-                                rpc::write(
+                                rpc::write_stdin(
                                     out,
                                     &match turns.turn_id.as_deref() {
                                         Some(turn) => {
@@ -261,9 +261,9 @@ impl Spawn {
                                 )
                             };
                             let handed = if idle {
-                                handoff.hand_off_from(request.run, from, &mut write)?
+                                handoff.hand_off_stdin_from(request.run, from, &mut write)?
                             } else {
-                                handoff.steer_from(request.run, from, &mut write)?
+                                handoff.steer_stdin_from(request.run, from, &mut write)?
                             };
                             if handed {
                                 written_at = at;
