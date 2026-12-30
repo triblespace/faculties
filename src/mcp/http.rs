@@ -3437,7 +3437,35 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_changes_sse_scoping_coalescing_and_revocation() {
+    fn tool_list_changes_coalesce_until_the_stream_is_polled() {
+        use super::super::notifications::{NotificationTarget, ToolListChanges};
+        use futures_util::{FutureExt, StreamExt};
+        use triblespace::core::id::genid;
+
+        let changes = ToolListChanges::new();
+        let scope = genid().id;
+        let target = NotificationTarget::Scoped {
+            grant: genid().id,
+            scope: Some(scope),
+        };
+        let mut stream = changes
+            .open_stream("consumer".into(), target)
+            .into_body()
+            .into_data_stream();
+
+        // A live HTTP server can drain the channel between any two sends.
+        // Hold the receiver here so the whole burst is pending at once.
+        for _ in 0..5 {
+            changes.notify_scope(scope);
+        }
+        assert!(matches!(stream.next().now_or_never(), Some(Some(Ok(_)))));
+        assert!(stream.next().now_or_never().is_none());
+        changes.notify_scope(scope);
+        assert!(matches!(stream.next().now_or_never(), Some(Some(Ok(_)))));
+    }
+
+    #[test]
+    fn tool_list_changes_sse_scoping_and_revocation() {
         use std::collections::HashMap as StdHashMap;
         use std::sync::atomic::AtomicBool;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -3690,10 +3718,8 @@ mod tests {
             let mut sse_b = open_sse(addr, tok_b, &sid_b).await;
             assert_eq!(changes.active_streams(), 3);
 
-            // Burst of 5 notify_scope(scope_a) coalesces into 1 event on Node + Grant A; Grant B silent!
-            for _ in 0..5 {
-                changes.notify_scope(scope_a);
-            }
+            // One scope change reaches the node and A, never B.
+            changes.notify_scope(scope_a);
             let ev_node = read_sse_event_within(&mut sse_node, Duration::from_secs(3))
                 .await
                 .expect("Node SSE must receive notifications/tools/list_changed");
@@ -3712,12 +3738,11 @@ mod tests {
                     .is_none(),
                 "Grant B must stay silent on scope_a notification"
             );
-            // Burst coalesced: no second queued event left on Grant A!
             assert!(
                 read_sse_event_within(&mut sse_a, Duration::from_millis(120))
                     .await
                     .is_none(),
-                "burst must coalesce to one event on Grant A"
+                "one change must not reach Grant A twice"
             );
 
             // notify_node wakes ONLY Node, neither Grant A nor Grant B!
