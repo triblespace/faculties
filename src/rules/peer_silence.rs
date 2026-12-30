@@ -3,9 +3,11 @@
 //! Each node already publishes periodic health observations into `SWARM_HEALTH`.
 //! This module turns an observing host's watch configuration into declarative
 //! observations (`observed_peer`, `latest_report`, `silence_deadline`) inside
-//! `RULES`. The node's existing `CollectionDriver` evaluates `peer_silence.rules`
-//! against `CLOCK_ELAPSED(?deadline, ?deadline)` and wakes at `next_deadline()`
-//! with zero per-tick writes.
+//! `RULES` once a peer's latest report reaches its deadline (deferring writes
+//! while peers keep reporting fresh so superseded healthy heartbeats incur zero
+//! `RULES` writes and zero stale rule publications). The node's existing
+//! `CollectionDriver` evaluates `peer_silence.rules` against
+//! `CLOCK_ELAPSED(?deadline, ?deadline)` and wakes at `next_deadline()`.
 //!
 //! A concluded alert means "deadline passed since report R" — a monotone fact
 //! that stays true even if a newer report arrived before expiry. Before raising
@@ -671,7 +673,7 @@ pub fn list(storage: &Storage, now: Epoch) -> Result<WatchStatus> {
 type Frame = Cover<blobencodings::SimpleArchive>;
 
 /// Keep one per placement worker. Only PATCH-backed source covers and the next
-/// rollback recheck deadline survive an observation.
+/// deadline recheck timestamp survive an observation.
 #[derive(Default)]
 pub struct Observer {
     seen: Option<(Frame, Option<(Frame, Frame, Frame)>)>,
@@ -871,45 +873,50 @@ impl Observer {
                 continue;
             };
             let deadline = deadline_ns(reported_at, installed_at, watch.seconds);
-            let time: Inline<inlineencodings::NsTAIInterval> = (deadline, deadline)
-                .try_to_inline()
-                .expect("point interval");
-            // The keyed rule uses its own typed predicates. Keep old ticks
-            // and alert cores usable through a rolling upgrade.
-            macro_rules! sense {
-                ($key:ident, $observed:ident, $silent:ident) => {{
-                    let observed = find!(tick: Id, pattern!(&facts, [{ ?tick @
-                        rules::observed_under: watch_id,
-                        rules::$observed: $key,
-                        rules::latest_report: report,
-                        rules::silence_deadline: time,
-                    }])).next();
-                    if let Some(tick) = observed {
-                        find!(alert: Id, pattern!(&facts, [{ ?alert @
-                            rules::$silent: $key,
-                            rules::silent_after: report,
-                            rules::alerted_in: tick,
-                        }])).next()
-                    } else {
-                        sensed += entity! {
+            if now_ns < deadline {
+                // Defer writing the monotone silence-deadline tick until the
+                // current report actually reaches its deadline. A healthy peer
+                // that publishes a newer report before `deadline` never writes
+                // a tick or triggers a stale rule publication, and a clock
+                // rollback below `deadline` suppresses raising until recheck.
+                recheck_at = Some(recheck_at.map_or(deadline, |t| t.min(deadline)));
+            } else {
+                let time: Inline<inlineencodings::NsTAIInterval> = (deadline, deadline)
+                    .try_to_inline()
+                    .expect("point interval");
+                // The keyed rule uses its own typed predicates. Keep old ticks
+                // and alert cores usable through a rolling upgrade.
+                macro_rules! sense {
+                    ($key:ident, $observed:ident, $silent:ident) => {{
+                        let observed = find!(tick: Id, pattern!(&facts, [{ ?tick @
                             rules::observed_under: watch_id,
                             rules::$observed: $key,
                             rules::latest_report: report,
                             rules::silence_deadline: time,
-                        };
-                        None
-                    }
-                }};
-            }
-            let alert = match peer {
-                HealthEndpoint::Legacy(key) => sense!(key, observed_peer, silent_peer),
-                HealthEndpoint::Keyed(key) => sense!(key, observed_peer_key, silent_peer_key),
-            };
-            if let Some(alert) = alert {
-                if now_ns >= deadline {
+                        }])).next();
+                        if let Some(tick) = observed {
+                            find!(alert: Id, pattern!(&facts, [{ ?alert @
+                                rules::$silent: $key,
+                                rules::silent_after: report,
+                                rules::alerted_in: tick,
+                            }])).next()
+                        } else {
+                            sensed += entity! {
+                                rules::observed_under: watch_id,
+                                rules::$observed: $key,
+                                rules::latest_report: report,
+                                rules::silence_deadline: time,
+                            };
+                            None
+                        }
+                    }};
+                }
+                let alert = match peer {
+                    HealthEndpoint::Legacy(key) => sense!(key, observed_peer, silent_peer),
+                    HealthEndpoint::Keyed(key) => sense!(key, observed_peer_key, silent_peer_key),
+                };
+                if let Some(alert) = alert {
                     raise_candidates.push((peer, report, reported_at, alert));
-                } else {
-                    recheck_at = Some(recheck_at.map_or(deadline, |t| t.min(deadline)));
                 }
             }
             if now_ns < report_fresh_until_ns(reported_at, watch.seconds) {
@@ -1125,13 +1132,12 @@ mod tests {
         (storage, spawn, signer, host)
     }
 
-    fn publish_peer_report(
+    fn publish_report_with_recorder(
         storage: &Storage,
-        peer_signer: &SigningKey,
+        mut recorder: Recorder,
         at: Epoch,
         maintain: bool,
     ) -> Id {
-        let mut recorder = Recorder::new(peer_signer.verifying_key());
         let mut frag = recorder
             .record(
                 at,
@@ -1178,6 +1184,70 @@ mod tests {
             })
             .unwrap();
         report_id
+    }
+
+    fn publish_peer_report(
+        storage: &Storage,
+        peer_signer: &SigningKey,
+        at: Epoch,
+        maintain: bool,
+    ) -> Id {
+        publish_report_with_recorder(
+            storage,
+            Recorder::new(peer_signer.verifying_key()),
+            at,
+            maintain,
+        )
+    }
+
+    fn publish_keyed_peer_report(
+        storage: &Storage,
+        peer_key: Principal,
+        at: Epoch,
+        maintain: bool,
+    ) -> Id {
+        publish_report_with_recorder(storage, Recorder::new_keyed(peer_key), at, maintain)
+    }
+
+    fn maintain_swarm_health(storage: &Storage) {
+        storage
+            .with_store(|store, signer, runtime| {
+                let root = storage.open_collection_write(
+                    store,
+                    SWARM_HEALTH,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let (succinct, rank9) = storage::attach_fact_indexes(store, root)?;
+                let latest = store.attach(
+                    root,
+                    register_coordinates(health_attrs::node.id(), metadata::created_at.id()),
+                )?;
+                runtime.block_on(async {
+                    storage::tolerate_own_lag(store.maintain_attached(succinct, signer).await)?;
+                    storage::tolerate_own_lag(store.maintain_attached(rank9, signer).await)?;
+                    storage::tolerate_own_lag(store.maintain_attached(latest, signer).await)?;
+                    Ok::<(), anyhow::Error>(())
+                })?;
+                store.flush()?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn sensed_ticks(storage: &Storage) -> Vec<(Id, Id)> {
+        let facts = rules_facts(storage);
+        let mut ticks: Vec<(Id, Id)> = find!(
+            (tick: Id, report: Id),
+            pattern!(&facts, [{ ?tick @
+                rules::observed_under: _?watch,
+                rules::latest_report: ?report,
+                rules::silence_deadline: _?deadline,
+            }])
+        )
+        .collect();
+        ticks.sort();
+        ticks
     }
 
     fn poll_rules_driver(storage: &Storage, at: Epoch) -> usize {
@@ -1333,10 +1403,17 @@ mod tests {
         assert_eq!(schedules.len(), 1);
         assert_eq!(schedules[0].anchor, anchor);
         let mut watch = Observer::default();
+        // Before the silence deadline, peer_silence defers tick publication and
+        // retains the shared-collection frame with recheck_at armed.
         watch.observe(&spawn, host, now)?;
-        // Publishing the new observation invalidates the first frame.
+        assert!(matches!(watch.seen, Some((_, Some(_)))));
+        assert!(watch.recheck_at.is_some());
+        assert!(sensed_ticks(&storage).is_empty());
+        // Once the deadline arrives, recheck_at wakes the observer, publishing
+        // the observation invalidates the frame, and the next pass caches it.
+        watch.observe(&spawn, host, later)?;
         assert!(watch.seen.is_none());
-        watch.observe(&spawn, host, now)?;
+        watch.observe(&spawn, host, later)?;
         assert!(matches!(watch.seen, Some((_, Some(_)))));
         idle::Observer::default().observe(&spawn, host, now)?;
         schedule::Observer::default().observe(&spawn, host, now)?;
@@ -1515,15 +1592,24 @@ mod tests {
         let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
 
-        // 1. Sol's 10:00 -> 10:05 -> 10:11 replacement case.
+        // 1. Sol's 10:00 -> 10:05 -> 10:11 replacement case: superseded fresh
+        // report R1 must incur zero tick writes and zero rule publications.
         let _r1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
         let mut obs = Observer::default();
         obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
+        assert!(
+            sensed_ticks(&storage).is_empty(),
+            "fresh report R1 must not write a RULES tick before its deadline"
+        );
 
         let r2 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 50), true);
         obs.observe(&spawn, host, epoch_at_secs(t0 + 51)).unwrap();
+        assert!(
+            sensed_ticks(&storage).is_empty(),
+            "fresh replacement R2 must not write a RULES tick before its deadline"
+        );
 
-        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 0);
         obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         assert!(
             demand_messages(&storage).is_empty(),
@@ -1534,7 +1620,10 @@ mod tests {
             .silent
             .is_empty());
 
-        // 2. At t0 + 110, R2 really goes silent.
+        // 2. At t0 + 110, R2 really goes silent: recheck_at wakes obs to sense
+        // R2, then the rule driver publishes the alert and obs raises.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 110)).unwrap();
+        assert_eq!(sensed_ticks(&storage).len(), 1);
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 110)), 1);
         obs.observe(&spawn, host, epoch_at_secs(t0 + 110)).unwrap();
         let msgs = demand_messages(&storage);
@@ -1596,8 +1685,11 @@ mod tests {
             .unwrap();
         assert_eq!(demand_messages(&storage).len(), 2);
 
-        // 6. Clock rollback: R3's deadline passes at t0 + 190 in driver, then
-        // observer runs with clock rolled back to t0 + 180 -> must NOT raise.
+        // 6. Clock rollback: R3's tick and alert are published at t0 + 190,
+        // then observer runs with clock rolled back to t0 + 180 -> must NOT raise.
+        Observer::default()
+            .observe(&spawn, host, epoch_at_secs(t0 + 190))
+            .unwrap();
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 190)), 1);
         after_recovery
             .observe(&spawn, host, epoch_at_secs(t0 + 180))
@@ -1854,6 +1946,7 @@ mod tests {
         let _a = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
         let mut obs = Observer::default();
         obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
         obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         assert_eq!(demand_messages(&storage).len(), 1);
@@ -1999,6 +2092,7 @@ mod tests {
         let _r1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
         let mut obs = Observer::default();
         obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
 
         // Issue warning directly via observer (writes only Message + Spawn; no RAISED in RULES).
@@ -2091,6 +2185,9 @@ mod tests {
         // advance past max(R_fresh2, watch_b_installed) + 60s.
         let (_, _, watch_b_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
         let next_due = (watch_b_at.to_tai_seconds().ceil() as i64).max(t0 + 80) + 65;
+        resumed
+            .observe(&spawn, host, epoch_at_secs(next_due))
+            .unwrap();
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(next_due)), 1);
         resumed
             .observe(&spawn, host, epoch_at_secs(next_due))
@@ -2146,6 +2243,7 @@ mod tests {
         let _r1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
         let mut obs = Observer::default();
         obs.observe(&spawn, host, epoch_at_secs(t0 + 1)).unwrap();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
         assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
         obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
 
@@ -2180,5 +2278,207 @@ mod tests {
                 .open
                 .contains_key(&HealthEndpoint::Legacy(peer))
         );
+    }
+
+    #[test]
+    fn deferred_sensing_multi_peer_earliest_wakeup_and_healthy_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, spawn, _signer, host) = setup_workspace(&dir, 111);
+        let peer_a_signer = SigningKey::from_bytes(&[112; 32]);
+        let peer_a = HealthEndpoint::Legacy(peer_a_signer.verifying_key().to_inline());
+        let peer_b_signer =
+            triblespace::core::signing::Signer::ml_dsa_44_from_seed(&[113; 32]).unwrap();
+        let peer_b_key = peer_b_signer.public_key().get_handle();
+        let peer_b = HealthEndpoint::Keyed(peer_b_key);
+
+        install(
+            &storage,
+            "multi-peer monitor",
+            WATCHER,
+            host,
+            60,
+            &[peer_a, peer_b],
+        )
+        .unwrap();
+        let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
+        let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
+
+        // Peer B reports at t0 + 20 (deadline t0 + 80), then Peer A reports an
+        // earlier timestamp t0 (deadline t0 + 60): recheck_at must move earlier
+        // to min(t0 + 80, t0 + 60) = t0 + 60 with zero ticks written.
+        let r_b1 = publish_keyed_peer_report(&storage, peer_b_key, epoch_at_secs(t0 + 20), true);
+        let mut obs = Observer::default();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 21)).unwrap();
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 80))));
+        assert!(sensed_ticks(&storage).is_empty());
+
+        let r_a1 = publish_peer_report(&storage, &peer_a_signer, epoch_at_secs(t0), true);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 22)).unwrap();
+        // Second call with unchanged frames arms self.watch and watched_at.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 23)).unwrap();
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 60))));
+        assert!(sensed_ticks(&storage).is_empty());
+
+        // Still before earliest deadline -> fast path skips, zero ticks, zero rules.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 59)).unwrap();
+        assert!(sensed_ticks(&storage).is_empty());
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 100)), 0);
+
+        // At t0 + 60, recheck_at wakes obs for Peer A ONLY; Peer B remains unsensed
+        // and recheck_at advances to Peer B's deadline (t0 + 80).
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
+        let ticks = sensed_ticks(&storage);
+        assert_eq!(ticks.len(), 1, "only Peer A should be sensed at t0 + 60");
+        assert_eq!(ticks[0].1, r_a1);
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 80))));
+
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
+        let msgs = demand_messages(&storage);
+        assert_eq!(msgs.len(), 1, "only Peer A should raise at t0 + 60");
+        assert!(msgs[0].1.contains(&format!("{r_a1:x}")), "{}", msgs[0].1);
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 80))));
+
+        // Peer B publishes a healthy replacement r_b2 at t0 + 70 (deadline t0 + 130):
+        // r_b1 never writes a tick and never triggers a rule publication at t0 + 80.
+        let r_b2 = publish_keyed_peer_report(&storage, peer_b_key, epoch_at_secs(t0 + 70), true);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 71)).unwrap();
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 130))));
+        assert_eq!(sensed_ticks(&storage).len(), 1);
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 80)), 0);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 80)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 1);
+        assert!(
+            sensed_ticks(&storage).iter().all(|(_, rep)| *rep != r_b1),
+            "superseded healthy report r_b1 must never be sensed"
+        );
+
+        // At t0 + 130, Peer B goes silent while Peer A's alert is still open:
+        // recheck_at wakes obs, senses r_b2, and raises Peer B without re-paging Peer A.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 130)).unwrap();
+        let ticks_after = sensed_ticks(&storage);
+        assert_eq!(ticks_after.len(), 2);
+        assert!(ticks_after.iter().any(|(_, rep)| *rep == r_b2));
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 130)), 1);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 130)).unwrap();
+        let msgs_after = demand_messages(&storage);
+        assert_eq!(
+            msgs_after.len(),
+            2,
+            "Peer B should raise without re-paging Peer A"
+        );
+        assert!(
+            msgs_after
+                .iter()
+                .any(|(_, body)| body.contains(&format!("{r_b2:x}"))),
+            "{msgs_after:?}"
+        );
+    }
+
+    #[test]
+    fn deferred_sensing_clock_rollback_and_incomplete_read_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, spawn, _signer, host) = setup_workspace(&dir, 121);
+        let peer_signer = SigningKey::from_bytes(&[122; 32]);
+        let peer = HealthEndpoint::Legacy(peer_signer.verifying_key().to_inline());
+
+        install(&storage, "rollback monitor", WATCHER, host, 60, &[peer]).unwrap();
+        let (_, _, installed_at) = active_watch(&rules_facts(&storage), host).unwrap().unwrap();
+        let t0 = installed_at.to_tai_seconds().ceil() as i64 + 10;
+
+        // 1. Clock rollback BEFORE deadline while self.watch is armed.
+        let r1 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0), true);
+        let mut obs = Observer::default();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 10)).unwrap();
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 11)).unwrap();
+        assert_eq!(obs.watched_at, Some(nanos(epoch_at_secs(t0 + 11))));
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 60))));
+
+        // Roll back to t0 + 5: must not sense, must retain recheck_at = t0 + 60.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 5)).unwrap();
+        assert_eq!(obs.watched_at, Some(nanos(epoch_at_secs(t0 + 5))));
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 60))));
+        assert!(sensed_ticks(&storage).is_empty());
+
+        // Advance to t0 + 59 -> still before deadline; at t0 + 60 -> senses and raises.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 59)).unwrap();
+        assert!(sensed_ticks(&storage).is_empty());
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
+        assert_eq!(sensed_ticks(&storage).len(), 1);
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 60)), 1);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 60)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 1);
+
+        // 2. Recover with r2 at t0 + 70 (deadline t0 + 130), then simulate
+        // tick + alert already published at t0 + 130 while obs rolls back to t0 + 120.
+        let _r2 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 70), true);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 71)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 2);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 72)).unwrap();
+
+        Observer::default()
+            .observe(&spawn, host, epoch_at_secs(t0 + 130))
+            .unwrap();
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 130)), 1);
+
+        // Rollback to t0 + 120 sees the new RULES frame with alert present,
+        // suppresses raising, and keeps recheck_at = t0 + 130.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 120)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 2);
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 130))));
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 125)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 2);
+
+        // Reaching t0 + 130 wakes via recheck_at and raises the existing alert.
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 130)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 3);
+
+        // 3. Earlier retry wakeup on IncompleteAttachedRead: recover with r3 at
+        // t0 + 140 (deadline t0 + 200), then publish unmaintained r4 at t0 + 150.
+        let _r3 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 140), true);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 141)).unwrap();
+        assert_eq!(demand_messages(&storage).len(), 4);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 142)).unwrap();
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 200))));
+
+        let r4 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 150), false);
+        let err = obs
+            .observe(&spawn, host, epoch_at_secs(t0 + 151))
+            .unwrap_err();
+        assert!(
+            err.chain()
+                .any(|c| c.is::<crate::storage::IncompleteAttachedRead>()),
+            "expected IncompleteAttachedRead, got {err:#}"
+        );
+        assert!(
+            obs.retry.is_none(),
+            "IncompleteAttachedRead must not arm the 30s error backoff"
+        );
+
+        // Once SWARM_HEALTH catches up, the immediate next observe() (still
+        // well before t0 + 200) must retry right away and advance recheck_at to
+        // r4's deadline t0 + 210 without sensing r3 at t0 + 200.
+        maintain_swarm_health(&storage);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 152)).unwrap();
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 210))));
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 200)).unwrap();
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 200)), 0);
+        assert_eq!(demand_messages(&storage).len(), 4);
+
+        // 4. Fresh report arriving after an alert already exists for r4 at t0 + 210
+        // cancels raising via the fresh SWARM_HEALTH read.
+        Observer::default()
+            .observe(&spawn, host, epoch_at_secs(t0 + 210))
+            .unwrap();
+        assert_eq!(poll_rules_driver(&storage, epoch_at_secs(t0 + 210)), 1);
+        let _r5 = publish_peer_report(&storage, &peer_signer, epoch_at_secs(t0 + 209), true);
+        obs.observe(&spawn, host, epoch_at_secs(t0 + 210)).unwrap();
+        assert_eq!(
+            demand_messages(&storage).len(),
+            4,
+            "fresh report r5 must suppress raising r4's alert"
+        );
+        assert_eq!(obs.recheck_at, Some(nanos(epoch_at_secs(t0 + 269))));
+        let _ = (r1, r4);
     }
 }
