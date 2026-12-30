@@ -418,7 +418,7 @@ fn the_colony_view_shows_each_peer_its_zooids_and_what_is_unknown() {
         "heard 4 min ago: news path accepted a delivery",
         "silent: news path last beat 40 min ago",
         "nothing heard since this run started",
-        "declared here, no open run",
+        "declared here, no open run · last run started",
         "Unended older runs (1)",
         "this node's own key",
         "its reporter recorded this placement name",

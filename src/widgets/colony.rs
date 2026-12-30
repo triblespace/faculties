@@ -409,7 +409,11 @@ fn draw_peer_zooid(ui: &mut Ui, zooid: &PeerZooid, now: hifitime::Epoch) {
         });
         let mut standing = peers::standing_text(&zooid.standing).to_owned();
         if let Some(started) = zooid.started {
-            standing.push_str(&format!(" · since {}", format_time(started)));
+            standing.push_str(&format!(
+                " · {} {}",
+                peers::started_word(&zooid.standing),
+                format_time(started)
+            ));
         }
         if let Some(declared) = &zooid.declared_elsewhere {
             standing.push_str(&format!(" · declares {declared}"));

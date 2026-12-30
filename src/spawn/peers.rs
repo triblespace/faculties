@@ -724,6 +724,15 @@ pub fn binding_text(binding: Binding) -> &'static str {
     }
 }
 
+/// How the time beside a line reads: an open run's start is when it began
+/// running; without one, it is only when its last run started.
+pub fn started_word(standing: &Standing) -> &'static str {
+    match standing {
+        Standing::OpenRun | Standing::UnendedHistory => "since",
+        Standing::DeclaredNoOpenRun => "last run started",
+    }
+}
+
 /// An observer's report in words.
 pub fn observer_text(observer: &Observer, now: Epoch) -> String {
     format!(
@@ -748,7 +757,13 @@ fn zooid_text(out: &mut String, zooid: &PeerZooid, now: Epoch) {
         standing_text(&zooid.standing)
     );
     if let Some(started) = zooid.started {
-        write!(line, " since {}", crate::care::format_time(started)).unwrap();
+        write!(
+            line,
+            " {} {}",
+            started_word(&zooid.standing),
+            crate::care::format_time(started)
+        )
+        .unwrap();
     }
     write!(line, "  {}", liveness_text(&zooid.liveness, now)).unwrap();
     if let Some(at) = zooid.last_message {
@@ -1209,7 +1224,7 @@ mod tests {
             "heard 2 min ago",
             "silent: news path last beat 30 min ago",
             "nothing heard since this run started",
-            "declared here, no open run",
+            "declared here, no open run last run started",
             "unended older run, not its current one",
             "this node's own key",
             "its reporter recorded this placement name",
