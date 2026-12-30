@@ -1059,7 +1059,7 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn expire(&mut self) {
+    fn expire(&mut self, has_pending: impl Fn(&str) -> bool) {
         let now = Instant::now();
         let delivery = self.delivery.clone();
         let changes = self.tool_list_changes.clone();
@@ -1086,8 +1086,14 @@ impl<'a> Worker<'a> {
             let node_streaming = session.principal == Principal::Node
                 && (delivery.as_ref().is_some_and(|d| d.streaming(id))
                     || changes.as_ref().is_some_and(|c| c.is_streaming(id)));
+            // A node session with an active off-worker host input or pending
+            // operation (such as a multi-gigabyte external import or closure
+            // scan) is actively working, not idle; keep it alive until the
+            // pending call completes, cancels, or the session is deleted.
+            let node_pending = session.principal == Principal::Node && has_pending(id);
             let keep = now.duration_since(session.touched) < self.idle_timeout
                 || node_streaming
+                || node_pending
                 || live_scoped;
             if !keep {
                 if let Some(delivery) = &delivery {
@@ -1216,6 +1222,12 @@ impl<'a> Worker<'a> {
             self.check_scoped(grant, stage)?;
         }
         Ok(())
+    }
+
+    pub(super) fn touch_session(&mut self, session_id: &str) {
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.touched = Instant::now();
+        }
     }
 
     fn dispatch(
@@ -3013,14 +3025,258 @@ mod tests {
         };
 
         // Past idle_timeout: Node session expires, live Scoped session stays.
-        worker.expire();
+        worker.expire(|_| false);
         assert!(!worker.sessions.contains_key("node-sess"));
         assert!(worker.sessions.contains_key("scoped-sess"));
 
         // Once the hosted run grant ends, expire() evicts the Scoped session immediately.
         live.store(false, Ordering::SeqCst);
-        worker.expire();
+        worker.expire(|_| false);
         assert!(!worker.sessions.contains_key("scoped-sess"));
+    }
+
+    #[test]
+    fn pending_node_session_survives_idle_timeout_while_work_runs_and_still_cancels_on_delete() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        struct ParkState {
+            started: std::sync::mpsc::SyncSender<()>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            cancelled_seen: Arc<AtomicBool>,
+        }
+        struct ParkFaculty {
+            state: Arc<ParkState>,
+        }
+        impl Faculty for ParkFaculty {
+            fn tools(&self) -> &[super::super::Tool] {
+                &[
+                    super::super::Tool {
+                        name: "slow_scan",
+                        description: "offloaded scan",
+                        input_schema: r#"{"type":"object","properties":{}}"#,
+                    },
+                    super::super::Tool {
+                        name: "quick_ping",
+                        description: "fast call",
+                        input_schema: r#"{"type":"object","properties":{}}"#,
+                    },
+                ]
+            }
+            fn prepare_pending(
+                &self,
+                name: &str,
+                _arguments: super::super::Bytes,
+            ) -> Result<Option<super::super::PendingWork<'_>>> {
+                if name != "slow_scan" {
+                    return Ok(None);
+                }
+                let rx = self
+                    .state
+                    .release
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("release receiver");
+                let started = self.state.started.clone();
+                let cancelled_seen = self.state.cancelled_seen.clone();
+                Ok(Some(super::super::PendingWork {
+                    wait: Box::new(move |cancelled| {
+                        let _ = started.send(());
+                        loop {
+                            if cancelled.load(Ordering::Acquire) {
+                                cancelled_seen.store(true, Ordering::Release);
+                                bail!("cancelled");
+                            }
+                            match rx.recv_timeout(Duration::from_millis(10)) {
+                                Ok(()) => return Ok(()),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    bail!("disconnected")
+                                }
+                            }
+                        }
+                    }),
+                    finish: Box::new(move |out| out.text("scan_complete")),
+                }))
+            }
+            fn call(
+                &self,
+                name: &str,
+                _arguments: super::super::Bytes,
+                out: &mut crate::out::Out<'_>,
+            ) -> Result<()> {
+                match name {
+                    "quick_ping" => out.text("pong"),
+                    _ => bail!("unexpected direct call {name}"),
+                }
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cancelled_seen = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(ParkState {
+            started: started_tx,
+            release: Mutex::new(Some(release_rx)),
+            cancelled_seen: cancelled_seen.clone(),
+        });
+
+        let token = "test-pending-idle-token-not-secret";
+        let mut config = Config::new(
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            BearerToken::new(token).unwrap(),
+        );
+        config.session_idle_timeout = Duration::from_millis(80);
+        let endpoint = Endpoint::bind(config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let (stop, mut stopping) = tokio::sync::watch::channel(false);
+        let state_w = state.clone();
+        let worker = std::thread::spawn(move || {
+            let faculty = ParkFaculty { state: state_w };
+            endpoint
+                .serve_until(&[&faculty], async move {
+                    let _ = stopping.changed().await;
+                })
+                .unwrap();
+        });
+
+        let raw_req = move |method: &str,
+                            session: Option<&str>,
+                            body: &str|
+              -> (u16, Option<String>, String) {
+            use std::io::{Read as _, Write as _};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut head = format!(
+                "{method} / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\n"
+            );
+            if let Some(s) = session {
+                head.push_str(&format!(
+                    "Mcp-Session-Id: {s}\r\nMCP-Protocol-Version: 2025-06-18\r\n"
+                ));
+            }
+            if !body.is_empty() {
+                head.push_str("Content-Type: application/json\r\n");
+                head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            head.push_str("Connection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            if !body.is_empty() {
+                stream.write_all(body.as_bytes()).unwrap();
+            }
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            let status = resp
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            let sid = resp.split("\r\n\r\n").next().and_then(|h| {
+                h.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| v.trim().to_owned())
+                })
+            });
+            (status, sid, resp)
+        };
+
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+        // Open two node sessions: s_scan (runs slow_scan) and s_idle (sits idle).
+        let (st, Some(s_scan), _) = raw_req("POST", None, init) else {
+            panic!("init s_scan failed");
+        };
+        assert_eq!(st, 200);
+        assert_eq!(raw_req("POST", Some(&s_scan), initialized).0, 202);
+
+        let (st, Some(s_idle), _) = raw_req("POST", None, init) else {
+            panic!("init s_idle failed");
+        };
+        assert_eq!(st, 200);
+        assert_eq!(raw_req("POST", Some(&s_idle), initialized).0, 202);
+
+        // Start slow_scan on s_scan in background.
+        let s_scan_bg = s_scan.clone();
+        let bg = std::thread::spawn(move || {
+            raw_req(
+                "POST",
+                Some(&s_scan_bg),
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow_scan","arguments":{}}}"#,
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow_scan entered wait");
+
+        // Wait past session_idle_timeout (80ms) and trigger worker.expire() via a fresh session.
+        std::thread::sleep(Duration::from_millis(140));
+        let (st, Some(s_probe), _) = raw_req("POST", None, init) else {
+            panic!("init s_probe failed");
+        };
+        assert_eq!(st, 200);
+        assert_eq!(raw_req("POST", Some(&s_probe), initialized).0, 202);
+        let (ping_st, _, ping_resp) = raw_req(
+            "POST",
+            Some(&s_probe),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"quick_ping","arguments":{}}}"#,
+        );
+        assert_eq!(ping_st, 200);
+        assert!(ping_resp.contains("pong"), "{ping_resp}");
+
+        // The truly idle session must have been evicted, while s_scan survives and completes.
+        let (idle_st, _, _) = raw_req(
+            "POST",
+            Some(&s_idle),
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"quick_ping","arguments":{}}}"#,
+        );
+        assert_eq!(
+            idle_st, 404,
+            "idle session without pending work must expire"
+        );
+
+        release_tx.send(()).unwrap();
+        let (scan_st, _, scan_resp) = bg.join().unwrap();
+        assert_eq!(
+            scan_st, 200,
+            "pending node session must survive idle_timeout: {scan_resp}"
+        );
+        assert!(scan_resp.contains("scan_complete"), "{scan_resp}");
+        assert!(!cancelled_seen.load(Ordering::Acquire));
+
+        // Explicit DELETE on a parked session must still cancel it immediately.
+        let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+        *state.release.lock().unwrap() = Some(release_rx2);
+        let s_scan_bg2 = s_scan.clone();
+        let bg2 = std::thread::spawn(move || {
+            raw_req(
+                "POST",
+                Some(&s_scan_bg2),
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"slow_scan","arguments":{}}}"#,
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second slow_scan entered wait");
+        let (del_st, _, _) = raw_req("DELETE", Some(&s_scan), "");
+        assert_eq!(del_st, 204);
+        let (cancel_st, _, cancel_resp) = bg2.join().unwrap();
+        assert_eq!(cancel_st, 200);
+        assert!(cancel_resp.contains("-32800"), "{cancel_resp}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cancelled_seen.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cancelled_seen.load(Ordering::Acquire));
+        drop(release_tx2);
+
+        let _ = stop.send(true);
+        worker.join().unwrap();
     }
 
     #[test]

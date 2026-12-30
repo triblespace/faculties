@@ -195,6 +195,11 @@ impl<'a> Inputs<'a> {
                 .any(|p| p.session == session && p.call.id == request_id)
     }
 
+    fn has_pending_session(&self, session: &str) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.session == session)
+            || self.pending.values().any(|p| p.session == session)
+    }
+
     fn cancel(&mut self) {
         if let Some(wait) = self.waiting.take() {
             let frame = error_response(
@@ -247,7 +252,7 @@ impl<'a> Inputs<'a> {
     }
 
     pub(super) fn handle(&mut self, worker: &mut Worker<'a>, event: Inbox) {
-        worker.expire();
+        worker.expire(|id| self.has_pending_session(id));
         self.cancel_missing_sessions(worker);
         match event {
             Inbox::Stopping => {
@@ -275,6 +280,7 @@ impl<'a> Inputs<'a> {
                     let result = collect_native(wait.call.budget, &AtomicBool::new(false), |out| {
                         (wait.finish)(bytes?, out)
                     });
+                    worker.touch_session(&wait.session);
                     let response = reply(Call::reply(
                         wait.call.limits,
                         &wait.call.id,
@@ -298,6 +304,7 @@ impl<'a> Inputs<'a> {
                     wait_result?;
                     (entry.finish)(out)
                 });
+                worker.touch_session(&entry.session);
                 let response = reply(Call::reply(
                     entry.call.limits,
                     &entry.call.id,
