@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- The dashboard is read-only. The Goals board remains visible. The priority
+  game is available through the Goals tools. Dashboard captures omit the game
+  card, so Decisions now follows Goals. The viewer no longer takes an author
+  or exposes write actions to hosts.
+
 - A new zooid's name comes from its brief (its hash as two proquints); the
   spawner no longer chooses it. `zooid spawn --name` and the `zooid_spawn`
   tool's `name` address someone already here: a zooid that exists

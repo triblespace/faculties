@@ -48,7 +48,6 @@ fn target_inventory_and_original_dashboard_order_are_explicit() {
             "knowledge-health",
             "knowledge",
             "goals",
-            "priority-game",
             "decisions",
             "mail",
             "events",
@@ -185,7 +184,6 @@ fn dashboard_capture_labels_follow_rendered_card_order() {
     for (title, name) in [
         ("Quota", "quota"),
         ("Goals", "goals"),
-        ("Priority game", "priority-game"),
         ("Decisions", "decisions"),
         ("Schemas", "schemas"),
     ] {

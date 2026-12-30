@@ -29,7 +29,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "goals_priority_pair",
-        description: "Offer two open goals with no priority path between them, using the viewer's priority game. Read details with goals_show, then vote with goals_prioritize or pass the two IDs in skip next time. This read records nothing.",
+        description: "Offer two open goals with no priority path between them. Read details with goals_show, then vote with goals_prioritize or pass the two IDs in skip next time. This read records nothing.",
         input_schema: r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0,"maximum":9223372036854775807,"description":"Optional repeatable tie-break seed."},"skip":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","pattern":"^[a-fA-F0-9]{32}$"}},"description":"Pairs of full goal IDs to omit on this call, in either order."}},"additionalProperties":false}"#,
     },
     Tool {

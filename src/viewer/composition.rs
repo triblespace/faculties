@@ -1,15 +1,12 @@
 //! One shared composition for the dashboard, focused CLI wrappers and MCP.
 
 use super::{Target, Viewer};
-use crate::goals::Goals;
-use crate::storage::Storage;
 use crate::widgets::{
     BranchTimeline, CodeViewer, ColonyViewer, DecisionsPanel, DiagnosticsViewer, DiscordViewer, EventsViewer,
-    FilesViewer, GameWrite, GoalsBoard, KnowledgeHealthViewer, KnowledgeViewer, MailViewer,
-    MemoryViewer, MessagesPanel, PriorityGame, ProfilesViewer, RelationsViewer, RulesViewer,
+    FilesViewer, GoalsBoard, KnowledgeHealthViewer, KnowledgeViewer, MailViewer,
+    MemoryViewer, MessagesPanel, ProfilesViewer, RelationsViewer, RulesViewer,
     SchemasViewer, SourceKey, StorageState, TeamsViewer, TimelineSource, WidgetContext,
 };
-use std::sync::Arc;
 use triblespace::prelude::Id;
 use GORBIE::prelude::*;
 use GORBIE::state::StateId;
@@ -51,66 +48,34 @@ pub fn compose(nb: &mut NotebookCtx, viewer: &Viewer, target: Target) {
         },
     );
 
-    compose_hosted(
-        nb,
-        target,
-        Standalone {
-            storage,
-            persona: viewer.persona.as_deref().map(Arc::from),
-        },
-    );
+    compose_hosted(nb, target, Standalone { storage });
 }
 
-/// An action a widget asks its host to perform. File actions resolve against
-/// the exact clicked observation; a priority answer is an ordinary Goals
-/// write the host performs with its own storage and identity.
+/// File navigation against the exact observation clicked in the viewer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostAction {
     KnowledgeLink(String),
     Entity(Id),
-    /// Rank `higher` over `lower`, as `Goals::prioritize` does. `Err` is a
-    /// refused write (a cycle, or a child ranked under its parent).
-    Prioritize {
-        higher: Id,
-        lower: Id,
-    },
-    /// Say the goal is unclear to the host's identity, as
-    /// `Goals::mark_unclear` does: an attributed note tagged `unclear`
-    /// asking for an explanation. It ranks nothing and moves no status.
-    MarkGoalUnclear {
-        goal: Id,
-    },
-    /// Flag the goal for review because it may no longer apply, as
-    /// `Goals::mark_recheck` does: an attributed note tagged `recheck`.
-    /// It ranks nothing and moves no status.
-    MarkGoalRecheck {
-        goal: Id,
-    },
 }
 
-/// Perform one Goals write a widget asked for, with the host's own storage
-/// and identity. Every host calls this so they all write the same observation;
-/// `None` means the action is not a storage write (opening a file or link),
-/// which the host handles itself.
-pub fn perform_storage_action(
-    storage: &Storage,
-    persona: Option<&str>,
-    action: &HostAction,
-) -> Option<Result<(), String>> {
-    let goals = || Goals::with_storage(storage.clone());
-    let written = match action {
-        HostAction::KnowledgeLink(_) | HostAction::Entity(_) => return None,
-        HostAction::Prioritize { higher, lower } => goals()
-            .prioritize(&format!("{higher:x}"), &format!("{lower:x}"), persona)
-            .map(drop),
-        HostAction::MarkGoalUnclear { goal } => goals()
-            .mark_unclear(&format!("{goal:x}"), persona)
-            .map(drop),
-        HostAction::MarkGoalRecheck { goal } => goals()
-            .mark_recheck(&format!("{goal:x}"), persona)
-            .map(drop),
-    };
-    Some(written.map_err(|error| format!("{error:#}")))
+impl HostAction {
+    /// Resolve an export without access to the host's writer. Embedded hosts
+    /// revalidate the workspace before writing a preview or invoking the OS.
+    pub fn open_with(
+        self,
+        sources: WidgetContext<'_>,
+        before_export: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let files = sources
+            .dataset(SourceKey::Files)
+            .ok_or_else(|| "Files are unavailable.".to_owned())?;
+        match self {
+            Self::KnowledgeLink(selector) => {
+                KnowledgeViewer::open_file_with(files, &selector, before_export)
+            }
+            Self::Entity(entity) => FilesViewer::open_entity_with(files, entity, before_export),
+        }
+    }
 }
 
 /// Supplies one frozen render boundary and its selection generation. App hosts
@@ -132,7 +97,6 @@ pub trait Host: Clone + 'static {
 #[derive(Clone)]
 struct Standalone {
     storage: StateId<StorageState>,
-    persona: Option<Arc<str>>,
 }
 
 impl Host for Standalone {
@@ -147,40 +111,8 @@ impl Host for Standalone {
         ),
     ) {
         let mut state = self.storage.read_mut(ctx);
-        let storage = state.storage().clone();
         let sources = state.context();
-        let persona = self.persona.as_deref();
-        let mut perform = |action| perform(&storage, persona, sources, action);
-        render(ctx, sources, 0, &mut perform);
-    }
-}
-
-/// Perform one action for the standalone host, synchronously. A Goals
-/// write moves the pile stamp, so the next render observes it.
-fn perform(
-    storage: &Storage,
-    persona: Option<&str>,
-    sources: WidgetContext<'_>,
-    action: HostAction,
-) -> Result<(), String> {
-    let files = || {
-        sources
-            .dataset(SourceKey::Files)
-            .ok_or_else(|| "Files are unavailable.".to_owned())
-    };
-    if let Some(written) = perform_storage_action(storage, persona, &action) {
-        return written;
-    }
-    match action {
-        HostAction::KnowledgeLink(selector) => {
-            KnowledgeViewer::open_file_with(files()?, &selector, || Ok(()))
-        }
-        HostAction::Entity(entity) => FilesViewer::open_entity_with(files()?, entity, || Ok(())),
-        HostAction::Prioritize { .. }
-        | HostAction::MarkGoalUnclear { .. }
-        | HostAction::MarkGoalRecheck { .. } => {
-            unreachable!("Goals writes are storage actions")
-        }
+        render(ctx, sources, 0, &mut |action| action.open_with(sources, || Ok(())));
     }
 }
 
@@ -403,30 +335,6 @@ pub fn compose_hosted(nb: &mut NotebookCtx, target: Target, host: impl Host) {
         card(
             nb,
             host.clone(),
-            "priority-game",
-            &[SourceKey::Goals],
-            PriorityGame::default,
-            move |ctx, game, sources, act| {
-                let Some(view) = sources.dataset(SourceKey::Goals) else {
-                    return;
-                };
-                game.render(ctx, view, |answer| {
-                    act(match answer {
-                        GameWrite::Prioritize { higher, lower } => {
-                            HostAction::Prioritize { higher, lower }
-                        }
-                        GameWrite::Unclear(goal) => HostAction::MarkGoalUnclear { goal },
-                        GameWrite::Recheck(goal) => HostAction::MarkGoalRecheck { goal },
-                    })
-                });
-            },
-        );
-    }
-
-    if target == Target::Dashboard {
-        card(
-            nb,
-            host.clone(),
             "decisions",
             &[SourceKey::Decisions],
             DecisionsPanel::default,
@@ -633,6 +541,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_actions_require_the_clicked_files_view_before_export() {
+        let state = StorageState::for_sources("unused.pile", [SourceKey::Goals]);
+        for action in [
+            HostAction::Entity(triblespace::prelude::genid().id),
+            HostAction::KnowledgeLink("missing".into()),
+        ] {
+            let error = action
+                .open_with(state.loaded_context(), || panic!("export without a Files view"))
+                .unwrap_err();
+            assert_eq!(error, "Files are unavailable.");
+        }
+    }
+
+    #[test]
     fn selection_generation_resets_navigation_even_when_returning_to_same_workspace() {
         let mut selected = Selected {
             generation: None,
@@ -643,139 +565,6 @@ mod tests {
         assert!(selected.for_generation(2, Vec::new).is_empty());
         selected.value.push(20);
         assert!(selected.for_generation(3, Vec::new).is_empty());
-    }
-
-    /// The standalone host performs a priority answer as an ordinary Goals
-    /// write; the next observation reads the edge, and a refused write comes
-    /// back as the error the game shows.
-    #[test]
-    fn standalone_prioritize_writes_an_edge_the_next_view_reads() {
-        let directory = tempfile::tempdir().unwrap();
-        let pile = directory.path().join("game.pile");
-        let key = directory.path().join("game.key");
-        std::fs::File::create(&pile).unwrap();
-        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
-        let storage = Storage::new(pile, Some(key));
-        let goals = Goals::with_storage(storage.clone());
-        let alpha = goals.add("alpha", Default::default()).unwrap().goal;
-        let beta = goals.add("beta", Default::default()).unwrap().goal;
-        let parent = format!("{alpha:x}");
-        let child = goals
-            .add(
-                "child",
-                crate::goals::AddOptions {
-                    parent: Some(&parent),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .goal;
-
-        let mut state = StorageState::with_storage(storage, [SourceKey::Goals]);
-        let view = state.context().dataset(SourceKey::Goals).unwrap();
-        assert!(crate::goals::active_priority_edges(view.facts).is_empty());
-
-        perform(
-            state.storage(),
-            None,
-            state.loaded_context(),
-            HostAction::Prioritize {
-                higher: alpha,
-                lower: beta,
-            },
-        )
-        .unwrap();
-        let view = state.context().dataset(SourceKey::Goals).unwrap();
-        assert_eq!(
-            crate::goals::active_priority_edges(view.facts),
-            std::collections::BTreeSet::from([(alpha, beta)])
-        );
-
-        let refused = perform(
-            state.storage(),
-            None,
-            state.loaded_context(),
-            HostAction::Prioritize {
-                higher: alpha,
-                lower: child,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            refused.contains("children are implicitly prioritized"),
-            "{refused}"
-        );
-    }
-
-    /// The standalone host writes an unclear answer as an attributed note
-    /// the next view reads as unclear, with no priority edge.
-    #[test]
-    fn standalone_unclear_writes_a_note_the_next_view_reads() {
-        let directory = tempfile::tempdir().unwrap();
-        let pile = directory.path().join("unclear.pile");
-        let key = directory.path().join("unclear.key");
-        std::fs::File::create(&pile).unwrap();
-        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
-        let storage = Storage::new(pile, Some(key));
-        let goal = Goals::with_storage(storage.clone())
-            .add("puzzling", Default::default())
-            .unwrap()
-            .goal;
-
-        let mut state = StorageState::with_storage(storage, [SourceKey::Goals]);
-        let view = state.context().dataset(SourceKey::Goals).unwrap();
-        assert!(crate::goals::unclear_goals(view.facts).is_empty());
-        perform(
-            state.storage(),
-            None,
-            state.loaded_context(),
-            HostAction::MarkGoalUnclear { goal },
-        )
-        .unwrap();
-        let view = state.context().dataset(SourceKey::Goals).unwrap();
-        assert_eq!(
-            crate::goals::unclear_goals(view.facts),
-            std::collections::BTreeSet::from([goal])
-        );
-        assert!(crate::goals::active_priority_edges(view.facts).is_empty());
-    }
-
-    /// The standalone host writes a recheck answer as an attributed note
-    /// the next view reads as recheck, with no priority edge and no status change.
-    #[test]
-    fn standalone_recheck_writes_a_note_without_closing_or_prioritizing() {
-        let directory = tempfile::tempdir().unwrap();
-        let pile = directory.path().join("recheck.pile");
-        let key = directory.path().join("recheck.key");
-        std::fs::File::create(&pile).unwrap();
-        crate::storage::initialize_signer(&pile, Some(&key)).unwrap();
-        let storage = Storage::new(pile, Some(key));
-        let goal = Goals::with_storage(storage.clone())
-            .add("maybe obsolete", Default::default())
-            .unwrap()
-            .goal;
-
-        let mut state = StorageState::with_storage(storage, [SourceKey::Goals]);
-        let view = state.context().dataset(SourceKey::Goals).unwrap();
-        assert!(crate::goals::recheck_goals(view.facts).is_empty());
-        perform(
-            state.storage(),
-            None,
-            state.loaded_context(),
-            HostAction::MarkGoalRecheck { goal },
-        )
-        .unwrap();
-        let view = state.context().dataset(SourceKey::Goals).unwrap();
-        assert_eq!(
-            crate::goals::recheck_goals(view.facts),
-            std::collections::BTreeSet::from([goal])
-        );
-        assert!(crate::goals::active_priority_edges(view.facts).is_empty());
-        let statuses = Goals::with_storage(state.storage().clone())
-            .goal_states()
-            .unwrap();
-        let state_row = statuses.iter().find(|s| s.goal == goal).unwrap();
-        assert_eq!(state_row.status.as_deref(), Some("todo"));
     }
 
     #[test]

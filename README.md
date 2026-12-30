@@ -375,8 +375,9 @@ existing public service; that integration is a distinct hosting step.
 #### Playing the priority game through MCP
 
 Call `goals_priority_pair` with `{}` to get two open goals and their IDs.
-The viewer and MCP use the same picker. It skips pairs already ordered by
-a priority path or parent links, and goals awaiting clarification or review.
+The viewer is read-only. The hosted and guest tools share a picker.
+It skips pairs already ordered by a priority path or parent links, and
+goals awaiting clarification or review.
 Use `goals_show` for context. To choose, call `goals_prioritize` with
 `higher`, `over` and your `persona`. To pass, include both full IDs in the
 next request, for example `{"skip":[["<first id>","<second id>"]]}`.
