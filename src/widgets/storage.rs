@@ -39,8 +39,8 @@ use GORBIE::prelude::CardCtx;
 
 use crate::collection_names::open_configured;
 use crate::schemas::atlas::DEFAULT_SCOPE_ID as SCHEMAS_SCOPE_ID;
-use crate::schemas::code::DEFAULT_SCOPE_ID as CODE_SCOPE_ID;
 use crate::schemas::blockdag::DEFAULT_SCOPE_ID as ARCHIVE_SCOPE_ID;
+use crate::schemas::code::DEFAULT_SCOPE_ID as CODE_SCOPE_ID;
 use crate::schemas::cognition::DEFAULT_SCOPE_ID as COGNITION_SCOPE_ID;
 use crate::schemas::compass::DEFAULT_SCOPE_ID as GOALS_SCOPE_ID;
 use crate::schemas::decide::DEFAULT_SCOPE_ID as DECISIONS_SCOPE_ID;
@@ -55,6 +55,7 @@ use crate::schemas::quota::DEFAULT_SCOPE_ID as QUOTA_SCOPE_ID;
 use crate::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE_ID;
 use crate::schemas::rules::DEFAULT_SCOPE_ID as RULES_SCOPE_ID;
 use crate::schemas::spawn::DEFAULT_SCOPE_ID as SPAWN_SCOPE_ID;
+use crate::schemas::swarm_health::DEFAULT_SCOPE_ID as HEALTH_SCOPE_ID;
 use crate::schemas::teams::DEFAULT_SCOPE_ID as TEAMS_SCOPE_ID;
 use crate::schemas::wiki::DEFAULT_SCOPE_ID as KNOWLEDGE_SCOPE_ID;
 use crate::secrets::{storage as secret_storage, SecretsSnapshot};
@@ -63,6 +64,7 @@ use crate::storage::{
 };
 
 mod reader;
+pub use crate::spawn::peers::LocalNode;
 pub use reader::WidgetReader;
 type PileSnapshot = WidgetReader;
 
@@ -95,11 +97,14 @@ pub enum SourceKey {
     Teams,
     Diagnostics,
     Knowledge,
+    /// Swarm health: each node's reports and each zooid's news path, with
+    /// the maintained `(node, created_at)` register over them.
+    Health,
 }
 
 impl SourceKey {
     /// Every logical input understood by the viewer core.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Archive,
         Self::Schemas,
         Self::Goals,
@@ -121,6 +126,7 @@ impl SourceKey {
         Self::Teams,
         Self::Diagnostics,
         Self::Knowledge,
+        Self::Health,
     ];
 
     /// Logical inputs that must accompany this source for rendering. Storage
@@ -260,6 +266,7 @@ pub struct WidgetContext<'a> {
     datasets: Option<&'a BTreeMap<SourceKey, LoadedDataset>>,
     routed_but_unavailable: Option<&'a BTreeSet<SourceKey>>,
     secrets: Option<&'a LoadedSecrets>,
+    local: Option<LocalNode>,
 }
 
 impl<'a> WidgetContext<'a> {
@@ -299,6 +306,12 @@ impl<'a> WidgetContext<'a> {
     /// and prepared indexes share their underlying observation.
     pub(super) fn owned_dataset(&self, key: SourceKey) -> Option<LoadedDataset> {
         self.datasets?.get(&key).cloned()
+    }
+
+    /// The node this observation was read as, by its placement name and its
+    /// health endpoint; `None` when the observation does not know it.
+    pub fn local_node(&self) -> Option<LocalNode> {
+        self.local
     }
 
     /// Return the explicitly configured readable Secrets collection.
@@ -439,6 +452,25 @@ struct LoadedInputs {
     unavailable: BTreeSet<SourceKey>,
     datasets: BTreeMap<SourceKey, LoadedDataset>,
     secrets: Option<LoadedSecrets>,
+    /// The node the observation was read as, by both of its names.
+    local: Option<LocalNode>,
+}
+
+/// The node a key reads as: its placement name and its health endpoint.
+fn local_node(id: &crate::storage::NodeId) -> LocalNode {
+    LocalNode {
+        place: id
+            .place()
+            .map(|key| triblespace::prelude::Inline::new(key.to_bytes())),
+        endpoint: match id {
+            crate::storage::NodeId::Legacy(key) => crate::schemas::HealthEndpoint::Legacy(
+                triblespace::prelude::Inline::new(key.to_bytes()),
+            ),
+            crate::storage::NodeId::Keyed { public, .. } => {
+                crate::schemas::HealthEndpoint::Keyed(public.get_handle())
+            }
+        },
+    }
 }
 
 /// A host-owned frozen observation. It owns native views, never a pile, peer,
@@ -470,6 +502,7 @@ impl WorkspaceObservation {
             datasets: Some(&self.0.datasets),
             secrets: self.0.secrets.as_ref(),
             routed_but_unavailable: Some(&self.0.unavailable),
+            local: self.0.local,
         }
     }
 
@@ -577,7 +610,12 @@ impl WorkspaceObservation {
                 (pile.snapshot().map_err(|error| error.to_string())?, None)
             }
         };
-        read_inputs(WidgetReader::Resident(snapshot), secrets, prepared, true).map(Self)
+        read_inputs(WidgetReader::Resident(snapshot), secrets, prepared, true).map(|inputs| {
+            Self(LoadedInputs {
+                local: Some(local_node(&node)),
+                ..inputs
+            })
+        })
     }
 }
 
@@ -706,6 +744,11 @@ const COLLECTION_SOURCE_CATALOG: &[CollectionSource] = &[
         scope: KNOWLEDGE_SCOPE_ID,
         label: "Knowledge",
     },
+    CollectionSource {
+        key: SourceKey::Health,
+        scope: HEALTH_SCOPE_ID,
+        label: "Swarm health",
+    },
 ];
 
 fn collection_scopes(sources: &BTreeSet<SourceKey>) -> Vec<(Id, &'static str)> {
@@ -736,6 +779,7 @@ pub struct StorageState {
     pile_path_text: String,
     stamp: Option<FileStamp>,
     error: Option<String>,
+    local: Option<LocalNode>,
 }
 
 impl StorageState {
@@ -780,6 +824,7 @@ impl StorageState {
             pile_path_text,
             stamp: None,
             error: None,
+            local: None,
         }
     }
 
@@ -852,6 +897,7 @@ impl StorageState {
             routed_but_unavailable: (self.workspace_only && self.datasets.is_some())
                 .then_some(&self.unavailable),
             secrets: self.secrets.as_ref(),
+            local: self.local,
         }
     }
 
@@ -907,6 +953,12 @@ impl StorageState {
                 self.secrets = inputs.secrets;
                 self.stamp = Some(stamp);
                 self.error = None;
+                // Which host this is; a node without a readable key is none.
+                self.local = self
+                    .storage
+                    .node_key()
+                    .ok()
+                    .map(|key| local_node(&key.id()));
             }
             Err(error) => {
                 self.error = Some(error);
@@ -1225,6 +1277,7 @@ struct PreparedInputs {
         Collection<Rank9AcceleratedSuccinctArchiveBlob>,
     )>,
     goals_register: Option<Collection<LwwRegisterBlob>>,
+    health_register: Option<Collection<LwwRegisterBlob>>,
     knowledge_latest: Option<Collection<LatestBlob>>,
 }
 
@@ -1247,6 +1300,7 @@ where
     let mut sources = requested.clone();
     let mut collections = Vec::new();
     let mut goals_register = None;
+    let mut health_register = None;
     let mut knowledge_latest = None;
     for (scope, label) in collection_scopes(&sources) {
         let registration = (|| {
@@ -1262,6 +1316,20 @@ where
                 goals_register = Some(
                     crate::goals::status_register_for_source(pile, source)
                         .map_err(|error| format!("attach Goals status: {error:#}"))?,
+                );
+            }
+            if scope == HEALTH_SCOPE_ID {
+                // The register maintenance keeps for swarm health
+                // (maintenance/workspace.rs); attaching it again is idempotent.
+                health_register = Some(
+                    pile.attach(
+                        source,
+                        triblespace::core::collection::lww_register::register_coordinates(
+                            crate::schemas::swarm_health::attrs::node.id(),
+                            triblespace::core::metadata::created_at.id(),
+                        ),
+                    )
+                    .map_err(|error| format!("attach Swarm health latest: {error:#}"))?,
                 );
             }
             if scope == KNOWLEDGE_SCOPE_ID {
@@ -1284,6 +1352,7 @@ where
         unavailable,
         collections,
         goals_register,
+        health_register,
         knowledge_latest,
     })
 }
@@ -1299,6 +1368,7 @@ fn read_inputs(
         mut unavailable,
         collections,
         goals_register,
+        health_register,
         knowledge_latest,
     } = prepared;
     let secrets = match secrets {
@@ -1358,6 +1428,24 @@ fn read_inputs(
                     );
                 }
             }
+            if scope == HEALTH_SCOPE_ID {
+                if let Some(target) = health_register {
+                    let collection = snapshot
+                        .attached_acquiring(target)
+                        .map_err(|e| e.to_string())?;
+                    let index = collection.view::<LwwIndex>().map_err(|e| e.to_string())?;
+                    let latest_unread = collection.residual().clone();
+                    notes.extend(index_note("Swarm health latest", &latest_unread, &unread));
+                    revision.include_attached(&collection, &latest_unread);
+                    lww.insert(
+                        (
+                            crate::schemas::swarm_health::attrs::node.id(),
+                            triblespace::core::metadata::created_at.id(),
+                        ),
+                        index.query().map_err(|e| e.to_string())?,
+                    );
+                }
+            }
             if scope == KNOWLEDGE_SCOPE_ID {
                 if let Some(target) = knowledge_latest {
                     let collection = snapshot
@@ -1405,6 +1493,7 @@ fn read_inputs(
         datasets,
         secrets,
         unavailable,
+        local: None,
     })
 }
 

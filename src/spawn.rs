@@ -29,6 +29,7 @@ pub mod lived;
 pub mod mcp;
 pub mod occurrence;
 pub mod operations;
+pub mod peers;
 pub mod rebrief;
 mod rights;
 pub mod wake_files;

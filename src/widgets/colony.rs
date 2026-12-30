@@ -5,6 +5,9 @@ use crate::spawn::colony::{
     ParentView, WorkerLine,
 };
 use crate::spawn::lived::{self, Body, Direction, History, Lived, Turn};
+use crate::spawn::peers::{
+    self, peers_view, Liveness, LocalNode, Peer, PeerRoles, PeerZooid, PeersView, Standing,
+};
 use crate::spawn::TextHandle;
 use crate::widgets::storage::LoadedDataset;
 use crate::widgets::{DatasetRevision, DatasetView, SourceKey, WidgetContext};
@@ -25,16 +28,20 @@ pub(crate) const INPUTS: [SourceKey; 4] = [
     SourceKey::Relations,
 ];
 
-/// What the Colony target observes: the overview's inputs, and the Archive a
-/// run's lived history is read from when someone opens it. The overview
-/// never waits on the Archive.
-pub(crate) const SOURCES: [SourceKey; 5] = [
+/// What the Colony target observes: the overview's inputs, swarm health for
+/// the peer view, and the Archive a run's lived history is read from when
+/// someone opens it. The overview never waits on the Archive or on health.
+pub(crate) const SOURCES: [SourceKey; 6] = [
     SourceKey::Spawn,
     SourceKey::Goals,
     SourceKey::Messages,
     SourceKey::Relations,
+    SourceKey::Health,
     SourceKey::Archive,
 ];
+
+/// What the peer view reads.
+const PEER_INPUTS: [SourceKey; 3] = [SourceKey::Spawn, SourceKey::Health, SourceKey::Messages];
 
 /// What a lived history reads: the run's Spawn facts and the Archive.
 const CONTEXT_INPUTS: [SourceKey; 2] = [SourceKey::Spawn, SourceKey::Archive];
@@ -54,7 +61,19 @@ pub struct ColonyViewer {
     >,
     /// The lived history of each run someone opened, by run.
     contexts: HashMap<Id, ContextPanel>,
+    /// The colony peer by peer, read once per observation.
+    peers: ComputedState<Option<(PeerRevisions, Result<PeersView, String>)>>,
 }
+
+/// The peer view's inputs, and the minute it was dated at: ages and
+/// freshness move with the clock even when no record arrives.
+type PeerRevisions = (
+    ([(Option<DatasetRevision>, bool); 3], Option<LocalNode>),
+    u64,
+);
+
+/// How often a peer view with unchanged inputs is dated again.
+const PEER_AGING: Duration = Duration::from_secs(60);
 
 type ContextRevisions = [(Option<DatasetRevision>, bool); 2];
 
@@ -140,6 +159,7 @@ impl ColonyViewer {
                     Some((revisions, read_colony(views)))
                 });
             }
+            self.draw_peers(ctx, &sources);
             ctx.with_padding(12, |ctx| {
                 let ui = ctx.ui_mut();
                 for (key, label) in
@@ -173,6 +193,247 @@ impl ColonyViewer {
             });
         });
     }
+}
+
+impl ColonyViewer {
+    /// The peer view: which zooids each host runs and when each was heard.
+    fn draw_peers(&mut self, ctx: &mut CardCtx<'_>, sources: &WidgetContext<'_>) {
+        let local = sources.local_node();
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let minute = since_epoch.as_secs() / PEER_AGING.as_secs();
+        let inputs_now = (
+            PEER_INPUTS.map(|key| (sources.revision(key), sources.missing_route(key))),
+            local,
+        );
+        let revisions: PeerRevisions = (inputs_now, minute);
+        self.peers.poll();
+        let current = self
+            .peers
+            .value()
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == revisions);
+        // Date the view again at the next minute, with or without arrivals.
+        let next = PEER_AGING.as_secs() - since_epoch.as_secs() % PEER_AGING.as_secs();
+        ctx.ui_mut()
+            .ctx()
+            .request_repaint_after(Duration::from_secs(next.max(1)));
+        if !current && !self.peers.is_running() {
+            let inputs = PEER_INPUTS.map(|key| {
+                sources
+                    .owned_dataset(key)
+                    .ok_or(if sources.missing_route(key) {
+                        "route missing from this workspace"
+                    } else {
+                        "routed evidence unavailable"
+                    })
+            });
+            self.peers.spawn(ctx.ui_mut().ctx(), move || {
+                let views = inputs.each_ref().map(|input| {
+                    input
+                        .as_ref()
+                        .map_err(|reason| *reason)
+                        .and_then(|dataset| dataset.view())
+                });
+                Some((revisions, read_peers(views, local)))
+            });
+        }
+        ctx.with_padding(12, |ctx| {
+            let ui = ctx.ui_mut();
+            ui.label(RichText::new("Peers").strong());
+            // A view of the same inputs dated a minute ago stays on screen,
+            // saying when it is from, while the next dating runs.
+            match self.peers.value() {
+                Some((cached, Ok(view))) if cached.0 == revisions.0 => draw_peers(ui, view),
+                Some((cached, Err(error))) if cached.0 == revisions.0 => {
+                    ui.weak(error.as_str());
+                }
+                _ => {
+                    ui.weak("Reading peer evidence…");
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
+            }
+            ui.separator();
+        });
+    }
+}
+
+fn read_peers(
+    views: [Result<DatasetView<'_>, &str>; 3],
+    local: Option<LocalNode>,
+) -> Result<PeersView, String> {
+    let reader = views
+        .iter()
+        .find_map(|view| view.as_ref().ok().map(|dataset| dataset.reader))
+        .ok_or_else(|| "Peers unknown. Neither Spawn nor swarm health is readable.".to_owned())?;
+    let [spawn, health, message] = views;
+    let roles = PeerRoles {
+        spawn: spawn.map(|view| view.facts),
+        health: match &health {
+            Ok(view) => view
+                .lww_register(
+                    crate::schemas::swarm_health::attrs::node.id(),
+                    triblespace::core::metadata::created_at.id(),
+                )
+                .map(|latest| (view.facts, latest))
+                .ok_or("its latest register is unavailable"),
+            Err(why) => Err(*why),
+        },
+        message: message.map(|view| view.facts),
+    };
+    let now = crate::clock::now().map_err(|error| error.to_string())?;
+    Ok(peers_view(
+        roles,
+        reader,
+        now,
+        local,
+        crate::schemas::swarm_health::DEFAULT_MAX_AGE,
+    ))
+}
+
+fn draw_peers(ui: &mut Ui, view: &PeersView) {
+    let now = view.observed_at;
+    ui.small(format!(
+        "Ages as of {}; dated again every minute",
+        crate::clock::point(now)
+            .map(format_time)
+            .unwrap_or_default()
+    ));
+    for why in &view.unreadable {
+        ui.weak(why);
+    }
+    if view.peers.is_empty() && view.unplaced.is_empty() {
+        ui.label("No host is named by this workspace's Spawn or health records.");
+    }
+    for peer in &view.peers {
+        ui.push_id(peer.host.raw, |ui| draw_peer(ui, peer, now));
+    }
+    if !view.unplaced.is_empty() {
+        ui.add_space(6.0);
+        ui.strong("Any host, or no single place");
+        for zooid in &view.unplaced {
+            draw_peer_zooid(ui, zooid, now);
+        }
+    }
+    if !view.observers.is_empty() {
+        egui::CollapsingHeader::new(format!(
+            "Health observers not bound to a host ({})",
+            view.observers.len()
+        ))
+        .id_salt("unbound-observers")
+        .show(ui, |ui| {
+            ui.small(
+                "Named by node key. No stored record says which placement name each is, \
+                 so none is matched to a host by guess.",
+            );
+            for observer in &view.observers {
+                ui.small(peers::observer_text(observer, now));
+            }
+        });
+    }
+}
+
+fn draw_peer(ui: &mut Ui, peer: &Peer, now: hifitime::Epoch) {
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.heading(peer.name());
+        if peer.this_host {
+            ui.label(RichText::new("this host").strong());
+        }
+        if !peer.labels.is_empty() {
+            ui.weak(format!(
+                "placement {}",
+                &crate::spawn::host_text(peer.host)[..12]
+            ));
+        }
+    });
+    for (observer, binding) in &peer.observers {
+        let text = format!(
+            "{} · {}",
+            peers::observer_text(observer, now),
+            peers::binding_text(*binding)
+        );
+        if observer.fresh {
+            ui.small(text);
+        } else {
+            ui.label(RichText::new(text).small().strong());
+        }
+    }
+    if peer.observers.is_empty() {
+        ui.small("Node health unknown here: no health observer is known to be this host's.");
+    }
+    match peer.last_heard() {
+        Some((at, name)) => {
+            ui.small(format!(
+                "Last heard {} · news path of {name}",
+                peers::age(now, at)
+            ));
+        }
+        None => {
+            ui.small(
+                "Last heard: unknown, no news-path record of a run its node is recorded to parent",
+            );
+        }
+    }
+    let (current, history): (Vec<&PeerZooid>, Vec<&PeerZooid>) = peer
+        .zooids
+        .iter()
+        .partition(|zooid| zooid.standing != Standing::UnendedHistory);
+    if current.is_empty() {
+        ui.weak("No zooid is declared here now.");
+    }
+    for zooid in current {
+        draw_peer_zooid(ui, zooid, now);
+    }
+    if !history.is_empty() {
+        egui::CollapsingHeader::new(format!("Unended older runs ({})", history.len()))
+            .id_salt("unended")
+            .show(ui, |ui| {
+                ui.small(
+                    "Runs here with no end record that are not their zooid's current run: \
+                     history, not running zooids. No liveness is read for them.",
+                );
+                for zooid in history {
+                    draw_peer_zooid(ui, zooid, now);
+                }
+            });
+    }
+}
+
+fn draw_peer_zooid(ui: &mut Ui, zooid: &PeerZooid, now: hifitime::Epoch) {
+    ui.indent((&zooid.name, zooid.run), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&zooid.name);
+            ui.weak(peers::residence_text(&zooid.residence));
+        });
+        let mut standing = peers::standing_text(&zooid.standing).to_owned();
+        if let Some(started) = zooid.started {
+            standing.push_str(&format!(" · since {}", format_time(started)));
+        }
+        if let Some(declared) = &zooid.declared_elsewhere {
+            standing.push_str(&format!(" · declares {declared}"));
+        }
+        if zooid.host_unrecorded {
+            standing.push_str(" · its run records no host; listed where it is declared");
+        }
+        ui.small(standing);
+        let liveness = peers::liveness_text(&zooid.liveness, now);
+        match (&zooid.liveness, &zooid.standing) {
+            (Liveness::Heard { .. }, _) => {
+                ui.small(liveness);
+            }
+            (_, Standing::OpenRun) => {
+                ui.label(RichText::new(liveness).small().strong());
+            }
+            _ => {
+                ui.weak(RichText::new(liveness).small());
+            }
+        }
+        if let Some(at) = zooid.last_message {
+            ui.small(format!("Last message sent · {}", format_time(at)));
+        }
+    });
 }
 
 fn read_colony(views: [Result<DatasetView<'_>, &str>; 4]) -> Result<ColonyView, String> {
