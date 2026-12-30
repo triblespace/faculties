@@ -312,8 +312,8 @@ impl QuotaViewer {
         for note in notes {
             ui.small(format!("Showing what is here: {note}"));
         }
-        ui.horizontal(|ui| {
-            ui.label("Weekly quota history");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("History");
             for (index, (_, label)) in RANGES.iter().enumerate() {
                 if ui
                     .selectable_value(&mut self.range, index, *label)
@@ -399,7 +399,7 @@ fn draw_history(
         *inspected_at = None;
         *reading_page = 0;
     }
-    ui.small("Latest reading of each allowance in the selected range");
+    ui.small("Latest weekly allowance readings in this range");
     for allowance in paged(ui, allowances, allowance_page) {
         ui.add_space(6.0);
         if draw_allowance(ui, allowance, now, *selected == Some(allowance.key)) {
