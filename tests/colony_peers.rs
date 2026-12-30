@@ -428,10 +428,13 @@ fn the_colony_view_shows_each_peer_its_zooids_and_what_is_unknown() {
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
-    // The resting zooid's unended run is history under a closed header, and
-    // never stands for when this host was last heard.
-    assert!(!text.contains(fixture.name("history")), "{text}");
-    assert!(text.contains(&format!("news path of {}", fixture.name("heard"))));
+    // The resting zooid's unended run is history under a closed header in
+    // the peer section, and never stands for when this host was last heard.
+    // (The colony overview below may name it as a recorded spawner; that is
+    // another section and finishes on its own time.)
+    let peers = &text[..text.find("Health observers not bound").unwrap()];
+    assert!(!peers.contains(fixture.name("history")), "{peers}");
+    assert!(peers.contains(&format!("news path of {}", fixture.name("heard"))));
     assert!(!text.to_lowercase().contains("idle"));
     fixture.pile.close().unwrap();
 }
