@@ -2265,10 +2265,10 @@ struct OrientQuery<'a> {
 }
 
 /// Only the admitted Goals sources its overview actually reads.
-struct GoalsQuery<'a> {
+struct GoalsQuery<'a, R = ObservedStore<FacultySnapshot>> {
     goals: &'a FactArchive,
     goals_status: &'a LwwQuery,
-    payloads: ObservedStore<FacultySnapshot>,
+    payloads: R,
 }
 
 impl OrientQuery<'_> {
@@ -2957,7 +2957,7 @@ fn newest_per_message(mut rows: Vec<NativeMessage>) -> Vec<NativeMessage> {
     rows
 }
 
-fn native_task_title(query: &GoalsQuery<'_>, task: Id) -> Result<String> {
+fn native_task_title<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(query: &GoalsQuery<'_, R>, task: Id) -> Result<String> {
     find!(
         handle: goals::TextHandle,
         pattern!(query.goals, [{ task @ board::title: ?handle }])
@@ -4499,8 +4499,8 @@ fn render_native_mail(
     Ok((out, shown))
 }
 
-fn latest_goal_status(
-    query: &GoalsQuery<'_>,
+fn latest_goal_status<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
+    query: &GoalsQuery<'_, R>,
     goal: Id,
 ) -> Result<Option<(Id, String, IntervalValue)>> {
     find!(
@@ -4533,8 +4533,8 @@ fn latest_goal_status(
 /// goal whose winning status text is unreadable cannot be placed in Doing or
 /// Todo and is named under "Not placed"; an unreadable title or tag is shown
 /// as unreadable on the goal's row. Any other error still fails the section.
-fn render_native_goals_goals(
-    query: &GoalsQuery<'_>,
+fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
+    query: &GoalsQuery<'_, R>,
     doing_limit: usize,
     todo_limit: usize,
     unreadable: &crate::storage::Unreadable<'_>,
@@ -4649,8 +4649,8 @@ fn render_native_goals_goals(
 /// One goal's wake row: `- [id] title #tags`. An unreadable title or tag that
 /// `unreadable` accepts is said on the row; any other error fails it. `skip`
 /// leaves one tag out, for a section that already names it.
-fn goal_row(
-    query: &GoalsQuery<'_>,
+fn goal_row<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
+    query: &GoalsQuery<'_, R>,
     task: Id,
     unreadable: &crate::storage::Unreadable<'_>,
     skip: Option<&str>,
@@ -4696,7 +4696,7 @@ const HORIZON_TAG: &str = "horizon";
 /// When a goal last moved: its newest status event or note, whatever the
 /// event's status word. A goal with neither falls back to its creation time;
 /// `None` when no time on it decodes.
-fn goal_last_moved(query: &GoalsQuery<'_>, goal: Id) -> Option<i128> {
+fn goal_last_moved<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(query: &GoalsQuery<'_, R>, goal: Id) -> Option<i128> {
     find!(
         at: IntervalValue,
         pattern!(query.goals, [{ _?event @
@@ -4761,8 +4761,8 @@ fn moved_ago(now: i128, at: Option<i128>) -> String {
 /// notes, and the wake has to show it. With none, the section is the empty
 /// string, not an empty header. A status that cannot be read is said rather
 /// than guessed at.
-fn render_native_horizons(
-    query: &GoalsQuery<'_>,
+fn render_native_horizons<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
+    query: &GoalsQuery<'_, R>,
     unreadable: &crate::storage::Unreadable<'_>,
 ) -> Result<String> {
     use std::fmt::Write as _;
@@ -4820,8 +4820,8 @@ const NOTE_LINE_CHARS: usize = 160;
 /// the larger note id is taken, and of one note's several bodies the larger
 /// handle. A note whose time does not decode is skipped, as in `goals show`.
 /// `None` when the goal has no note; a body that `unreadable` accepts is said.
-fn newest_note_line(
-    query: &GoalsQuery<'_>,
+fn newest_note_line<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
+    query: &GoalsQuery<'_, R>,
     goal: Id,
     unreadable: &crate::storage::Unreadable<'_>,
 ) -> Result<Option<String>> {
@@ -21929,4 +21929,226 @@ mod tests {
         );
         assert_eq!(claim.events, vec![sent_remaining.id]);
     }
+}
+
+
+/// Pure read-only Knowledge (standing `cover` beliefs + topic/author readings) and
+/// Goals (`orient goals --doing-limit {d} --todo-limit {t}` + Horizons) rendered from
+/// one already-frozen [`FacultySnapshot`], matching `orient wake --pairs` without
+/// writing, maintaining, or opening a second store.
+#[derive(Clone, Debug, Default)]
+pub struct FrozenWakeSupplemental {
+    pub pairs: Vec<(String, String)>,
+    pub uncovered_foundations: BTreeSet<(CollectionHandle, [u8; 32])>,
+    pub missing_blobs: usize,
+    pub unavailable_attachments: usize,
+}
+
+fn canonical_latest_handle(source: Collection<SimpleArchive>) -> CollectionHandle {
+    let mut scratch = triblespace::core::repo::memoryrepo::MemoryRepo::for_host(
+        ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
+    );
+    scratch
+        .attach(source, triblespace::core::collection::latest::latest_states(metadata::supersedes.id()))
+        .expect("canonical latest_states descriptor")
+        .handle()
+}
+
+fn canonical_goals_status_handle(source: Collection<SimpleArchive>) -> CollectionHandle {
+    let mut scratch = triblespace::core::repo::memoryrepo::MemoryRepo::for_host(
+        ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
+    );
+    goals::status_register_for_source(&mut scratch, source)
+        .expect("canonical goals status LWW descriptor")
+        .handle()
+}
+
+fn canonical_knowledge_topic_handle(source: Collection<SimpleArchive>) -> CollectionHandle {
+    let mut scratch = triblespace::core::repo::memoryrepo::MemoryRepo::for_host(
+        ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
+    );
+    knowledge_model::recall::topic_index(&mut scratch, source)
+        .expect("canonical knowledge topic BM25 descriptor")
+        .handle()
+}
+
+/// Render the supplemental Knowledge and Goals wake pairs from one frozen snapshot
+/// using exact canonical attachments (`LatestBlob`, `PortableBM25Blob`, and Goals'
+/// `status_of` + `created_at` `LwwRegisterBlob`). Never writes, maintains, or scans
+/// `attached_to`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_frozen_wake_supplemental(
+    snapshot: &triblespace::core::repo::pile::PileSnapshot,
+    knowledge: Option<(
+        Collection<SimpleArchive>,
+        &FactArchive,
+        &Support<SimpleArchive>,
+    )>,
+    goals_input: Option<(
+        Collection<SimpleArchive>,
+        &FactArchive,
+        &Support<SimpleArchive>,
+    )>,
+    about: Option<&str>,
+    preferred_author: Option<Id>,
+    memory_budget_chars: usize,
+    doing_limit: usize,
+    todo_limit: usize,
+) -> Result<FrozenWakeSupplemental> {
+    use std::cell::Cell;
+    use triblespace::core::collection::latest::{LatestBlob, LatestIndex};
+    use triblespace_search::portable_bm25::PortableBM25Blob;
+
+    let mut out = FrozenWakeSupplemental::default();
+    let missing_count = Cell::new(0usize);
+    let unreadable = |error: &anyhow::Error| -> Option<String> {
+        let err: &(dyn std::error::Error + 'static) = error.as_ref();
+        if triblespace::core::repo::recovery_chain(err)
+            .any(|e| e.downcast_ref::<MissingBlob>().is_some())
+        {
+            missing_count.set(missing_count.get() + 1);
+            return Some("not resident".to_owned());
+        }
+        if let Some(view_err) = triblespace::core::repo::recovery_chain(err)
+            .find_map(|e| e.downcast_ref::<anybytes::view::ViewError>())
+        {
+            missing_count.set(missing_count.get() + 1);
+            return Some(format!("undecodable: {view_err}"));
+        }
+        None
+    };
+
+    let record_extra = |out: &mut FrozenWakeSupplemental,
+                        handle: CollectionHandle,
+                        residual: &Support<SimpleArchive>,
+                        already_unread: &Support<SimpleArchive>| {
+        for member in residual.members() {
+            if !already_unread.contains(member) {
+                out.uncovered_foundations.insert((handle, member.raw));
+            }
+        }
+    };
+
+    if let Some((source, facts, unread_facts)) = knowledge {
+        let latest_handle = canonical_latest_handle(source);
+        match Collection::<LatestBlob>::open(snapshot, latest_handle) {
+            Ok(latest_col) => {
+                let selected = snapshot
+                    .attached_acquiring(latest_col)
+                    .context("select stored Knowledge supersession index")?;
+                record_extra(&mut out, source.handle(), selected.residual(), unread_facts);
+                let latest_index = selected
+                    .view::<LatestIndex>()
+                    .context("read stored Knowledge supersession index")?;
+
+                let cover_beliefs =
+                    knowledge_model::cover_fragments(snapshot, facts, &latest_index, &unreadable)?;
+                let mut shown = BTreeSet::new();
+                for belief in cover_beliefs.beliefs {
+                    let Some(show) = belief.show else {
+                        continue;
+                    };
+                    if !shown.insert(belief.revision) {
+                        continue;
+                    }
+                    let command = if belief.sole_head {
+                        format!("knowledge show {:x}", belief.revision)
+                    } else {
+                        format!("knowledge show --exact {:x}", belief.revision)
+                    };
+                    out.pairs.push((command, show));
+                }
+
+                let topic_query = about.map(str::trim).filter(|s| !s.is_empty());
+                if topic_query.is_some() || preferred_author.is_some() {
+                    let ranked = if let Some(query) = topic_query {
+                        let bm25_handle = canonical_knowledge_topic_handle(source);
+                        match Collection::<PortableBM25Blob>::open(snapshot, bm25_handle) {
+                            Ok(bm25_col) => {
+                                let bm25_sel = snapshot
+                                    .attached_acquiring(bm25_col)
+                                    .context("select stored Knowledge topic BM25 index")?;
+                                record_extra(
+                                    &mut out,
+                                    source.handle(),
+                                    bm25_sel.residual(),
+                                    unread_facts,
+                                );
+                                let index = bm25_sel
+                                    .view::<knowledge_model::recall::TopicIndex>()
+                                    .context("read stored Knowledge topic BM25 index")?;
+                                knowledge_model::recall::ranked_bodies(&index, query)
+                                    .unwrap_or_default()
+                            }
+                            Err(_) => {
+                                if !source.admitted(snapshot)?.is_empty() {
+                                    out.unavailable_attachments += 1;
+                                }
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let cover_opts = CoverOpts {
+                        about: about.map(str::to_owned),
+                        preferred_author,
+                        ..CoverOpts::plain(memory_budget_chars)
+                    };
+                    let topic = knowledge_model::recall::TopicReadings::select(
+                        snapshot,
+                        facts,
+                        &latest_index,
+                        &ranked,
+                        &cover_opts,
+                        true,
+                        &unreadable,
+                    )?;
+                    for (revision, show) in topic.pages {
+                        out.pairs
+                            .push((format!("knowledge show --exact {revision:x}"), show));
+                    }
+                }
+            }
+            Err(_) => {
+                if !source.admitted(snapshot)?.is_empty() {
+                    out.unavailable_attachments += 1;
+                }
+            }
+        }
+    }
+
+    if let Some((source, facts, unread_facts)) = goals_input {
+        let status_handle = canonical_goals_status_handle(source);
+        match Collection::<LwwRegisterBlob>::open(snapshot, status_handle) {
+            Ok(status_col) => {
+                let selected = snapshot
+                    .attached_acquiring(status_col)
+                    .context("select stored Goals LWW status register")?;
+                record_extra(&mut out, source.handle(), selected.residual(), unread_facts);
+                let lww_query = selected
+                    .view::<LwwIndex>()
+                    .context("read stored Goals LWW status register")?
+                    .query()?;
+                let query = GoalsQuery {
+                    goals: facts,
+                    goals_status: &lww_query,
+                    payloads: snapshot.clone(),
+                };
+                let (mut goals_text, _) =
+                    render_native_goals_goals(&query, doing_limit, todo_limit, &unreadable)?;
+                goals_text.push_str(&render_native_horizons(&query, &unreadable)?);
+                out.pairs
+                    .push((goals_command(doing_limit, todo_limit), goals_text));
+            }
+            Err(_) => {
+                if !source.admitted(snapshot)?.is_empty() {
+                    out.unavailable_attachments += 1;
+                }
+            }
+        }
+    }
+
+    out.missing_blobs = missing_count.get();
+    Ok(out)
 }

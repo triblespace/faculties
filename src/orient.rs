@@ -31,9 +31,10 @@ pub(crate) mod owner_tests;
 #[cfg(all(test, unix))]
 mod process_tests;
 pub use operations::{
-    AttentionItem, BaselineReceipt, NewsForm, Next, NextCompletion, NextKind, Orient, PendingNext,
-    PreparedReport, PresentationClaim, ReceiptRouteWithdrawn, ShowOptions, WaitOptions,
-    WakeOptions, WakePairsOptions, WakeTint,
+    AttentionItem, BaselineReceipt, FrozenWakeSupplemental, NewsForm, Next, NextCompletion,
+    NextKind, Orient, PendingNext, PreparedReport, PresentationClaim, ReceiptRouteWithdrawn,
+    ShowOptions, WaitOptions, WakeOptions, WakePairsOptions, WakeTint,
+    render_frozen_wake_supplemental,
 };
 
 /// The journal's default character budget for `orient wake`.
