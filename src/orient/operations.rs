@@ -10004,6 +10004,7 @@ mod tests {
                     text: String::new(),
                     diagnostics: vec![],
                     entries: vec![entry],
+                    unavailable_summaries: 0,
                 },
                 topic: Default::default(),
                 beliefs: Some(knowledge_model::CoverBeliefs::default()),
@@ -10043,6 +10044,7 @@ mod tests {
             cover: crate::memory_cover::CoverReport {
                 text: String::new(),
                 diagnostics: vec![],
+                unavailable_summaries: 0,
                 entries: vec![
                     entry(1, Some(2), "old"),
                     entry(2, Some(1), ""),
@@ -10134,6 +10136,7 @@ mod tests {
             cover: crate::memory_cover::CoverReport {
                 text: String::new(),
                 diagnostics: vec![],
+                unavailable_summaries: 0,
                 entries: vec![
                     entry(1, Some(3), Some("coarse era")),
                     entry(2, Some(3), None),

@@ -444,6 +444,7 @@ mod tests {
                 text: cover.to_owned(),
                 diagnostics: vec![warning.to_owned()],
                 entries: Vec::new(),
+                unavailable_summaries: 0,
             },
             &mut Out::new(&mut |part| {
                 parts.push(part);

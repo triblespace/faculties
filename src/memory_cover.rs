@@ -1087,6 +1087,9 @@ pub struct CoverReport {
     /// that needs the cover as recall pairs reads the one selection rather
     /// than re-parsing (and possibly disagreeing with) its printed form.
     pub entries: Vec<CoverEntry>,
+    /// Number of spanned memory chunks omitted before selection because their
+    /// summary blob was not resident in this snapshot.
+    pub unavailable_summaries: usize,
 }
 
 /// One deterministically resolved compact NVFP4 visual impression attached to
@@ -1278,6 +1281,7 @@ where
             text: out,
             diagnostics,
             entries: Vec::new(),
+            unavailable_summaries: unreadable.len(),
         });
     }
     let (spans, classes) = recollection_classes(&raw_spans);
@@ -1287,6 +1291,7 @@ where
             text: String::new(),
             diagnostics,
             entries: Vec::new(),
+            unavailable_summaries: unreadable.len(),
         });
     }
     let n = spans.len();
@@ -1632,6 +1637,7 @@ where
         text: out,
         diagnostics,
         entries,
+        unavailable_summaries: unreadable.len(),
     })
 }
 
