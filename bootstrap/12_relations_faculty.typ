@@ -69,7 +69,7 @@ relations registry.
 
   - "Local Messages: Agent-to-Agent Direct Messaging" — the
     primary consumer of the relations registry
-  - "Goals Goals Workflow" — `$PERSONA` attributes actions to a Relations
+  - "Goals Workflow" — `$PERSONA` attributes actions to a Relations
     person, while tags can request a person's or group's attention; neither is
     an exclusive assignment lock
 

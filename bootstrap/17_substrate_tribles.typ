@@ -46,7 +46,7 @@ JSON". Consequences:
 
 Relational rows bundle many assertions; updating one column
 rewrites the row. Tribles never bundle: "goal G has status
-doing" and "goal G has title X" are separate facts with
+committed" and "goal G has title X" are separate facts with
 separate lifetimes. This is what makes append-only storage
 (next fragment) practical rather than painful.
 

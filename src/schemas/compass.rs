@@ -8,8 +8,6 @@
 //! the lanes presented first by clients.
 
 use triblespace::core::metadata;
-use triblespace::core::query::intersectionconstraint::and;
-use triblespace::core::query::ContainsConstraint;
 use triblespace::macros::{find, id_hex, pattern};
 use triblespace::prelude::*;
 
@@ -27,6 +25,7 @@ pub const KIND_NOTE_LABEL: &str = "note";
 pub const KIND_PRIORITIZE_LABEL: &str = "prioritize";
 pub const KIND_DEPRIORITIZE_LABEL: &str = "deprioritize";
 pub const KIND_PRIORITY_LABEL: &str = "priority";
+pub const KIND_STATUS_DAG_LABEL: &str = "status-dag";
 
 pub const KIND_GOAL_ID: Id = id_hex!("83476541420F46402A6A9911F46FBA3B");
 pub const KIND_STATUS_ID: Id = id_hex!("89602B3277495F4E214D4A417C8CF260");
@@ -36,17 +35,55 @@ pub const KIND_DEPRIORITIZE_ID: Id = id_hex!("86C4621538FB0E30CD63BB7A3B847E8B")
 /// A priority snapshot: one goal's place in the priority order at one time.
 /// Minted with `trible genid` on 2026-11-04.
 pub const KIND_PRIORITY_ID: Id = id_hex!("8FF1AEF220E2451F1F5FC90C5306F57D");
+/// A status event written into the status DAG: it carries this tag beside
+/// [`KIND_STATUS_ID`] and names, through `metadata::supersedes` inside its
+/// identity, every head its writer saw. Events without it were written
+/// before the DAG; only the explicit legacy migration links those, so it
+/// never mistakes a new unlinked event (a first status, or a writer that
+/// saw no head) for an old one. Minted with `trible genid` on 2026-12-30.
+pub const KIND_STATUS_DAG_ID: Id = id_hex!("5FC9CF7465DE2A058D436EF334ED7270");
 
-pub const KIND_SPECS: [(Id, &str); 6] = [
+pub const KIND_SPECS: [(Id, &str); 7] = [
     (KIND_GOAL_ID, KIND_GOAL_LABEL),
     (KIND_STATUS_ID, KIND_STATUS_LABEL),
     (KIND_NOTE_ID, KIND_NOTE_LABEL),
     (KIND_PRIORITIZE_ID, KIND_PRIORITIZE_LABEL),
     (KIND_DEPRIORITIZE_ID, KIND_DEPRIORITIZE_LABEL),
     (KIND_PRIORITY_ID, KIND_PRIORITY_LABEL),
+    (KIND_STATUS_DAG_ID, KIND_STATUS_DAG_LABEL),
 ];
 
-pub const DEFAULT_STATUSES: [&str; 4] = ["todo", "doing", "blocked", "done"];
+/// The lanes of commitment a goal moves through, in board order. A status is
+/// a stance toward the goal, never a claim that someone is working on it this
+/// minute: a committed goal stays committed while its work pauses. Blockers
+/// are notes, not a lane (`goals::read::BLOCKED_TAG`).
+pub const LANES: [&str; 5] = ["curious", "committed", "achieved", "maintenance", "abandoned"];
+
+/// Status words written before the lanes, with the lane each reads as.
+/// The facts keep the word they were written with; only readings map it.
+/// `blocked` has no lane: a blocker is a note now, and an old blocked goal
+/// stays visible under its own word.
+pub const LEGACY_STATUSES: [(&str, Option<&str>); 5] = [
+    ("todo", Some("curious")),
+    ("doing", Some("committed")),
+    ("done", Some("achieved")),
+    ("cancelled", Some("abandoned")),
+    ("blocked", None),
+];
+
+/// Every status word a reading names without fetching its text blob.
+pub const KNOWN_STATUSES: [&str; 10] = [
+    "curious",
+    "committed",
+    "achieved",
+    "maintenance",
+    "abandoned",
+    "todo",
+    "doing",
+    "done",
+    "cancelled",
+    "blocked",
+];
 
 pub mod board {
     use super::*;
@@ -121,51 +158,126 @@ pub fn text_handle(value: &str) -> Inline<inlineencodings::Handle<blobencodings:
     value.to_owned().to_blob().get_handle()
 }
 
-/// Deterministic latest status event for one goal.
+/// One status event as a reading shows it: the event, its word and its time.
+pub type StatusEvent = (Id, TextHandle, IntervalValue);
+
+/// A goal's current status: the heads of its status DAG.
 ///
-/// `register` is the maintained LWW index for `board::status_of` ordered by
-/// `metadata::created_at`. Positive membership joins only known complete
-/// winners, so facts ahead of the index cannot surface unseen events. Its
-/// `(created_at, event-id)` total order leaves one winning event per register.
+/// A goal's status events form a DAG through `metadata::supersedes`: each
+/// event a DAG-aware writer authors names the heads it saw. A head is a
+/// status event of the goal that no other status event supersedes; only a
+/// status event can retire a status event, so a note's supersedes never
+/// touches status. One head is the goal's status. Several heads are
+/// concurrent statuses and are all returned: nothing here orders them, by
+/// time or otherwise. No head means the goal has no status event yet.
 ///
-/// The schema cannot express cardinality, so that one event may still carry
-/// several words or times. Its reading is then the row with the latest time
-/// that decodes (a time that does not decode ranks below every one that
-/// does), and among equal times the greatest word handle: the same on every
-/// read, whatever order the index yields rows in.
+/// Events written before the DAG carry no links until the explicit
+/// migration links them; until then each reads as a head of its own.
 ///
-/// Only membership is asked of `register`, so a reader that reaches the index
-/// another way than through [`LwwQuery`] reads the same current event.
-///
-/// [`LwwQuery`]: triblespace::core::collection::lww_register::LwwQuery
-pub fn latest_status_event<'a, P, R>(
-    space: &'a P,
-    register: R,
-    goal_id: Id,
-) -> Option<(
-    Id,
-    Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-    IntervalValue,
-)>
-where
-    P: TriblePattern,
-    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a>,
-{
-    let current = find!(
-        (event: Id, status: Inline<inlineencodings::Handle<blobencodings::UTF8String>>, at: IntervalValue),
-        and!(
-            pattern!(space, [{ ?event @
-                metadata::tag: &KIND_STATUS_ID,
-                board::status_of: &goal_id,
-                board::status: ?status,
-                metadata::created_at: ?at,
-            }]),
-            register.has(event),
-        )
+/// The schema cannot express cardinality, so one event may carry several
+/// words or times. Its reading is the row with the latest time that decodes
+/// (a time that does not decode ranks below every one that does), and among
+/// equal times the greatest word handle: the same on every read. Heads come
+/// back in event id order.
+pub fn status_heads<P: TriblePattern>(space: &P, goal_id: Id) -> Vec<StatusEvent> {
+    let mut rows: std::collections::BTreeMap<Id, (TextHandle, IntervalValue)> =
+        std::collections::BTreeMap::new();
+    for (event, status, at) in find!(
+        (event: Id, status: TextHandle, at: IntervalValue),
+        pattern!(space, [{ ?event @
+            metadata::tag: &KIND_STATUS_ID,
+            board::status_of: &goal_id,
+            board::status: ?status,
+            metadata::created_at: ?at,
+        }])
+    ) {
+        keep_reading(&mut rows, event, status, at);
+    }
+    rows.into_iter()
+        .filter(|(event, _)| !status_superseded(space, goal_id, *event))
+        .map(|(event, (status, at))| (event, status, at))
+        .collect()
+}
+
+/// [`status_heads`] for every goal at once, for a board: one query over all
+/// status events and one over the links between them. An event that names
+/// two goals is a status of each.
+pub fn all_status_heads<P: TriblePattern>(
+    space: &P,
+) -> std::collections::HashMap<Id, Vec<StatusEvent>> {
+    let mut rows: std::collections::BTreeMap<(Id, Id), (TextHandle, IntervalValue)> =
+        std::collections::BTreeMap::new();
+    for (goal, event, status, at) in find!(
+        (goal: Id, event: Id, status: TextHandle, at: IntervalValue),
+        pattern!(space, [{ ?event @
+            metadata::tag: &KIND_STATUS_ID,
+            board::status_of: ?goal,
+            board::status: ?status,
+            metadata::created_at: ?at,
+        }])
+    ) {
+        let row = rows.entry((goal, event)).or_insert((status, at));
+        if reading_key(status, at) > reading_key(row.0, row.1) {
+            *row = (status, at);
+        }
+    }
+    // A link retires only a status event of the same goal, written by a
+    // complete status event of that goal (one with a word and a time).
+    let retired: std::collections::HashSet<(Id, Id)> = find!(
+        (goal: Id, older: Id),
+        temp!((newer, word, time), pattern!(space, [{ ?newer @
+            metadata::tag: &KIND_STATUS_ID,
+            board::status_of: ?goal,
+            board::status: ?word,
+            metadata::created_at: ?time,
+            metadata::supersedes: ?older,
+        }]))
     )
-    .max_by_key(|(_, status, at)| {
-        let decoded: Option<(i128, i128)> = at.try_from_inline().ok();
-        (decoded.map(|(lower, _)| lower), status.raw)
-    });
-    current
+    .collect();
+    let mut heads: std::collections::HashMap<Id, Vec<StatusEvent>> =
+        std::collections::HashMap::new();
+    for ((goal, event), (status, at)) in rows {
+        if !retired.contains(&(goal, event)) {
+            heads.entry(goal).or_default().push((event, status, at));
+        }
+    }
+    heads
+}
+
+/// Whether a complete status event of the same goal (with a word and a time)
+/// names `event` in its supersedes. A note, a status event of another goal,
+/// or a bare link retires nothing.
+fn status_superseded<P: TriblePattern>(space: &P, goal: Id, event: Id) -> bool {
+    find!(
+        newer: Id,
+        temp!((word, time), pattern!(space, [{ ?newer @
+            metadata::tag: &KIND_STATUS_ID,
+            board::status_of: &goal,
+            board::status: ?word,
+            metadata::created_at: ?time,
+            metadata::supersedes: &event,
+        }]))
+    )
+    .next()
+    .is_some()
+}
+
+/// The order in which one event's several readings are chosen: the latest
+/// time that decodes (one that does not ranks below every one that does),
+/// then the greatest word handle.
+fn reading_key(status: TextHandle, at: IntervalValue) -> (Option<i128>, [u8; 32]) {
+    let decoded: Option<(i128, i128)> = at.try_from_inline().ok();
+    (decoded.map(|(lower, _)| lower), status.raw)
+}
+
+fn keep_reading(
+    rows: &mut std::collections::BTreeMap<Id, (TextHandle, IntervalValue)>,
+    event: Id,
+    status: TextHandle,
+    at: IntervalValue,
+) {
+    let row = rows.entry(event).or_insert((status, at));
+    if reading_key(status, at) > reading_key(row.0, row.1) {
+        *row = (status, at);
+    }
 }

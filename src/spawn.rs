@@ -1036,12 +1036,20 @@ pub fn goal_brief(reading: &crate::goals::GoalReading, extra: Option<&str>) -> G
     let mut text = String::new();
     let mut revision = Vec::new();
     text.push_str(&format!("# Goal: {title}\n\ngoal {:x}", reading.goal));
-    match &reading.status {
-        Some((event, status)) => {
+    match reading.heads.as_slice() {
+        [] => text.push_str(", no status recorded.\n"),
+        [(event, status)] => {
             text.push_str(&format!(", status {status} (event {event:x}).\n"));
             revision.push(*event);
         }
-        None => text.push_str(", no status recorded.\n"),
+        heads => {
+            let listed: Vec<String> = heads
+                .iter()
+                .map(|(event, status)| format!("{status} (event {event:x})"))
+                .collect();
+            text.push_str(&format!(", concurrent statuses {}.\n", listed.join(" | ")));
+            revision.extend(heads.iter().map(|(event, _)| *event));
+        }
     }
     if !reading.ancestors.is_empty() {
         text.push_str("\n## Purpose\n\nThis goal serves, nearest first:\n");
@@ -1083,9 +1091,9 @@ pub fn goal_brief(reading: &crate::goals::GoalReading, extra: Option<&str>) -> G
          this goal and in your report. Your process ending does not achieve the goal, and \
          nothing moves it for you. When something useful happens, a note on the goal is a good \
          place for it: a result with its evidence (commit, file, test result), the remaining \
-         step or dependency, or a review question naming the exact candidate. When the goal is \
-         done you may move it to `done` with an outcome note. None of these is a condition for \
-         ending your run.\n",
+         step or dependency, or a review question naming the exact candidate. A blocker is a \
+         note tagged `blocked` on the step that waits. When the goal is achieved you may move it \
+         to `achieved` with an outcome note. None of these is a condition for ending your run.\n",
         id = reading.goal
     ));
     if let Some(extra) = extra.filter(|extra| !extra.trim().is_empty()) {
@@ -1901,7 +1909,7 @@ mod tests {
         crate::goals::GoalReading {
             goal: id(1),
             titles: vec!["Ship the thing".to_owned()],
-            status: Some((id(2), "doing".to_owned())),
+            heads: vec![(id(2), "committed".to_owned())],
             ancestors: vec![(id(3), "The bigger thing".to_owned())],
             notes: (0..notes)
                 .map(|n| crate::goals::GoalNote {
@@ -1929,7 +1937,7 @@ mod tests {
             [id(2), id(12), id(13), id(14), id(15), id(16), id(17)]
         );
         assert!(text.contains("This goal prompted the run."));
-        assert!(text.contains("move it to `done` with an outcome note"));
+        assert!(text.contains("move it to `achieved` with an outcome note"));
         assert!(text.contains("None of these is a condition for ending your run."));
         assert!(!text.contains("assigned to you") && !text.contains("other goals' status"));
         assert!(text.contains(
@@ -1946,6 +1954,34 @@ mod tests {
         );
         // The same revision renders the same brief.
         assert_eq!(goal_brief(&reading(8), Some("Use the lane at /x.")), brief);
+    }
+
+    /// Concurrent statuses are named in the brief, each head is part of the
+    /// revision, and none is picked as the status.
+    #[test]
+    fn a_goal_brief_names_every_concurrent_status() {
+        let id = |byte: u8| Id::new([byte; 16]).unwrap();
+        let mut forked = reading(0);
+        forked.heads = vec![
+            (id(2), "committed".to_owned()),
+            (id(4), "curious".to_owned()),
+        ];
+        let brief = goal_brief(&forked, None);
+        assert!(
+            brief.text.contains(&format!(
+                ", concurrent statuses committed (event {:x}) | curious (event {:x}).\n",
+                id(2),
+                id(4)
+            )),
+            "{}",
+            brief.text
+        );
+        assert_eq!(brief.revision, [id(2), id(4)]);
+        let mut unset = reading(0);
+        unset.heads.clear();
+        let brief = goal_brief(&unset, None);
+        assert!(brief.text.contains(", no status recorded.\n"), "{}", brief.text);
+        assert!(brief.revision.is_empty());
     }
 
     #[test]

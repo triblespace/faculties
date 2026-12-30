@@ -159,10 +159,6 @@ impl Fixture {
                     drop(pile.maintain_attached(latest, &signer).await.unwrap());
                 }
             }
-            let status =
-                faculties::goals::status_register_collection(&mut pile, signer.verifying_key())
-                    .unwrap();
-            drop(pile.maintain_attached(status, &signer).await.unwrap());
             let latest =
                 faculties::knowledge::latest_collection(&mut pile, signer.verifying_key()).unwrap();
             drop(pile.maintain_attached(latest, &signer).await.unwrap());
@@ -1792,14 +1788,14 @@ impl Fixture {
             .unwrap();
             goals += fragment;
             if let Some(status) = status {
-                goals +=
-                    faculties::goals::status_fragment(id, status, None, wake_at(at + 1)).unwrap();
+                goals += faculties::goals::status_fragment(id, status, &[], None, wake_at(at + 1))
+                    .unwrap();
             }
         };
-        goal("Doing the wake pairs", &["wake"], 1_000, Some("doing"));
+        goal("Doing the wake pairs", &["wake"], 1_000, Some("committed"));
         goal("Todo first", &[], 1_100, None);
-        goal("Todo second", &["later"], 1_200, Some("todo"));
-        goal("Already done", &[], 1_300, Some("done"));
+        goal("Todo second", &["later"], 1_200, Some("curious"));
+        goal("Already done", &[], 1_300, Some("achieved"));
         self.publish(faculties::schemas::compass::DEFAULT_SCOPE_ID, goals);
         self.maintain();
     }
@@ -1840,9 +1836,9 @@ const PLAIN_WAKE_GOLDEN: &str = concat!(
     "    The right head.\n",
     "\n",
     "Goals:\n",
-    "Doing (1 of 1):\n",
+    "Committed (1 of 1):\n",
     "- [9abaeb01ceb998880a70f2c6c9488c4f] Doing the wake pairs #wake\n",
-    "Todo (2 of 2):\n",
+    "Curious (2 of 2):\n",
     "- [69933ebe77fb616624ea4d4c9580732b] Todo second #later\n",
     "- [23a1295caa279a9cf697d5e26032bd1c] Todo first\n",
     "Memory diagnostics (outside the charged cover text):\n",
@@ -2142,7 +2138,7 @@ fn wake_pairs_name_the_goal_limits_they_used_and_goals_defaults_match_wake() {
     let pairs = parse_pairs(&output.stdout);
     let (command, goals) = pairs.last().unwrap();
     assert_eq!(command, "orient goals --doing-limit 0 --todo-limit 1");
-    assert!(goals.contains("Doing (0 of 1):") && goals.contains("Todo (1 of 2):"));
+    assert!(goals.contains("Committed (0 of 1):") && goals.contains("Curious (1 of 2):"));
     assert_eq!(&replay(&f, command), goals);
     // Bare `orient goals` uses wake's defaults.
     assert_eq!(

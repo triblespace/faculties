@@ -338,13 +338,19 @@ pub struct Sensed {
     pub quota_ok: Option<Id>,
 }
 
-/// Goals `ignite.sh` would consider: todo, tagged `#owner`, none of
+/// Goals `ignite.sh` would consider: curious (or recorded as todo), tagged `#owner`, none of
 /// [`IGNITE_SKIP`], not ignited before. Tags are the goal's tag facts only:
 /// words in a title that look like tags are not tags.
 pub fn eligible_goals(states: &[GoalState], owner: &str, ignited: &BTreeSet<Id>) -> Vec<Id> {
     let mut goals: Vec<Id> = states
         .iter()
-        .filter(|state| state.status.as_deref() == Some("todo"))
+        .filter(|state| {
+            !state.statuses.is_empty()
+                && state
+                    .statuses
+                    .iter()
+                    .all(|word| crate::goals::read::lane_of_word(word) == Some("curious"))
+        })
         .filter(|state| state.tags.iter().any(|tag| tag == owner))
         .filter(|state| {
             !state
@@ -900,17 +906,22 @@ mod tests {
 
     #[test]
     fn eligibility_follows_the_ignite_script() {
-        let state = |status: &str, tags: &[&str]| GoalState {
+        let forked = |statuses: &[&str], tags: &[&str]| GoalState {
             goal: *genid(),
-            status: Some(status.to_owned()),
+            statuses: statuses.iter().map(|s| s.to_string()).collect(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
         };
+        let state = |status: &str, tags: &[&str]| forked(&[status], tags);
         let ready = state("todo", &["focus", "zooid-a"]);
         let parked = state("todo", &["zooid-a", "parking"]);
         let horizon = state("todo", &["zooid-a", "horizon"]);
         let other = state("todo", &["zooid-b"]);
         let doing = state("doing", &["zooid-a"]);
         let ignited_goal = state("todo", &["zooid-a"]);
+        // A fork with a commitment in it is not ready to ignite, nor is a
+        // goal without any status.
+        let fork = forked(&["curious", "committed"], &["zooid-a"]);
+        let unset = forked(&[], &["zooid-a"]);
         let states = vec![
             ready.clone(),
             parked,
@@ -918,6 +929,8 @@ mod tests {
             other,
             doing,
             ignited_goal.clone(),
+            fork,
+            unset,
         ];
         let ignited = BTreeSet::from([ignited_goal.goal]);
         assert_eq!(

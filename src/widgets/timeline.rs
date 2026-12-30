@@ -267,17 +267,20 @@ impl TimelineSource {
     }
 }
 
-/// Kanban status color — reused for the inline pill on events.
+/// Lane color, as the Goals board draws it — reused for the inline pill on
+/// events. A status recorded under an old word takes its lane's color.
 fn status_color(status: &str) -> egui::Color32 {
-    match status {
+    match crate::goals::read::lane_of_word(status).unwrap_or(status) {
         // RAL 6018 yellow green
-        "todo" => egui::Color32::from_rgb(0x57, 0xa6, 0x39),
+        "curious" => egui::Color32::from_rgb(0x57, 0xa6, 0x39),
         // RAL 1003 signal yellow
-        "doing" => egui::Color32::from_rgb(0xf7, 0xba, 0x0b),
-        // RAL 3020 traffic red
+        "committed" => egui::Color32::from_rgb(0xf7, 0xba, 0x0b),
+        // RAL 3020 traffic red: the old blocked status
         "blocked" => egui::Color32::from_rgb(0xcc, 0x0a, 0x17),
         // RAL 5005 signal blue
-        "done" => egui::Color32::from_rgb(0x15, 0x4e, 0xa1),
+        "achieved" => egui::Color32::from_rgb(0x15, 0x4e, 0xa1),
+        // RAL 6032 signal green
+        "maintenance" => egui::Color32::from_rgb(0x00, 0x83, 0x51),
         // RAL 7012 basalt grey (muted)
         _ => egui::Color32::from_rgb(0x4d, 0x55, 0x59),
     }

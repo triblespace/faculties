@@ -139,7 +139,7 @@ fn switched_idle_rule(fixed_brief: bool) -> Result<()> {
         .add(
             "Idle after switch",
             AddOptions {
-                status: "doing",
+                status: "committed",
                 ..Default::default()
             },
         )?
@@ -272,11 +272,9 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
                 signer.verifying_key(),
             )?;
             let (succinct, rank9) = crate::storage::attach_fact_indexes(pile, source)?;
-            let status = crate::goals::status_register_for_source(pile, source)?;
             pollster::block_on(async {
                 drop(pile.maintain_attached(succinct, signer).await?);
                 drop(pile.maintain_attached(rank9, signer).await?);
-                drop(pile.maintain_attached(status, signer).await?);
                 Ok::<_, anyhow::Error>(())
             })?;
             Ok(())
@@ -316,8 +314,11 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     facts += child_facts;
     facts += leaf_facts;
     facts += other_facts;
+    let mut committed = std::collections::BTreeMap::new();
     for goal in [parent, child, other] {
-        facts += status_fragment(goal, "doing", None, at(-600))?;
+        let status = status_fragment(goal, "committed", &[], None, at(-600))?;
+        committed.insert(goal, status.root().expect("one status event"));
+        facts += status;
     }
     let note = |t| {
         note_fragment(leaf, "progress", vec![], vec![], vec![], None, at(t))
@@ -342,7 +343,7 @@ fn idle_rule_rechecks_the_subtree_and_respects_retirement() -> Result<()> {
     assert!(settle(60)? > 0);
     // The foundation carrying completion arrives before its bytes. The old
     // request exists. A consumer must defer until it can read the entire board.
-    let completion = status_fragment(other, "done", None, at(61))?;
+    let completion = status_fragment(other, "achieved", &[committed[&other]], None, at(61))?;
     storage.with_pile(|pile, signer| {
         let source = storage.open_collection_local(
             pile,

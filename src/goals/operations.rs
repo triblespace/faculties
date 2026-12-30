@@ -6,14 +6,15 @@
 #[cfg(test)]
 use super::read::render_board;
 use super::read::{
-    all_goal_ids, board_statuses, normalize_status, read_board, read_text, task_created_at,
-    task_parents, task_tags, task_title, task_titles, validate_label, word, Board,
+    all_goal_ids, board_statuses, checked_status, heads_label, read_board, read_priority_layers,
+    read_text, task_created_at,
+    task_parents, task_tags, task_title, task_titles, word, Board,
 };
 #[cfg(test)]
 use crate::collection_names::{open_configured, open_exact_in};
 use crate::schemas::compass::{
-    board, interval_key, latest_status_event, IntervalValue, DEFAULT_SCOPE_ID as GOALS_SCOPE_ID,
-    DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_STATUS_ID,
+    board, interval_key, IntervalValue, DEFAULT_SCOPE_ID as GOALS_SCOPE_ID,
+    KIND_GOAL_ID, KIND_NOTE_ID, KIND_STATUS_ID, KNOWN_STATUSES,
 };
 use crate::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE_ID;
 #[cfg(test)]
@@ -25,7 +26,6 @@ use hifitime::Epoch;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery};
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::metadata;
@@ -58,7 +58,7 @@ pub struct AddOptions<'a> {
 impl Default for AddOptions<'_> {
     fn default() -> Self {
         Self {
-            status: "todo",
+            status: "curious",
             parent: None,
             tags: &[],
             note: None,
@@ -137,8 +137,10 @@ pub struct GoalReading {
     pub goal: Id,
     /// Every distinct title, sorted.
     pub titles: Vec<String>,
-    /// The current status event and its word.
-    pub status: Option<(Id, String)>,
+    /// The status heads, each event with its word, in event order: one
+    /// for an ordinary goal, several when moves were concurrent, none when
+    /// the goal has no status yet.
+    pub heads: Vec<(Id, String)>,
     /// The parent chain upward, nearest first: each step follows the first
     /// parent in id order, and stops at a cycle or a parent not in view.
     pub ancestors: Vec<(Id, String)>,
@@ -151,8 +153,9 @@ pub struct GoalReading {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GoalState {
     pub goal: Id,
-    /// The canonical current status word, when the goal has one.
-    pub status: Option<String>,
+    /// The words of the status heads: one for an ordinary goal, several
+    /// for concurrent moves, none before the first status.
+    pub statuses: Vec<String>,
     /// Every tag, sorted.
     pub tags: Vec<String>,
 }
@@ -219,67 +222,6 @@ impl Goals {
         )
     }
 
-    /// Whether an actor has a status event or note at/after `since` on a goal
-    /// with an explicit maintained current status in `statuses`. A missing
-    /// status does not match, including `todo`. Intervals use their lower bound;
-    /// future activity also qualifies. No title, note body or status text is fetched.
-    /// Repeated authors are membership, not a single selected author.
-    pub fn has_activity(&self, actor: Id, since: Epoch, statuses: &[String]) -> Result<bool> {
-        if statuses.is_empty() {
-            bail!("at least one current status is required");
-        }
-        let statuses: HashSet<TextHandle> = statuses
-            .iter()
-            .map(|status| {
-                let status = normalize_status(status.clone());
-                validate_label("status", &status)?;
-                Ok(crate::schemas::compass::text_handle(&status))
-            })
-            .collect::<Result<_>>()?;
-        let min = clock::point(since)?;
-        // Inclusive lower-bound range. The all-max sentinel includes every
-        // upper bound; typed interval decoding below skips inverted intervals.
-        let max = IntervalValue::new([255; 32]);
-        self.storage().with_view(|space, _reader, status_register| {
-            Ok(find!(
-                (goal: Id, at: (Epoch, Epoch)),
-                temp!((event, payload, current, current_status), and!(
-                    pattern!(space, [
-                        { ?goal @ metadata::tag: &KIND_GOAL_ID },
-                        { ?event @ board::by: &actor, metadata::created_at: ?at },
-                        { ?current @
-                            metadata::tag: &KIND_STATUS_ID,
-                            board::status_of: ?goal,
-                            board::status: ?current_status,
-                            metadata::created_at: _?current_at,
-                        },
-                    ]),
-                    or!(
-                        pattern!(space, [{ ?event @
-                            metadata::tag: &KIND_STATUS_ID,
-                            board::status_of: ?goal,
-                            board::status: ?payload,
-                        }]),
-                        pattern!(space, [{ ?event @
-                            metadata::tag: &KIND_NOTE_ID,
-                            board::task: ?goal,
-                            board::note: ?payload,
-                        }]),
-                    ),
-                    status_register.has(current),
-                    statuses.has(current_status),
-                    value_range(at, min, max),
-                ))
-            )
-            .any(|(goal, _)| {
-                // The joined winner can carry several words/times. Preserve
-                // the board's canonical reading rather than accepting any word.
-                latest_status_event(space, status_register, goal)
-                    .is_some_and(|(_, status, _)| statuses.contains(&status))
-            }))
-        })
-    }
-
     /// Every attributed status move and note with `created_at` at or after
     /// `since`, as (start of `created_at`, actor, goal, is_note). Events
     /// without `board::by` are not attributed and are not returned.
@@ -287,7 +229,7 @@ impl Goals {
         let min = clock::point(since)?;
         let max = IntervalValue::new([255; 32]);
         self.storage()
-            .with_view(|space, _reader, _status_register| {
+            .with_view(|space, _reader| {
                 let moves = find!(
                     (event: Id, goal: Id, actor: Id, at: (Epoch, Epoch)),
                     temp!((payload), and!(
@@ -327,29 +269,34 @@ impl Goals {
             })
     }
 
-    /// Last dated activity on each doing goal or any descendant, in one
-    /// complete observation. Tag-only annotations have no event clock.
-    pub(crate) fn doing_activity(&self) -> Result<Vec<(Id, Epoch, Id)>> {
+    /// Last dated activity on each committed goal or any descendant, in one
+    /// complete observation, for the idle rule. Committed includes goals
+    /// recorded as `doing` before the lanes. A goal with a standing blocker
+    /// note waits on that blocker and is left out; superseding its last
+    /// blocker is a note event, so the goal returns with a fresh activity
+    /// event and the rule can ask once more after a quiet interval. Each
+    /// committed descendant is its own candidate, so a blocked step does not
+    /// hide an unblocked sibling. A note that supersedes a note on a member
+    /// counts on that member even when it hangs on another goal, so a
+    /// blocker released from elsewhere still restarts the clock. Tag-only
+    /// annotations have no event clock.
+    pub(crate) fn committed_activity(&self) -> Result<Vec<(Id, Epoch, Id)>> {
         self.storage()
-            .with_view(|space, _, status| Self::doing_activity_in(space, status))
+            .with_view(|space, _| Self::committed_activity_in(space))
     }
 
-    pub(crate) fn doing_activity_in(
-        space: &FactArchive,
-        status: &LwwQuery,
-    ) -> Result<Vec<(Id, Epoch, Id)>> {
+    pub(crate) fn committed_activity_in(space: &FactArchive) -> Result<Vec<(Id, Epoch, Id)>> {
         let paths = parent_paths(space)?;
-        let doing = crate::schemas::compass::text_handle("doing");
+        let blocked = goals::read::blocked_goals(space);
+        let heads = crate::schemas::compass::all_status_heads(space);
         let mut rows = Vec::new();
-        for goal in find!(goal: Id, temp!((current), and!(
-            pattern!(space, [
-                { ?goal @ metadata::tag: KIND_GOAL_ID },
-                { ?current @ board::status_of: ?goal, board::status: doing },
-            ]),
-            status.has(current),
-        ))) {
-            if !latest_status_event(space, status, goal)
-                .is_some_and(|(_, word, _)| word == doing)
+        // Any committed head counts, so a fork with a commitment in it is
+        // asked about too, which is how someone comes to see the fork.
+        for (&goal, goal_heads) in &heads {
+            let words: Vec<TextHandle> = goal_heads.iter().map(|(_, word, _)| *word).collect();
+            if blocked.contains(&goal)
+                || !goals::read::in_lane(&words, "committed")
+                || !exists!(pattern!(space, [{ goal @ metadata::tag: KIND_GOAL_ID }]))
             {
                 continue;
             }
@@ -369,20 +316,36 @@ impl Goals {
                     pattern!(space, [{ ?event @ metadata::tag: crate::schemas::compass::KIND_PRIORITY_ID, board::priority_of: ?member }]),
                 ),
             )));
-            if let Some((at, event)) = creations.chain(changes)
+            // A note that supersedes a note on a member is an event on that
+            // member, wherever the superseding note hangs: releasing a blocker
+            // from another goal restarts this subtree's clock too.
+            let releases = find!((event: Id, at: (Epoch, Epoch)), temp!((member, old), and!(
+                or!(member.is(root), paths.constraint(member, root)),
+                pattern!(space, [
+                    { ?old @ metadata::tag: KIND_NOTE_ID, board::task: ?member },
+                    { ?event @
+                        metadata::tag: KIND_NOTE_ID,
+                        metadata::supersedes: ?old,
+                        metadata::created_at: ?at,
+                    },
+                ]),
+            )));
+            if let Some((at, event)) = creations.chain(changes).chain(releases)
                 .map(|(event, (at, _))| (at, event)).max()
             {
                 rows.push((goal, at, event));
             }
         }
+        // In goal order, whatever order the heads map yields.
+        rows.sort_by_key(|(goal, _, _)| *goal);
         Ok(rows)
     }
 
     /// Offer a pair without writing a vote or keeping a second board.
     pub fn priority_pair(&self, seed: u64, skip: &[[String; 2]]) -> Result<Board> {
         let seen = super::game::priority_pair_skips(skip)?;
-        let (text, notes) = self.storage().with_view_read(|facts, reader, register| {
-            super::game::priority_pair(reader, facts, register, seed, &seen)
+        let (text, notes) = self.storage().with_view_read(|facts, reader| {
+            super::game::priority_pair(reader, facts, seed, &seen)
         })?;
         Ok(Board { text, notes })
     }
@@ -390,21 +353,12 @@ impl Goals {
     /// Show priority layers and direct relations across status columns.
     /// Filters select displayed goals, never remove ordering evidence.
     pub fn priorities(&self, options: ListOptions<'_>) -> Result<Board> {
-        let statuses: Vec<String> = options
-            .statuses
-            .iter()
-            .cloned()
-            .map(normalize_status)
-            .collect();
-        for status in &statuses {
-            validate_label("status", status)?;
-        }
+        let statuses = board_statuses(options.statuses.to_vec())?;
         let storage = self.storage();
-        let (mut board, unread) = storage.with_view_read(|space, reader, status_register| {
-            render_priorities(
+        let (mut board, unread) = storage.with_view_read(|space, reader| {
+            read_priority_layers(
                 reader,
                 space,
-                status_register,
                 &statuses,
                 options.tags,
                 options.all,
@@ -412,6 +366,55 @@ impl Goals {
         })?;
         board.notes.extend(unread);
         Ok(board)
+    }
+
+    /// Link the status history written before the status DAG: once, by hand,
+    /// by the owner. Per goal, the status events without the DAG tag are
+    /// ordered as the old last-write-wins register ordered them (raw
+    /// `created_at` bytes, then event id), and each names the one before it
+    /// in `metadata::supersedes`. Nothing else is written: tagged events are
+    /// never touched, so a fork among them is never linearised, and a link
+    /// already present is not written again, so a retry writes nothing. The
+    /// read must be complete. A goal whose old states cannot be ordered as
+    /// the old register ordered them is reported and left untouched.
+    pub fn link_legacy_status(&self) -> Result<LegacyStatusLinks> {
+        self.storage().update(
+            None,
+            &[],
+            |space, _reader, _by, _| Ok(legacy_status_links(space)),
+            |(report, links)| {
+                let change = (!links.is_empty()).then(|| {
+                    let mut change = Fragment::empty();
+                    for (newer, older) in &links {
+                        change += entity! { ExclusiveId::force_ref(newer) @
+                            metadata::supersedes: older,
+                        };
+                    }
+                    change
+                });
+                Ok((change, report))
+            },
+        )
+    }
+
+    /// What [`Self::link_legacy_status`] would write, writing nothing: not
+    /// even an index attachment. It reads the selected Goals collection's
+    /// stored canonical index and refuses, naming them, when that index
+    /// does not cover every admitted foundation.
+    pub fn preview_legacy_status_links(&self) -> Result<LegacyStatusLinks> {
+        let storage = self.storage();
+        let handle = storage
+            .storage
+            .collection_handle(GOALS_SCOPE_ID)?
+            .context("no Goals collection is selected")?;
+        storage.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let snapshot = writer.store().snapshot().context("freeze Goals snapshot")?;
+            let source = crate::collection_names::open_workspace_read_as(&snapshot, &node, handle)?;
+            let reader = AcquiringReader::new(snapshot, runtime.clone());
+            let facts = storage::stored_canonical_facts_complete(&reader, source)?;
+            Ok(legacy_status_links(&facts).0)
+        })
     }
 
     pub fn move_goal(&self, id: &str, status: &str, persona: Option<&str>) -> Result<MovedGoal> {
@@ -481,8 +484,8 @@ impl Goals {
 
     /// Every goal's current status and tags, read from one frozen view.
     pub fn goal_states(&self) -> Result<Vec<GoalState>> {
-        self.storage().with_view(|space, reader, status_register| {
-            goal_states_in(reader, space, status_register)
+        self.storage().with_view(|space, reader| {
+            goal_states_in(reader, space)
         })
     }
 
@@ -494,9 +497,9 @@ impl Goals {
     /// One goal's title, status, parent chain and current notes.
     pub fn reading(&self, id: &str) -> Result<GoalReading> {
         let id = id.to_owned();
-        self.storage().with_view(|space, reader, status_register| {
+        self.storage().with_view(|space, reader| {
             let goal = resolve_task_id(&id, space)?;
-            goal_reading(reader, space, status_register, goal)
+            goal_reading(reader, space, goal)
         })
     }
 
@@ -523,20 +526,156 @@ impl Goals {
     }
 }
 
-/// [`Goals::goal_states`] over facts and a status register a caller already
-/// holds, such as the viewer's routed Goals dataset.
+/// What [`Goals::link_legacy_status`] found and wrote.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LegacyStatusLinks {
+    /// Goals with at least one status state written before the DAG.
+    pub goals: usize,
+    /// Status states written before the DAG.
+    pub events: usize,
+    /// Goals whose legacy line now ends at the old winner alone.
+    pub verified: usize,
+    /// Links this run wrote.
+    pub written: usize,
+    /// Links already present, not written again.
+    pub held: usize,
+    /// Goals left untouched because their legacy states cannot be put in
+    /// one order the old register would have used, with the reason.
+    pub unorderable: Vec<(Id, String)>,
+}
+
+/// The links the legacy migration would write over `space`, and its report.
+///
+/// The old register's states were every entity naming a goal through
+/// `board::status_of` with a `created_at`; it ordered them by the raw
+/// `created_at` bytes, then the state id, and refused a state with two
+/// different times. Per goal, the states without the DAG tag are those
+/// states. A goal is linked only when every one of them is a status event
+/// with a word and exactly one time, and when the links already among them
+/// agree with that order; anything else is reported and left as it is,
+/// never reversed or guessed around.
+fn legacy_status_links<P: TriblePattern>(space: &P) -> (LegacyStatusLinks, Vec<(Id, Id)>) {
+    let dag = |event: Id| {
+        exists!(pattern!(space, [{ event @ metadata::tag: &crate::schemas::compass::KIND_STATUS_DAG_ID }]))
+    };
+    let mut times: BTreeMap<Id, BTreeMap<Id, BTreeSet<[u8; 32]>>> = BTreeMap::new();
+    for (goal, event, at) in find!(
+        (goal: Id, event: Id, at: IntervalValue),
+        pattern!(space, [{ ?event @
+            board::status_of: ?goal,
+            metadata::created_at: ?at,
+        }])
+    ) {
+        if !dag(event) {
+            times.entry(goal).or_default().entry(event).or_default().insert(at.raw);
+        }
+    }
+    // The old register refused a state naming two goals (a conflicting
+    // identity); every goal such a state names is left as it is.
+    let mut goals_of: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for (goal, events) in &times {
+        for event in events.keys() {
+            goals_of.entry(*event).or_default().insert(*goal);
+        }
+    }
+    let mut report = LegacyStatusLinks::default();
+    let mut links = Vec::new();
+    'goals: for (goal, events) in times {
+        report.goals += 1;
+        report.events += events.len();
+        let mut line: Vec<([u8; 32], Id)> = Vec::new();
+        for (&event, at) in &events {
+            if goals_of[&event].len() > 1 {
+                report.unorderable.push((goal, format!("state {event:x} names {} goals", goals_of[&event].len())));
+                continue 'goals;
+            }
+            if at.len() != 1 {
+                report.unorderable.push((goal, format!("state {event:x} has {} times", at.len())));
+                continue 'goals;
+            }
+            let typed = exists!(pattern!(space, [{ event @ metadata::tag: &KIND_STATUS_ID }]))
+                && find!(w: TextHandle, pattern!(space, [{ event @ board::status: ?w }]))
+                    .next()
+                    .is_some();
+            if !typed {
+                report.unorderable.push((goal, format!("state {event:x} is not a status event with a word")));
+                continue 'goals;
+            }
+            line.push((*at.iter().next().expect("one time"), event));
+        }
+        line.sort();
+        let position: BTreeMap<Id, usize> =
+            line.iter().enumerate().map(|(index, (_, event))| (*event, index)).collect();
+        // Links already among these states must point back along the line.
+        for (&newer, &newer_at) in &position {
+            for older in find!(older: Id, pattern!(space, [{ newer @ metadata::supersedes: ?older }])) {
+                if let Some(&at) = position.get(&older) {
+                    if at >= newer_at {
+                        report.unorderable.push((
+                            goal,
+                            format!("existing link {newer:x} -> {older:x} disagrees with the old order"),
+                        ));
+                        continue 'goals;
+                    }
+                }
+            }
+        }
+        let mut retired: BTreeSet<Id> = BTreeSet::new();
+        for &newer in position.keys() {
+            for older in find!(older: Id, pattern!(space, [{ newer @ metadata::supersedes: ?older }])) {
+                if position.contains_key(&older) {
+                    retired.insert(older);
+                }
+            }
+        }
+        let mut goal_links = Vec::new();
+        for pair in line.windows(2) {
+            let (older, newer) = (pair[0].1, pair[1].1);
+            if exists!(pattern!(space, [{ newer @ metadata::supersedes: &older }])) {
+                report.held += 1;
+            } else {
+                goal_links.push((newer, older));
+            }
+            retired.insert(older);
+        }
+        // With every link pointing back along the line, the line's last state
+        // is its only head; checked rather than assumed.
+        let heads: Vec<Id> = position.keys().filter(|e| !retired.contains(*e)).copied().collect();
+        let last = line.last().map(|(_, event)| *event);
+        if last.is_some_and(|last| heads == [last]) {
+            report.verified += 1;
+            report.written += goal_links.len();
+            links.extend(goal_links);
+        } else {
+            report.unorderable.push((goal, format!("legacy heads {heads:x?} after linking")));
+        }
+    }
+    (report, links)
+}
+
+/// [`Goals::goal_states`] over facts a caller already holds, such as the
+/// viewer's routed Goals dataset.
 pub fn goal_states_in<P: TriblePattern>(
     reader: &impl BlobStoreGet,
     space: &P,
-    status_register: &LwwQuery,
 ) -> Result<Vec<GoalState>> {
+    let heads = crate::schemas::compass::all_status_heads(space);
     all_goal_ids(space)
         .into_iter()
         .map(|goal| {
-            let status =
-                task_latest_status(reader, space, status_register, goal)?.map(|(status, _)| status);
+            let statuses = heads
+                .get(&goal)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .map(|(_, status, _)| word(reader, *status, &KNOWN_STATUSES))
+                .collect::<Result<_>>()?;
             let tags = task_tags(reader, space, goal, &[])?;
-            Ok(GoalState { goal, status, tags })
+            Ok(GoalState {
+                goal,
+                statuses,
+                tags,
+            })
         })
         .collect()
 }
@@ -545,10 +684,9 @@ pub fn goal_states_in<P: TriblePattern>(
 pub fn goal_reading_in<P: TriblePattern>(
     reader: &impl BlobStoreGet,
     space: &P,
-    status_register: &LwwQuery,
     goal: Id,
 ) -> Result<GoalReading> {
-    goal_reading(reader, space, status_register, goal)
+    goal_reading(reader, space, goal)
 }
 
 // ── on-demand board queries ───────────────────────────────────────────
@@ -653,7 +791,7 @@ impl GoalsStorage<'_> {
     /// belong after this returns.
     fn with_view<T>(
         &self,
-        f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>, &LwwQuery) -> Result<T>,
+        f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>) -> Result<T>,
     ) -> Result<T> {
         self.with_view_mode(true, f).map(|(value, _)| value)
     }
@@ -663,7 +801,7 @@ impl GoalsStorage<'_> {
     /// something out: every board and lookup.
     fn with_view_read<T>(
         &self,
-        f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>, &LwwQuery) -> Result<T>,
+        f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>) -> Result<T>,
     ) -> Result<(T, Vec<String>)> {
         self.with_view_mode(false, f)
     }
@@ -671,7 +809,7 @@ impl GoalsStorage<'_> {
     fn with_view_mode<T>(
         &self,
         complete: bool,
-        mut f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>, &LwwQuery) -> Result<T>,
+        mut f: impl FnMut(&FactArchive, &AcquiringReader<FacultySnapshot>) -> Result<T>,
     ) -> Result<(T, Vec<String>)> {
         self.storage.with_authored(|writer, runtime| {
             let node = writer.key().id();
@@ -681,39 +819,21 @@ impl GoalsStorage<'_> {
                     .open_collection_read_as(pile, GOALS_SCOPE_ID, &node, runtime)?;
             let succinct = pile.attach(source, simple_to_succinct())?;
             let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-            let status_target = goals::status_register_for_source(pile, source)?;
             let reader = AcquiringReader::new(
-                pile.snapshot().context("freeze Goals facts and status")?,
+                pile.snapshot().context("freeze Goals facts")?,
                 runtime.clone(),
             );
             let (facts, unread_facts) = storage::acquire_facts_read(&reader, rank9)?.into_parts();
-            let selected_status = reader.attached_acquiring(status_target)?;
-            let status = selected_status.view::<LwwIndex>()?;
-            let unread_status = selected_status.residual();
-            for unread in [&unread_facts, unread_status] {
-                if complete && !unread.is_empty() {
-                    return Err(storage::IncompleteAttachedRead {
-                        unread: unread.clone(),
-                    }
-                    .into());
+            if complete && !unread_facts.is_empty() {
+                return Err(storage::IncompleteAttachedRead {
+                    unread: unread_facts,
                 }
+                .into());
             }
-            // The status register stands on the same foundations as the
-            // facts: name it only for one the facts did not miss.
-            let mut notes: Vec<String> = storage::unread_foundations_note("Goals", &unread_facts)
+            let notes: Vec<String> = storage::unread_foundations_note("Goals", &unread_facts)
                 .into_iter()
                 .collect();
-            if unread_status
-                .members()
-                .any(|member| !unread_facts.contains(member))
-            {
-                notes.extend(storage::unread_foundations_note(
-                    "Goals status",
-                    &unread_status,
-                ));
-            }
-            let status = status.query()?;
-            let value = f(&facts, &reader, &status).map_err(|error| with_notes(error, &notes))?;
+            let value = f(&facts, &reader).map_err(|error| with_notes(error, &notes))?;
             Ok((value, notes))
         })
     }
@@ -799,13 +919,14 @@ impl GoalsStorage<'_> {
                 pile.snapshot().context("freeze Goals/Relations snapshot")?,
                 runtime.clone(),
             );
-            // No read refuses for being behind. There is no globally
-            // consistent state to be behind of: another node holds commits
-            // this one has never seen, so "stands for every admitted commit"
-            // is a closed-world claim, and refusing on it would only narrow
-            // the branching of one entity's history a little. A priority
-            // change reads what it can see, like everything else, and
-            // ensures its own images after it commits.
+            // No read refuses for being behind other nodes. There is no
+            // globally consistent state to be behind of: another node holds
+            // commits this one has never seen, so "stands for every admitted
+            // commit" is a closed-world claim. Status moves name the heads
+            // they saw, so a stale writer forks visibly instead of
+            // overtaking. `Complete` refuses only foundations this node
+            // holds but could not read here; `Resident` reads what loaded.
+            // Every write ensures its own images after it commits.
             let complete = matches!(read, GoalsRead::Complete);
             let mut notes = Vec::new();
             let mut read_facts = |rank9, label: &str| -> Result<FactArchive> {
@@ -855,11 +976,8 @@ impl GoalsStorage<'_> {
                     .commit_command(goals_source, fragment, "Goals", "goals list", runtime)
                     .context("commit Goals collection fragment")?;
                 runtime
-                    .block_on(async {
-                        let status =
-                            goals::status_register_for_source(writer.store(), goals_source)?;
-                        writer.ensure_downstream_with(goals_source, status).await
-                    })
+                    .block_on(writer.ensure_downstream_report(goals_source))
+                    .map(drop)
                     .context(
                         "Goals fragment was committed, but ensuring its derived views failed",
                     )?;
@@ -888,16 +1006,16 @@ fn with_notes(error: anyhow::Error, notes: &[String]) -> anyhow::Error {
         .fold(error, |error, note| error.context(note.clone()))
 }
 
-/// Latest status for a task.
-fn task_latest_status<P: TriblePattern>(
+/// A task's status heads: each word with its time, in event order.
+fn task_status_heads<P: TriblePattern>(
     reader: &impl BlobStoreGet,
     space: &P,
-    status_register: &LwwQuery,
     task_id: Id,
-) -> Result<Option<(String, IntervalValue)>> {
-    latest_status_event(space, status_register, task_id)
-        .map(|(_, status, at)| Ok((word(reader, status, &DEFAULT_STATUSES)?, at)))
-        .transpose()
+) -> Result<Vec<(String, IntervalValue)>> {
+    crate::schemas::compass::status_heads(space, task_id)
+        .into_iter()
+        .map(|(_, status, at)| Ok((word(reader, status, &KNOWN_STATUSES)?, at)))
+        .collect()
 }
 
 /// Parse a full 32-char hex ID. Returns a helpful error pointing to `goals resolve` on failure.
@@ -996,108 +1114,6 @@ fn note_supersedes<P: TriblePattern>(space: &P, note_id: Id) -> Vec<Id> {
     predecessors
 }
 
-fn render_priorities<P: TriblePattern>(
-    reader: &impl BlobStoreGet,
-    space: &P,
-    status_register: &LwwQuery,
-    status_filter: &[String],
-    tag_filter: &[String],
-    show_done: bool,
-) -> Result<Board> {
-    let goals = all_goal_ids(space);
-    let explicit = goals::active_priority_edges(space);
-    let edges = goals::goal_priority_edges(space);
-    let ranks = goals::priority_ranks(goals.iter().copied(), &edges);
-    let notes = goals::priority_notes(space, goals.iter().copied(), &edges);
-    let text_handle = crate::schemas::compass::text_handle;
-    let mut selected = BTreeSet::new();
-    for &goal in &goals {
-        let status = latest_status_event(space, status_register, goal)
-            .map(|(_, status, _)| status)
-            .unwrap_or_else(|| text_handle("todo"));
-        if status_filter.is_empty() {
-            if !show_done && status == text_handle("done") {
-                continue;
-            }
-        } else if !status_filter.iter().any(|s| text_handle(s) == status) {
-            continue;
-        }
-        if !tag_filter.is_empty()
-            && !tag_filter
-                .iter()
-                .any(|tag| exists!(pattern!(space, [{ goal @ board::tag: tag.as_str() }])))
-        {
-            continue;
-        }
-        selected.insert(goal);
-    }
-
-    let mut text = String::from(
-        "Priority layers use the full board, including filtered goals; ID order is display only.\n\
-         Within acyclic layers, goals are incomparable; different layers can also be incomparable.\n",
-    );
-    // Only ids and graph ranks are sorted; goal payloads are read at rendering.
-    let mut ordered: Vec<_> = selected.iter().copied().collect();
-    ordered.sort_by_key(|goal| (ranks[goal], *goal));
-    let mut layer = None;
-    for goal in ordered {
-        let rank = ranks[&goal];
-        if layer != Some(rank) {
-            writeln!(text, "\n== LAYER {} ==", rank + 1)?;
-            layer = Some(rank);
-        }
-        let status = latest_status_event(space, status_register, goal)
-            .map(|(_, status, _)| status)
-            .unwrap_or_else(|| text_handle("todo"));
-        writeln!(
-            text,
-            "- [{goal:x}] {} ({})",
-            task_title(reader, space, goal)?,
-            word(reader, status, &DEFAULT_STATUSES)?
-        )?;
-    }
-    if selected.is_empty() {
-        writeln!(text, "\nNo matching goals.")?;
-    }
-    writeln!(
-        text,
-        "\nDirect relations (higher > lower; * = outside selection):"
-    )?;
-    let mut any = false;
-    for &(higher, lower) in &edges {
-        if !selected.contains(&higher) && !selected.contains(&lower) {
-            continue;
-        }
-        let structural = exists!(pattern!(space, [{
-            higher @ metadata::tag: &KIND_GOAL_ID, board::parent: &lower
-        }, { lower @ metadata::tag: &KIND_GOAL_ID }]));
-        let kind = match (explicit.contains(&(higher, lower)), structural) {
-            (true, true) => "explicit + child-before-parent",
-            (true, false) => "explicit",
-            _ => "child-before-parent",
-        };
-        writeln!(
-            text,
-            "- [{higher:x}]{} > [{lower:x}]{} ({kind})",
-            if selected.contains(&higher) {
-                format!(" {}", task_title(reader, space, higher)?)
-            } else {
-                "*".to_owned()
-            },
-            if selected.contains(&lower) {
-                format!(" {}", task_title(reader, space, lower)?)
-            } else {
-                "*".to_owned()
-            }
-        )?;
-        any = true;
-    }
-    if !any {
-        writeln!(text, "(none touching selected goals)")?;
-    }
-    Ok(Board { text, notes })
-}
-
 #[derive(Debug)]
 struct NoteRow {
     id: Id,
@@ -1130,7 +1146,7 @@ fn add_goal(
     note: Option<String>,
     persona: Option<&str>,
 ) -> Result<AddedGoal> {
-    let status = goals::canonical_status(status)?;
+    let status = checked_status(&[], &status)?;
     let tags = goals::canonical_tags(tags)?;
     let mut labels = goals::mention_labels(&title);
     labels.extend(
@@ -1163,7 +1179,7 @@ fn add_goal(
             let (goal, task_ref) = goals::goal_fragment(title, tags, parent_id, now)?;
             change += goal;
             change += goals::mention_fragment(task_ref, &title_mentions);
-            let status = goals::status_fragment(task_ref, status, by_id, now)?;
+            let status = goals::status_fragment(task_ref, status, &[], by_id, now)?;
             let status_event = status.root().expect("status event exports one root");
             change += status;
 
@@ -1210,11 +1226,10 @@ fn board(
     show_done: bool,
 ) -> Result<Board> {
     let status_filter = board_statuses(status_filter)?;
-    let (mut board, unread) = storage.with_view_read(|space, reader, status_register| {
+    let (mut board, unread) = storage.with_view_read(|space, reader| {
         read_board(
             reader,
             space,
-            status_register,
             &status_filter,
             &tag_filter,
             show_done,
@@ -1230,16 +1245,26 @@ fn move_goal(
     status: String,
     persona: Option<&str>,
 ) -> Result<MovedGoal> {
-    let status = goals::canonical_status(status)?;
-    let rendered_status = status.clone();
+    // The move names every head this observation sees and is judged against
+    // each. A head the observation missed is not overtaken: the new event
+    // stands beside it as a second head, which every reader shows.
     let (mut moved, notes) = storage.update_with(
         GoalsRead::Resident,
         persona,
         &[],
-        |space, _reader, by_id, _| Ok((resolve_task_id(&id, space)?, by_id)),
-        |(task_id, by_id)| {
+        |space, _reader, by_id, _| {
+            let task_id = resolve_task_id(&id, space)?;
+            let heads = crate::schemas::compass::status_heads(space, task_id);
+            let words: Vec<TextHandle> = heads.iter().map(|(_, word, _)| *word).collect();
+            let status = checked_status(&words, &status)?;
+            let observed: Vec<Id> = heads.iter().map(|(event, _, _)| *event).collect();
+            Ok((task_id, by_id, status, observed))
+        },
+        |(task_id, by_id, status, observed)| {
             let mut change = goals::kind_catalog_fragment();
-            let record = goals::status_fragment(task_id, status, by_id, clock::point_now()?)?;
+            let rendered_status = status.clone();
+            let record =
+                goals::status_fragment(task_id, status, &observed, by_id, clock::point_now()?)?;
             let event = record.root().expect("status event exports one root");
             change += record;
             Ok((
@@ -1359,7 +1384,6 @@ fn add_note(
 fn render_goal<P: TriblePattern>(
     reader: &impl BlobStoreGet,
     space: &P,
-    status_register: &LwwQuery,
     task_id: Id,
 ) -> Result<String> {
     let mut output = String::new();
@@ -1372,11 +1396,28 @@ fn render_goal<P: TriblePattern>(
         writeln!(output, "Created: {}", created)?;
     }
 
-    if let Some((status, at)) = task_latest_status(reader, space, status_register, task_id)? {
-        match format_interval(at) {
-            Some(at) => writeln!(output, "Status: {} (since {})", status, at)?,
-            None => writeln!(output, "Status: {}", status)?,
-        }
+    let heads = task_status_heads(reader, space, task_id)?;
+    let words: Vec<String> = heads.iter().map(|(word, _)| word.clone()).collect();
+    match heads.as_slice() {
+        [] => {}
+        [(_, at)] => match format_interval(*at) {
+            Some(at) => writeln!(output, "Status: {} (since {})", heads_label(&words), at)?,
+            None => writeln!(output, "Status: {}", heads_label(&words))?,
+        },
+        _ => writeln!(
+            output,
+            "Status: {} (concurrent; a move from here supersedes every head)",
+            heads_label(&words)
+        )?,
+    }
+    let blockers = goals::read::standing_blockers(space, task_id);
+    if !blockers.is_empty() {
+        let ids: Vec<String> = blockers.iter().map(|note| format!("{note:x}")).collect();
+        writeln!(
+            output,
+            "Blocked by: {} (a note that supersedes each clears it)",
+            ids.join(", ")
+        )?;
     }
 
     let tags = task_tags(reader, space, task_id, &[])?;
@@ -1414,7 +1455,7 @@ fn render_goal<P: TriblePattern>(
         history.push((
             key,
             event,
-            word(reader, status, &DEFAULT_STATUSES)?,
+            word(reader, status, &KNOWN_STATUSES)?,
             at,
             event_actors(space, event),
         ));
@@ -1530,14 +1571,12 @@ fn render_goal<P: TriblePattern>(
 fn goal_reading<P: TriblePattern>(
     reader: &impl BlobStoreGet,
     space: &P,
-    status_register: &LwwQuery,
     goal: Id,
 ) -> Result<GoalReading> {
-    let status = latest_status_event(space, status_register, goal)
-        .map(|(event, status, _)| -> Result<_> {
-            Ok((event, word(reader, status, &DEFAULT_STATUSES)?))
-        })
-        .transpose()?;
+    let heads = crate::schemas::compass::status_heads(space, goal)
+        .into_iter()
+        .map(|(event, status, _)| Ok((event, word(reader, status, &KNOWN_STATUSES)?)))
+        .collect::<Result<Vec<_>>>()?;
     let mut ancestors = Vec::new();
     let mut seen = HashSet::from([goal]);
     let mut at = goal;
@@ -1589,16 +1628,16 @@ fn goal_reading<P: TriblePattern>(
     Ok(GoalReading {
         goal,
         titles: task_titles(reader, space, goal)?,
-        status,
+        heads,
         ancestors,
         notes: notes.into_iter().map(|(_, note)| note).collect(),
     })
 }
 
 fn show(storage: GoalsStorage<'_>, id: String) -> Result<Board> {
-    let (text, notes) = storage.with_view_read(|space, reader, status_register| {
+    let (text, notes) = storage.with_view_read(|space, reader| {
         let task_id = resolve_task_id(&id, space)?;
-        render_goal(reader, space, status_register, task_id)
+        render_goal(reader, space, task_id)
     })?;
     Ok(Board { text, notes })
 }
@@ -1833,12 +1872,11 @@ async fn publish_goals(
     writer
         .commit_after(source, fragment, before_commit)
         .context("commit Goals collection fragment")?;
-    async {
-        let status = goals::status_register_for_source(writer.store(), source)?;
-        writer.ensure_downstream_with(source, status).await
-    }
-    .await
-    .context("Goals fragment was committed, but ensuring its derived views failed")
+    writer
+        .ensure_downstream_report(source)
+        .await
+        .map(drop)
+        .context("Goals fragment was committed, but ensuring its derived views failed")
 }
 
 /// What one priority write says about `goal`: the goals its new snapshot
@@ -1956,7 +1994,7 @@ fn deprioritize(
 }
 
 fn resolve(storage: GoalsStorage<'_>, prefix: String) -> Result<Id> {
-    storage.with_view(|space, _reader, _status_register| resolve_task_id(&prefix, space))
+    storage.with_view(|space, _reader| resolve_task_id(&prefix, space))
 }
 
 #[cfg(test)]
@@ -2372,16 +2410,14 @@ mod tests {
     }
 
     /// What the maintenance worker does between a write and a read: carry
-    /// the source's commits through the chain and the status register. Reads
-    /// attach what was carried and never maintain.
+    /// the source's commits through the chain. Reads attach what was carried
+    /// and never maintain.
     fn carry(pile: &mut Pile, source: Collection<SimpleArchive>, signer: &SigningKey) {
         let succinct = pile.attach(source, simple_to_succinct()).unwrap();
         let rank9 = pile.attach(source, raw_to_rank9(succinct)).unwrap();
-        let status = goals::status_register_collection(pile, signer.verifying_key()).unwrap();
         pollster::block_on(async {
             drop(pile.maintain_attached(succinct, signer).await.unwrap());
             drop(pile.maintain_attached(rank9, signer).await.unwrap());
-            drop(pile.maintain_attached(status, signer).await.unwrap());
         });
     }
 
@@ -2498,14 +2534,14 @@ mod tests {
             .unwrap();
         let (mut fragment, selected) =
             goals::goal_fragment("selected goal", vec!["shown".to_owned()], None, at).unwrap();
-        fragment += goals::status_fragment(selected, "doing", None, at).unwrap();
+        fragment += goals::status_fragment(selected, "committed", &[], None, at).unwrap();
         let (hidden, _) =
             goals::goal_fragment("other tag goal", vec!["other".to_owned()], None, at).unwrap();
         fragment += hidden;
         let (done, done_id) =
             goals::goal_fragment("done goal", vec!["shown".to_owned()], None, at).unwrap();
         fragment += done;
-        fragment += goals::status_fragment(done_id, "done", None, at).unwrap();
+        fragment += goals::status_fragment(done_id, "achieved", &[], None, at).unwrap();
         fragment += goals::note_fragment(
             selected,
             "note not needed by list",
@@ -2526,7 +2562,6 @@ mod tests {
                 render_board(
                     reader,
                     view.facts(),
-                    view.status_register(),
                     &[],
                     &["shown".to_owned()],
                     false,
@@ -2535,7 +2570,7 @@ mod tests {
             .unwrap();
 
         assert!(output.contains("selected goal"));
-        assert!(output.contains("DOING (1)"));
+        assert!(output.contains("COMMITTED (1)"));
         assert!(!output.contains("other tag goal"));
         assert!(!output.contains("done goal"));
         assert_eq!(store.requested, vec![title.transmute()]);
@@ -2562,10 +2597,9 @@ mod tests {
         let (mut store, view, _, _) = sparse_view(fragment);
         let output =
             pollster::block_on(storage::read(&mut store, view.store_snapshot(), |reader| {
-                render_priorities(
+                read_priority_layers(
                     reader,
                     view.facts(),
-                    view.status_register(),
                     &[],
                     &["shown".to_owned()],
                     false,
@@ -2643,7 +2677,7 @@ mod tests {
 
         let output =
             pollster::block_on(storage::read(&mut store, view.store_snapshot(), |reader| {
-                render_goal(reader, view.facts(), view.status_register(), goal)
+                render_goal(reader, view.facts(), goal)
             }))
             .unwrap();
 
@@ -2692,7 +2726,7 @@ mod tests {
             store.remote = remote.snapshot().unwrap();
             let error =
                 pollster::block_on(storage::read(&mut store, view.store_snapshot(), |reader| {
-                    render_goal(reader, view.facts(), view.status_register(), goal)
+                    render_goal(reader, view.facts(), goal)
                 }))
                 .unwrap_err();
             assert_eq!(
@@ -2716,12 +2750,14 @@ mod tests {
             .try_to_inline()
             .unwrap();
         let (mut fragment, goal) = goals::goal_fragment("original goal", vec![], None, at).unwrap();
-        fragment += goals::status_fragment(goal, "todo", None, at).unwrap();
+        let first = goals::status_fragment(goal, "curious", &[], None, at).unwrap();
+        let first_id = first.root().unwrap();
+        fragment += first;
         let (mut store, view, source, signer) = sparse_view(fragment);
         let original_support = source.admitted(view.store_snapshot()).unwrap();
         let (mut arrival, arrived_goal) =
             goals::goal_fragment("later goal", vec![], None, later).unwrap();
-        arrival += goals::status_fragment(goal, "done", None, later).unwrap();
+        arrival += goals::status_fragment(goal, "achieved", &[first_id], None, later).unwrap();
         store.arriving = Some((source, signer, arrival));
 
         let output =
@@ -2729,7 +2765,6 @@ mod tests {
                 render_board(
                     reader,
                     view.facts(),
-                    view.status_register(),
                     &[],
                     &[],
                     false,
@@ -2738,7 +2773,7 @@ mod tests {
             .unwrap();
 
         assert!(output.contains("original goal"));
-        assert!(output.contains("TODO (1)"));
+        assert!(output.contains("CURIOUS (1)"));
         assert!(!output.contains("later goal"));
         assert!(!goals::goal_ids(view.facts()).contains(&arrived_goal));
         assert_eq!(
@@ -2793,13 +2828,12 @@ mod tests {
         std::fs::File::create(&pile_path).unwrap();
         initialize_signer(&pile_path, Some(&key)).unwrap();
         let storage = Storage::new(pile_path.clone(), Some(key));
-        let (succinct, rank9, status) = storage
+        let (succinct, rank9) = storage
             .with_pile(|pile, signer| {
                 let source = open_configured(pile, GOALS_SCOPE_ID, signer.verifying_key())?;
                 let succinct = pile.attach(source, simple_to_succinct())?;
                 let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-                let status = goals::status_register_collection(pile, signer.verifying_key())?;
-                Ok((succinct, rank9, status))
+                Ok((succinct, rank9))
             })
             .unwrap();
         // The reader prepares the pre-named targets; publication only commits.
@@ -2808,42 +2842,37 @@ mod tests {
                 .with_pile(|pile, signer| {
                     let snapshot = pollster::block_on(async {
                         drop(pile.maintain_attached(succinct, signer).await?);
-                        drop(pile.maintain_attached(rank9, signer).await?);
-                        pile.maintain_attached(status, signer).await
+                        pile.maintain_attached(rank9, signer).await
                     })?;
-                    Ok((
-                        snapshot.read_facts(rank9)?,
-                        snapshot
-                            .attached(status)?
-                            .view::<triblespace::core::collection::lww_register::LwwIndex>()?
-                            .query()?,
-                    ))
+                    Ok(snapshot.read_facts(rank9)?)
                 })
                 .unwrap()
         };
+        let words = |facts: &FactArchive, goal: Id| -> Vec<TextHandle> {
+            crate::schemas::compass::status_heads(facts, goal)
+                .into_iter()
+                .map(|(_, word, _)| word)
+                .collect()
+        };
         let faculty = Goals::with_storage(storage.clone());
         let added = faculty.add("eager goal", AddOptions::default()).unwrap();
-        let (first_facts, first_status) = observe();
+        let first_facts = observe();
         assert!(goals::goal_ids(&first_facts).contains(&added.goal));
         assert_eq!(
-            latest_status_event(&first_facts, &first_status, added.goal)
-                .unwrap()
-                .1,
-            crate::schemas::compass::text_handle("todo")
+            words(&first_facts, added.goal),
+            [crate::schemas::compass::text_handle("curious")]
         );
         faculty
-            .move_goal(&format!("{:x}", added.goal), "doing", None)
+            .move_goal(&format!("{:x}", added.goal), "committed", None)
             .unwrap();
-        let (facts, status) = observe();
+        let facts = observe();
         assert_eq!(
-            latest_status_event(&facts, &status, added.goal).unwrap().1,
-            crate::schemas::compass::text_handle("doing")
+            words(&facts, added.goal),
+            [crate::schemas::compass::text_handle("committed")]
         );
         assert_eq!(
-            latest_status_event(&first_facts, &first_status, added.goal)
-                .unwrap()
-                .1,
-            crate::schemas::compass::text_handle("todo"),
+            words(&first_facts, added.goal),
+            [crate::schemas::compass::text_handle("curious")],
             "previously selected views remain immutable"
         );
     }
@@ -2963,7 +2992,8 @@ mod tests {
         pile.close()?;
         for goal in [higher, lower] {
             let read = faculty.reading(&fmt_id(goal))?;
-            assert_eq!(read.status.unwrap().1, "todo");
+            assert_eq!(read.heads.len(), 1);
+            assert_eq!(read.heads[0].1, "curious");
             assert_eq!(read.notes.len(), 1);
         }
         Ok(())
@@ -3003,12 +3033,13 @@ mod tests {
                 .with_collections([(GOALS_SCOPE_ID, old)].into_iter().collect()),
         );
         assert_eq!(legacy.reading(&old_goal)?.titles, ["before"]);
-        let err = legacy.move_goal(&old_goal, "doing", None).unwrap_err();
+        let err = legacy.move_goal(&old_goal, "committed", None).unwrap_err();
         assert!(
             err.downcast_ref::<storage::KeyedWriteRefused>().is_some(),
             "{err:#}"
         );
-        assert_eq!(legacy.reading(&old_goal)?.status.unwrap().1, "todo");
+        assert_eq!(legacy.reading(&old_goal)?.heads.len(), 1);
+        assert_eq!(legacy.reading(&old_goal)?.heads[0].1, "curious");
 
         let person = relations::Relations::with_storage(storage.clone())
             .add(
@@ -3021,8 +3052,9 @@ mod tests {
             )?
             .person;
         let goal = fmt_id(faculty.add("after", AddOptions::default())?.goal);
-        assert_eq!(faculty.reading(&goal)?.status.unwrap().1, "todo");
-        let moved = faculty.move_goal(&goal, "doing", Some("Ada"))?;
+        assert_eq!(faculty.reading(&goal)?.heads.len(), 1);
+        assert_eq!(faculty.reading(&goal)?.heads[0].1, "curious");
+        let moved = faculty.move_goal(&goal, "committed", Some("Ada"))?;
         let note = faculty.note(
             &goal,
             "progress",
@@ -3032,7 +3064,7 @@ mod tests {
             },
         )?;
         let read = faculty.reading(&goal)?;
-        assert_eq!(read.status, Some((moved.event, "doing".into())));
+        assert_eq!(read.heads, [(moved.event, "committed".to_owned())]);
         assert_eq!(read.notes.len(), 1);
         assert_eq!(read.notes[0].id, note.note);
         assert_eq!(read.notes[0].by, [person]);
@@ -3065,7 +3097,7 @@ mod tests {
         add_goal(
             storage,
             "A native goal".to_owned(),
-            "todo".to_owned(),
+            "curious".to_owned(),
             None,
             vec!["test".to_owned()],
             Some("first note".to_owned()),
@@ -3073,12 +3105,18 @@ mod tests {
         )
         .unwrap();
         let goal = storage
-            .with_view(|facts, _, _| Ok(*goals::goal_ids(facts).iter().next().unwrap()))
+            .with_view(|facts, _| Ok(*goals::goal_ids(facts).iter().next().unwrap()))
             .unwrap();
+        let heads = |facts: &FactArchive| -> Vec<TextHandle> {
+            crate::schemas::compass::status_heads(facts, goal)
+                .into_iter()
+                .map(|(_, word, _)| word)
+                .collect()
+        };
 
         // Goals preserves unrelated open-world facts. Multiple values on
-        // the order attribute alone do not form a status coordinate and must
-        // not make the maintained register reject the exact cover.
+        // the order attribute alone are not a status event and must not
+        // disturb the goal's status.
         let unrelated = ufoid();
         let first: IntervalValue = {
             let value = Epoch::from_unix_seconds(1.0);
@@ -3100,10 +3138,10 @@ mod tests {
         // A raw commit is the worker's to carry; no faculty write ensured it.
         carry_storage(storage);
         storage
-            .with_view(|facts, _, status_register| {
+            .with_view(|facts, _| {
                 assert_eq!(
-                    latest_status_event(facts, status_register, goal).map(|(_, value, _)| value),
-                    Some(crate::schemas::compass::text_handle("todo"))
+                    heads(facts),
+                    [crate::schemas::compass::text_handle("curious")]
                 );
                 Ok(())
             })
@@ -3113,12 +3151,12 @@ mod tests {
         list(storage, vec![], vec![], true).unwrap();
         assert_eq!(std::fs::metadata(&pile).unwrap().len(), before);
 
-        move_goal(storage, format!("{goal:x}"), "doing".to_owned(), None).unwrap();
+        move_goal(storage, format!("{goal:x}"), "committed".to_owned(), None).unwrap();
         storage
-            .with_view(|facts, _, status_register| {
+            .with_view(|facts, _| {
                 assert_eq!(
-                    latest_status_event(facts, status_register, goal).map(|(_, value, _)| value),
-                    Some(crate::schemas::compass::text_handle("doing"))
+                    heads(facts),
+                    [crate::schemas::compass::text_handle("committed")]
                 );
                 Ok(())
             })
@@ -3150,6 +3188,13 @@ mod tests {
         clock::point(Epoch::from_unix_seconds(seconds)).unwrap()
     }
 
+    /// The word of the goal's one status head; a fork or no status fails.
+    fn sole_head(faculty: &Goals, goal: &str) -> String {
+        let read = faculty.reading(goal).unwrap();
+        assert_eq!(read.heads.len(), 1, "{:?}", read.heads);
+        read.heads[0].1.clone()
+    }
+
     fn text(fragment: &mut Fragment, value: &str) -> TextHandle {
         fragment.put::<blobencodings::UTF8String, _>(value.to_owned())
     }
@@ -3167,14 +3212,25 @@ mod tests {
         let mut fragment = Fragment::empty();
         let first = plain_goal(&mut fragment, "first", 1.0);
         let second = plain_goal(&mut fragment, "second", 1.0);
-        // Unattributed: never counted, whenever it happened.
-        fragment += goals::status_fragment(first, "todo", None, point(2.0)).unwrap();
-        fragment += goals::status_fragment(first, "doing", None, point(200.0)).unwrap();
-        // Before the cutoff.
-        fragment += goals::status_fragment(first, "doing", Some(actor), point(99.0)).unwrap();
-        // At and after the cutoff.
-        fragment += goals::status_fragment(first, "blocked", Some(actor), point(100.0)).unwrap();
-        fragment += goals::status_fragment(second, "doing", Some(other), point(90_000.0)).unwrap();
+        // One line of moves on `first`, each naming the one before it.
+        let mut seen: Vec<Id> = Vec::new();
+        for (word, by, at) in [
+            // Unattributed: never counted, whenever it happened.
+            ("curious", None, 2.0),
+            // Before the cutoff.
+            ("committed", Some(actor), 99.0),
+            // At the cutoff.
+            ("maintenance", Some(actor), 100.0),
+            // Unattributed again.
+            ("committed", None, 200.0),
+        ] {
+            let event = goals::status_fragment(first, word, &seen, by, point(at)).unwrap();
+            seen = vec![event.root().unwrap()];
+            fragment += event;
+        }
+        // After the cutoff.
+        fragment +=
+            goals::status_fragment(second, "committed", &[], Some(other), point(90_000.0)).unwrap();
         for (goal, by, at) in [
             (first, Some(actor), 150.0),
             (second, Some(other), 90_100.0),
@@ -3216,279 +3272,792 @@ mod tests {
             .is_empty());
     }
 
+    /// Old words stay as they were written and read in their lane; legacy
+    /// blocked and custom words keep visible columns of their own.
     #[test]
-    fn has_activity_joins_actor_current_status_and_exact_cutoff() {
-        let actor = genid().id;
-        let other = genid().id;
-        let absent = genid().id;
+    fn legacy_status_words_read_in_their_lanes_without_rewriting_facts() {
         let mut fragment = Fragment::empty();
-        let doing = plain_goal(&mut fragment, "doing", 1.0);
-        let done = plain_goal(&mut fragment, "done", 1.0);
-        let blocked = plain_goal(&mut fragment, "blocked", 1.0);
-        for (goal, status) in [(doing, "doing"), (done, "done"), (blocked, "blocked")] {
-            fragment += goals::status_fragment(goal, status, None, point(2.0)).unwrap();
-        }
-        fragment += goals::status_fragment(doing, "doing", Some(actor), point(50.0)).unwrap();
-        for (goal, by, at) in [
-            (doing, Some(actor), 100.25),
-            (doing, None, 400.0),
-            (done, Some(actor), 200.0),
-            (blocked, Some(other), 300.0),
+        let todo = plain_goal(&mut fragment, "old todo", 1.0);
+        let doing = plain_goal(&mut fragment, "old doing", 1.0);
+        let done = plain_goal(&mut fragment, "old done", 1.0);
+        let cancelled = plain_goal(&mut fragment, "old cancelled", 1.0);
+        let blocked = plain_goal(&mut fragment, "old blocked", 1.0);
+        let custom = plain_goal(&mut fragment, "custom word", 1.0);
+        let fresh = plain_goal(&mut fragment, "new committed", 1.0);
+        let unset = plain_goal(&mut fragment, "no status yet", 1.0);
+        for (goal, word) in [
+            (todo, "todo"),
+            (doing, "doing"),
+            (done, "done"),
+            (cancelled, "cancelled"),
+            (blocked, "blocked"),
         ] {
-            fragment += goals::note_fragment(goal, "body", vec![], vec![], vec![], by, point(at))
-                .unwrap()
-                .0;
+            fragment += goals::legacy_status_fragment(goal, word, None, point(2.0)).unwrap();
         }
-        // Many recent self-authored events on a now-done goal stay excluded.
-        for second in 1_000..1_256 {
-            fragment += goals::note_fragment(
-                done,
-                "done history",
-                vec![],
-                vec![],
-                vec![],
-                Some(actor),
-                point(second as f64),
-            )
-            .unwrap()
-            .0;
+        for (goal, word) in [(custom, "someday"), (fresh, "committed")] {
+            fragment += goals::status_fragment(goal, word, &[], None, point(2.0)).unwrap();
         }
-        let missing_status = plain_goal(&mut fragment, "no status", 1.0);
-        fragment += goals::note_fragment(
-            missing_status,
-            "no current status",
-            vec![],
-            vec![],
-            vec![],
-            Some(actor),
-            point(600.0),
-        )
-        .unwrap()
-        .0;
-        let mover = genid().id;
-        fragment += goals::status_fragment(blocked, "blocked", Some(mover), point(310.0)).unwrap();
-        // Tags and priority events do not become attributed notes or moves.
-        fragment += entity! { ExclusiveId::force_ref(&blocked) @
-            board::tag: format!("{actor:x}"),
-        };
-        fragment += entity! {
-            metadata::tag: &crate::schemas::compass::KIND_PRIORITY_ID,
-            board::task: &doing,
-            board::by: &actor,
-            metadata::created_at: point(500.0),
-        };
         let (_directory, storage) = raw_pile(fragment);
-        let goals = Goals::with_storage(storage);
-        let active = vec!["doing".to_owned(), "blocked".to_owned()];
-        let at = |seconds| Epoch::from_unix_seconds(seconds);
-        assert!(goals.has_activity(actor, at(100.25), &active).unwrap());
-        assert!(!goals.has_activity(actor, at(100.250001), &active).unwrap());
-        assert!(!goals.has_activity(absent, at(0.0), &active).unwrap());
-        assert!(goals.has_activity(other, at(300.0), &active).unwrap());
-        assert!(goals.has_activity(mover, at(310.0), &active).unwrap());
-        assert!(!goals.has_activity(mover, at(310.000001), &active).unwrap());
-        assert!(!goals
-            .has_activity(actor, at(0.0), &["todo".into()])
-            .unwrap());
-        assert!(goals
-            .has_activity(actor, at(200.0), &["done".into()])
-            .unwrap());
-        assert!(goals
-            .has_activity(actor, at(50.0), &[" DOING ".into()])
-            .unwrap());
-        assert!(goals.has_activity(actor, at(0.0), &[]).is_err());
-    }
+        let faculty = Goals::with_storage(storage);
 
-    #[test]
-    fn has_activity_reads_all_authors_without_text_payloads() {
-        let mut authors = [genid().id, genid().id];
-        authors.sort();
-        let goal = genid().id;
-        let note = genid().id;
-        let parent = genid().id;
-        let mut fragment = entity! { ExclusiveId::force_ref(&goal) @
-            metadata::tag: &KIND_GOAL_ID,
-            board::parent: &parent,
-        };
-        fragment += goals::status_fragment(goal, "blocked", None, point(1.0)).unwrap();
-        fragment += entity! { ExclusiveId::force_ref(&note) @
-            metadata::tag: &KIND_NOTE_ID,
-            board::task: &goal,
-            board::note*: ["first body", "second body"],
-            board::by*: authors.iter(),
-            metadata::created_at*: [point(2.0), point(3.0)],
-            metadata::name: "unmodeled annotation",
-        };
-        // Keep only facts: status words, note bodies and annotations are absent.
-        // The query needs their handles, never their payloads or a goal title.
-        fragment.blobs_mut().keep([]);
-        let (directory, storage) = raw_pile(fragment);
-        let goals = Goals::with_storage(storage);
-        for actor in authors {
-            assert!(goals
-                .has_activity(actor, Epoch::from_unix_seconds(3.0), &["blocked".into()],)
-                .unwrap());
+        let board = faculty.list(ListOptions::default()).unwrap();
+        let curious = board.find("== CURIOUS (2) ==").expect(&board);
+        let committed = board.find("== COMMITTED (2) ==").expect(&board);
+        let legacy = board.find("== BLOCKED (LEGACY STATUS) (1) ==").expect(&board);
+        let extra = board.find("== SOMEDAY (1) ==").expect(&board);
+        assert!(curious < committed && committed < legacy && legacy < extra, "{board}");
+        for goal in [todo, unset] {
+            let at = board.find(&format!("[{goal:x}]")).unwrap();
+            assert!(curious < at && at < committed, "{board}");
         }
-    }
-
-    #[test]
-    fn has_activity_preserves_latest_status_word_and_event_ties() {
-        for repeated_words in [false, true] {
-            let actor = genid().id;
-            let goal = genid().id;
-            let first = genid().id;
-            let second = if repeated_words { first } else { genid().id };
-            let mut fragment = entity! { ExclusiveId::force_ref(&goal) @
-                metadata::tag: &KIND_GOAL_ID,
-            };
-            for (event, status) in [(first, "doing"), (second, "done")] {
-                fragment += entity! { ExclusiveId::force_ref(&event) @
-                    metadata::tag: &KIND_STATUS_ID,
-                    board::status_of: &goal,
-                    board::status: status,
-                    metadata::created_at: point(2.0),
-                };
-            }
-            fragment += goals::note_fragment(
-                goal,
-                "recent",
-                vec![],
-                vec![],
-                vec![],
-                Some(actor),
-                point(3.0),
-            )
-            .unwrap()
-            .0;
-            let doing_wins = if repeated_words {
-                crate::schemas::compass::text_handle("doing").raw
-                    > crate::schemas::compass::text_handle("done").raw
-            } else {
-                first > second
-            };
-            let (_directory, storage) = raw_pile(fragment);
-            let goals = Goals::with_storage(storage);
-            assert_eq!(
-                goals
-                    .has_activity(actor, Epoch::from_unix_seconds(3.0), &["doing".into()],)
-                    .unwrap(),
-                doing_wins
-            );
-            assert_eq!(
-                goals
-                    .has_activity(actor, Epoch::from_unix_seconds(3.0), &["done".into()],)
-                    .unwrap(),
-                !doing_wins
-            );
+        for goal in [doing, fresh] {
+            let at = board.find(&format!("[{goal:x}]")).unwrap();
+            assert!(committed < at && at < legacy, "{board}");
         }
-    }
-
-    #[test]
-    fn has_activity_propagates_existing_status_order_conflict() {
-        use triblespace::core::collection::lww_register::LwwRegisterError;
-
-        let actor = genid().id;
-        let goal = genid().id;
-        let event = genid().id;
-        let mut fragment = entity! { ExclusiveId::force_ref(&goal) @
-            metadata::tag: &KIND_GOAL_ID,
-        };
-        fragment += entity! { ExclusiveId::force_ref(&event) @
-            metadata::tag: &KIND_STATUS_ID,
-            board::status_of: &goal,
-            board::status: "doing",
-            board::by: &actor,
-            metadata::created_at*: [point(2.0), point(2.5)],
-        };
-        let (_directory, storage) = raw_pile(fragment);
-        let goals = Goals::with_storage(storage);
-        // The shared view's LWW query rejects distinct order values on a
-        // complete state before either the board or activity reader runs.
-        let expected = LwwRegisterError::ConflictingOrder(event.raw());
-        let board_error = goals.board(ListOptions::default()).unwrap_err();
-        assert_eq!(
-            board_error.downcast_ref::<LwwRegisterError>(),
-            Some(&expected)
-        );
-        let activity_error = goals
-            .has_activity(actor, Epoch::from_unix_seconds(1.0), &["doing".into()])
-            .unwrap_err();
-        assert_eq!(
-            activity_error.downcast_ref::<LwwRegisterError>(),
-            Some(&expected)
-        );
-    }
-
-    #[test]
-    fn has_activity_skips_incomplete_and_inverted_readings() {
-        let actor = genid().id;
-        let goal = genid().id;
-        let mut invalid = point(4.0).raw;
-        invalid[16..].copy_from_slice(&point(3.0).raw[16..]);
-        let mut fragment = entity! { ExclusiveId::force_ref(&goal) @
-            metadata::tag: &KIND_GOAL_ID,
-        };
-        fragment += goals::status_fragment(goal, "doing", None, point(1.0)).unwrap();
-        fragment += entity! {
-            metadata::tag: &KIND_NOTE_ID,
-            board::task: &goal,
-            board::note: "invalid interval",
-            board::by: &actor,
-            metadata::created_at: IntervalValue::new(invalid),
-        };
-        fragment += entity! {
-            metadata::tag: &KIND_NOTE_ID,
-            board::task: &goal,
-            board::by: &actor,
-            metadata::created_at: point(5.0),
-        };
-        // A timestamp and author alone do not make an activity event.
-        fragment += entity! {
-            board::task: &goal,
-            board::note: "no note kind",
-            board::by: &actor,
-            metadata::created_at: point(6.0),
-        };
-        let wide_actor = genid().id;
-        let wide: IntervalValue = (
-            Epoch::from_unix_seconds(2.0),
-            Epoch::from_unix_seconds(10.0),
-        )
-            .try_to_inline()
+        // Achieved and abandoned are settled: hidden unless asked.
+        assert!(!board.contains("old done") && !board.contains("old cancelled"), "{board}");
+        let all = faculty
+            .list(ListOptions {
+                all: true,
+                ..Default::default()
+            })
             .unwrap();
+        assert!(all.contains("== ACHIEVED (1) ==") && all.contains("== ABANDONED (1) =="), "{all}");
+
+        // An old filter word still selects its whole lane.
+        for word in ["doing", "committed"] {
+            let filtered = faculty
+                .list(ListOptions {
+                    statuses: &[word.to_owned()],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(filtered.contains("old doing") && filtered.contains("new committed"));
+            assert!(!filtered.contains("old todo"), "{filtered}");
+        }
+        let priorities = faculty
+            .priorities(ListOptions {
+                statuses: &["done".to_owned()],
+                ..Default::default()
+            })
+            .unwrap()
+            .text;
+        assert!(priorities.contains("old done (achieved (recorded as done))"), "{priorities}");
+
+        // Show names the lane and the recorded word; history keeps the word.
+        let shown = faculty.show(&format!("{doing:x}")).unwrap().text;
+        assert!(shown.contains("Status: committed (recorded as doing)"), "{shown}");
+        assert!(shown.contains(" doing\n"), "{shown}");
+        let shown = faculty.show(&format!("{blocked:x}")).unwrap().text;
+        assert!(shown.contains("Status: blocked (legacy status)"), "{shown}");
+        let read = faculty.reading(&format!("{doing:x}")).unwrap();
+        assert_eq!(read.heads.len(), 1);
+        assert_eq!(read.heads[0].1, "doing");
+    }
+
+    #[test]
+    fn writes_speak_lanes_and_a_commitment_never_returns_to_curious() {
+        let mut fragment = Fragment::empty();
+        let legacy = plain_goal(&mut fragment, "old doing", 1.0);
+        fragment += goals::legacy_status_fragment(legacy, "doing", None, point(2.0)).unwrap();
+        let (_directory, storage) = raw_pile(fragment);
+        let faculty = Goals::with_storage(storage);
+        let legacy = format!("{legacy:x}");
+
+        let goal = fmt_id(faculty.add("fresh", AddOptions::default()).unwrap().goal);
+        assert_eq!(sole_head(&faculty, &goal), "curious");
+        for (word, hint) in [
+            ("todo", "now `curious`"),
+            ("doing", "now `committed`"),
+            ("done", "now `achieved`"),
+            ("cancelled", "now `abandoned`"),
+            ("blocked", "note tagged `blocked`"),
+        ] {
+            let error = faculty.move_goal(&goal, word, None).unwrap_err();
+            assert!(format!("{error:#}").contains(hint), "{word}: {error:#}");
+            let error = faculty
+                .add(
+                    "refused",
+                    AddOptions {
+                        status: word,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(hint), "{word}: {error:#}");
+        }
+        assert_eq!(sole_head(&faculty, &goal), "curious");
+
+        // Curious to committed, and committed stays put.
+        faculty.move_goal(&goal, " Committed ", None).unwrap();
+        for target in [&goal, &legacy] {
+            let error = faculty.move_goal(target, "curious", None).unwrap_err();
+            assert!(format!("{error:#}").contains("does not go back to curious"), "{error:#}");
+        }
+        assert_eq!(sole_head(&faculty, &goal), "committed");
+        assert_eq!(sole_head(&faculty, &legacy), "doing");
+
+        // Every other move is open, custom words included.
+        for word in ["maintenance", "committed", "achieved", "curious", "abandoned", "someday"] {
+            assert_eq!(faculty.move_goal(&goal, word, None).unwrap().status, word);
+        }
+        faculty.move_goal(&legacy, "achieved", None).unwrap();
+    }
+
+    /// The event ids of a goal's status heads in `facts`, in event order.
+    fn head_events<P: TriblePattern>(facts: &P, goal: Id) -> Vec<Id> {
+        crate::schemas::compass::status_heads(facts, goal)
+            .into_iter()
+            .map(|(event, _, _)| event)
+            .collect()
+    }
+
+    /// Every `metadata::supersedes` link the Goals view holds.
+    fn supersedes_links(faculty: &Goals) -> BTreeSet<(Id, Id)> {
+        faculty
+            .storage()
+            .with_view(|facts, _| {
+                Ok(find!(
+                    (newer: Id, older: Id),
+                    pattern!(facts, [{ ?newer @ metadata::supersedes: ?older }])
+                )
+                .collect())
+            })
+            .unwrap()
+    }
+
+    /// Two writers who saw the same head each supersede it, so the goal has
+    /// two heads. Every reading shows both and none picks a winner; the next
+    /// move through Goals sees both and supersedes both.
+    #[test]
+    fn a_stale_writer_fork_is_shown_whole_and_the_next_move_supersedes_both_heads() {
+        let mut fragment = Fragment::empty();
+        let goal = plain_goal(&mut fragment, "forked goal", 1.0);
+        let head = goals::status_fragment(goal, "curious", &[], None, point(2.0)).unwrap();
+        let head_id = head.root().unwrap();
+        fragment += head;
+        let committed =
+            goals::status_fragment(goal, "committed", &[head_id], None, point(3.0)).unwrap();
+        let committed_id = committed.root().unwrap();
+        fragment += committed;
+        // The stale writer saw the same head and, later by its clock, kept
+        // the goal curious.
+        let stale = goals::status_fragment(goal, "curious", &[head_id], None, point(4.0)).unwrap();
+        let stale_id = stale.root().unwrap();
+        fragment += stale;
+        let (_directory, storage) = raw_pile(fragment);
+        let faculty = Goals::with_storage(storage);
+        let hex = fmt_id(goal);
+
+        // Heads come back in event id order, and the label follows it.
+        let mut heads = vec![
+            (committed_id, "committed".to_owned()),
+            (stale_id, "curious".to_owned()),
+        ];
+        heads.sort();
+        let label = format!("{} | {}", heads[0].1, heads[1].1);
+        assert_eq!(faculty.reading(&hex).unwrap().heads, heads);
+        let state = faculty
+            .goal_states()
+            .unwrap()
+            .into_iter()
+            .find(|state| state.goal == goal)
+            .unwrap();
+        assert_eq!(
+            state.statuses,
+            heads.iter().map(|(_, word)| word.clone()).collect::<Vec<_>>()
+        );
+
+        let board = faculty.list(ListOptions::default()).unwrap();
+        assert!(board.contains("== CONCURRENT STATUSES (1) =="), "{board}");
+        assert!(board.contains(&format!("- [{hex}] forked goal ({label})\n")), "{board}");
+        assert!(!board.contains("== CURIOUS") && !board.contains("== COMMITTED"), "{board}");
+        let shown = faculty.show(&hex).unwrap().text;
+        assert!(
+            shown.contains(&format!(
+                "Status: {label} (concurrent; a move from here supersedes every head)\n"
+            )),
+            "{shown}"
+        );
+        for lane in ["committed", "curious"] {
+            let filtered = faculty
+                .list(ListOptions {
+                    statuses: &[lane.to_owned()],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(filtered.contains("forked goal"), "{lane}: {filtered}");
+        }
+        let filtered = faculty
+            .list(ListOptions {
+                statuses: &["maintenance".to_owned()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!filtered.contains("forked goal"), "{filtered}");
+        let active: Vec<Id> = faculty
+            .committed_activity()
+            .unwrap()
+            .into_iter()
+            .map(|(goal, _, _)| goal)
+            .collect();
+        assert_eq!(active, [goal]);
+
+        // One committed head is enough to refuse the way back to curious.
+        let error = faculty.move_goal(&hex, "curious", None).unwrap_err();
+        assert!(format!("{error:#}").contains("does not go back to curious"), "{error:#}");
+        let moved = faculty.move_goal(&hex, "achieved", None).unwrap();
+        let event = moved.event;
+        let superseded: BTreeSet<Id> = faculty
+            .storage()
+            .with_view(|facts, _| {
+                Ok(find!(older: Id, pattern!(facts, [{ event @ metadata::supersedes: ?older }]))
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(superseded, BTreeSet::from([committed_id, stale_id]));
+        assert_eq!(
+            faculty.reading(&hex).unwrap().heads,
+            [(event, "achieved".to_owned())]
+        );
+        assert!(faculty.committed_activity().unwrap().is_empty());
+    }
+
+    /// A head is retired by a link, never by the clock: an event that names
+    /// the head it saw replaces it even when its own clock reads earlier.
+    #[test]
+    fn a_move_that_saw_the_head_replaces_it_whatever_its_clock_says() {
+        let mut fragment = Fragment::empty();
+        let goal = plain_goal(&mut fragment, "skewed goal", 1.0);
+        let head = goals::status_fragment(goal, "curious", &[], None, point(10.0)).unwrap();
+        let head_id = head.root().unwrap();
+        fragment += head;
+        let skewed =
+            goals::status_fragment(goal, "committed", &[head_id], None, point(5.0)).unwrap();
+        let skewed_id = skewed.root().unwrap();
+        fragment += skewed;
+        assert_eq!(head_events(fragment.facts(), goal), [skewed_id]);
+        let all = crate::schemas::compass::all_status_heads(fragment.facts());
+        assert_eq!(all[&goal].len(), 1);
+        assert_eq!(all[&goal][0].0, skewed_id);
+
+        let (_directory, storage) = raw_pile(fragment);
+        let faculty = Goals::with_storage(storage);
+        let hex = fmt_id(goal);
+        assert_eq!(
+            faculty.reading(&hex).unwrap().heads,
+            [(skewed_id, "committed".to_owned())]
+        );
+        let board = faculty.list(ListOptions::default()).unwrap();
+        assert!(board.contains("== COMMITTED (1) =="), "{board}");
+        assert!(!board.contains("CONCURRENT"), "{board}");
+    }
+
+    /// Only a complete status event of the same goal retires a status event:
+    /// a note's supersedes, a status event of another goal, and an observer
+    /// without a word or without a time all leave the head standing.
+    #[test]
+    fn only_a_complete_status_event_of_the_same_goal_retires_a_head() {
+        let mut fragment = Fragment::empty();
+        let goal = plain_goal(&mut fragment, "kept goal", 1.0);
+        let other = plain_goal(&mut fragment, "other goal", 1.0);
+        let head = goals::status_fragment(goal, "committed", &[], None, point(2.0)).unwrap();
+        let head_id = head.root().unwrap();
+        fragment += head;
         fragment += goals::note_fragment(
             goal,
-            "wide interval",
+            "a note naming the status",
             vec![],
             vec![],
-            vec![],
-            Some(wide_actor),
-            wide,
+            vec![head_id],
+            None,
+            point(3.0),
         )
         .unwrap()
         .0;
+        let elsewhere =
+            goals::status_fragment(other, "achieved", &[head_id], None, point(4.0)).unwrap();
+        let elsewhere_id = elsewhere.root().unwrap();
+        fragment += elsewhere;
+        let tags = [KIND_STATUS_ID, crate::schemas::compass::KIND_STATUS_DAG_ID];
+        let wordless = genid().id;
+        fragment += entity! { ExclusiveId::force_ref(&wordless) @
+            metadata::tag*: tags.iter(),
+            board::status_of: &goal,
+            metadata::created_at: point(5.0),
+            metadata::supersedes: &head_id,
+        };
+        let abandoned = text(&mut fragment, "abandoned");
+        let timeless = genid().id;
+        fragment += entity! { ExclusiveId::force_ref(&timeless) @
+            metadata::tag*: tags.iter(),
+            board::status_of: &goal,
+            board::status: abandoned,
+            metadata::supersedes: &head_id,
+        };
+        assert_eq!(head_events(fragment.facts(), goal), [head_id]);
+        assert_eq!(head_events(fragment.facts(), other), [elsewhere_id]);
+        let all = crate::schemas::compass::all_status_heads(fragment.facts());
+        let ids = |goal: Id| all[&goal].iter().map(|(event, _, _)| *event).collect::<Vec<_>>();
+        assert_eq!(ids(goal), [head_id]);
+        assert_eq!(ids(other), [elsewhere_id]);
+
         let (_directory, storage) = raw_pile(fragment);
-        let goals = Goals::with_storage(storage);
-        assert!(!goals
-            .has_activity(actor, Epoch::from_unix_seconds(2.0), &["doing".into()],)
-            .unwrap());
-        assert!(goals
-            .has_activity(wide_actor, Epoch::from_unix_seconds(2.0), &["doing".into()],)
-            .unwrap());
-        assert!(!goals
-            .has_activity(
-                wide_actor,
-                Epoch::from_unix_seconds(2.000001),
-                &["doing".into()],
-            )
-            .unwrap());
+        let faculty = Goals::with_storage(storage);
+        assert_eq!(
+            faculty.reading(&fmt_id(goal)).unwrap().heads,
+            [(head_id, "committed".to_owned())]
+        );
+        assert_eq!(
+            faculty.reading(&fmt_id(other)).unwrap().heads,
+            [(elsewhere_id, "achieved".to_owned())]
+        );
+        let board = faculty.list(ListOptions::default()).unwrap();
+        assert!(board.contains("== COMMITTED (1) =="), "{board}");
+        assert!(!board.contains("CONCURRENT"), "{board}");
     }
 
-    /// The schema cannot express cardinality, so a goal with two titles and
-    /// two parents is read, not refused: the board shows every title, sorted
-    /// and joined by " / ", and nests the goal under its first shown parent
-    /// by id; `show` prints one line per title and per parent. Both readings
-    /// are the same on every read.
+    /// A state naming two goals was a conflicting identity the old register
+    /// refused: both goals are left untouched, and still read normally.
+    #[test]
+    fn a_legacy_state_naming_two_goals_leaves_both_unlinked() {
+        let mut fragment = Fragment::empty();
+        let left = plain_goal(&mut fragment, "left", 0.5);
+        let right = plain_goal(&mut fragment, "right", 0.5);
+        let earlier = goals::legacy_status_fragment(left, "todo", None, point(1.0)).unwrap();
+        let earlier_id = earlier.root().unwrap();
+        fragment += earlier;
+        let shared = goals::legacy_status_fragment(left, "doing", None, point(2.0)).unwrap();
+        let shared_id = shared.root().unwrap();
+        fragment += shared;
+        fragment += entity! { ExclusiveId::force_ref(&shared_id) @ board::status_of: &right };
+        let (_directory, storage) = raw_pile(fragment);
+        let faculty = Goals::with_storage(storage);
+        let report = faculty.link_legacy_status().unwrap();
+        assert_eq!(report.written, 0, "{report:?}");
+        let unorderable: BTreeSet<Id> = report.unorderable.iter().map(|(goal, _)| *goal).collect();
+        assert_eq!(unorderable, BTreeSet::from([left, right]), "{report:?}");
+        // Both still read: two unlinked heads on the left, one on the right.
+        assert_eq!(faculty.reading(&format!("{left:x}")).unwrap().heads.len(), 2);
+        let right_heads = faculty.reading(&format!("{right:x}")).unwrap().heads;
+        assert_eq!(right_heads, vec![(shared_id, "doing".to_owned())]);
+        let _ = earlier_id;
+    }
+
+    /// The preview writes nothing at all: on a cold collection with no
+    /// stored index it refuses, naming what is not covered, and once the
+    /// index is current it reports exactly what applying would write.
+    #[test]
+    fn the_legacy_preview_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let pile = directory.path().join("cold.pile");
+        let key = directory.path().join("cold.key");
+        std::fs::File::create(&pile).unwrap();
+        initialize_signer(&pile, Some(&key)).unwrap();
+        let storage = Storage::new(pile.clone(), Some(key));
+        let mut fragment = Fragment::empty();
+        let goal = plain_goal(&mut fragment, "old", 0.5);
+        fragment += goals::legacy_status_fragment(goal, "todo", None, point(1.0)).unwrap();
+        fragment += goals::legacy_status_fragment(goal, "doing", None, point(2.0)).unwrap();
+        storage
+            .with_store(|pile, signer, _runtime| {
+                goals::commit_collection(pile, signer, fragment)?;
+                Ok(())
+            })
+            .unwrap();
+        // The owner always selects an exact collection; bind the one just
+        // written, as a workspace route would.
+        let handle = storage
+            .with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                Ok(storage
+                    .open_collection_read_as(writer.store(), GOALS_SCOPE_ID, &node, runtime)?
+                    .handle())
+            })
+            .unwrap();
+        let storage = storage.with_collections([(GOALS_SCOPE_ID, handle)].into_iter().collect());
+        let faculty = Goals::with_storage(storage.clone());
+        let size = || std::fs::metadata(&pile).unwrap().len();
+        let cold = size();
+        let error = faculty.preview_legacy_status_links().unwrap_err();
+        assert!(
+            error.downcast_ref::<storage::IncompleteAttachedRead>().is_some()
+                || format!("{error:#}").contains("index"),
+            "{error:#}"
+        );
+        assert_eq!(size(), cold, "a refused preview wrote to the pile");
+        carry_storage(GoalsStorage { storage: &storage });
+        let warm = size();
+        let preview = faculty.preview_legacy_status_links().unwrap();
+        assert_eq!(size(), warm, "a preview wrote to the pile");
+        assert_eq!((preview.goals, preview.written, preview.verified), (1, 1, 1));
+        let applied = faculty.link_legacy_status().unwrap();
+        assert_eq!(applied, preview);
+        let after = size();
+        let retry = faculty.preview_legacy_status_links().unwrap();
+        assert_eq!((retry.written, retry.held), (0, 1));
+        assert_eq!(size(), after);
+    }
+
+    /// The legacy migration links each goal's pre-DAG status events in the
+    /// order the old register used, so the one head it leaves is the old
+    /// winner, computed here by triblespace's own register. A retry writes
+    /// nothing. DAG events are never linked, so a fork among them stays a
+    /// fork, and a goal whose old states cannot be put in that order is
+    /// reported and left alone.
+    #[test]
+    fn legacy_status_links_leave_the_old_register_winner_as_the_only_head() {
+        use triblespace::core::collection::lww_register::{derive_element, LwwIndex};
+        let legacy = |fragment: &mut Fragment, goal: Id, word: &str, at: f64| -> Id {
+            let event = goals::legacy_status_fragment(goal, word, None, point(at)).unwrap();
+            let id = event.root().unwrap();
+            *fragment += event;
+            id
+        };
+        let dag = |fragment: &mut Fragment, goal: Id, word: &str, seen: &[Id], at: f64| -> Id {
+            let event = goals::status_fragment(goal, word, seen, None, point(at)).unwrap();
+            let id = event.root().unwrap();
+            *fragment += event;
+            id
+        };
+        let mut fragment = Fragment::empty();
+        // Three old moves, written here out of order.
+        let line = plain_goal(&mut fragment, "line", 0.5);
+        let line3 = legacy(&mut fragment, line, "done", 3.0);
+        let line1 = legacy(&mut fragment, line, "todo", 1.0);
+        let line2 = legacy(&mut fragment, line, "doing", 2.0);
+        // Two old moves at the same instant: the register broke the tie by id.
+        let tie = plain_goal(&mut fragment, "tie", 0.5);
+        let tie_a = legacy(&mut fragment, tie, "doing", 5.0);
+        let tie_b = legacy(&mut fragment, tie, "cancelled", 5.0);
+        // Two DAG writers after the old moves, each saw the last one.
+        let forked = plain_goal(&mut fragment, "forked", 0.5);
+        let forked1 = legacy(&mut fragment, forked, "todo", 1.0);
+        let forked2 = legacy(&mut fragment, forked, "doing", 2.0);
+        let fork_a = dag(&mut fragment, forked, "achieved", &[forked2], 3.0);
+        let fork_b = dag(&mut fragment, forked, "abandoned", &[forked2], 4.0);
+        // A later DAG writer that saw no head.
+        let late = plain_goal(&mut fragment, "late", 0.5);
+        let late_legacy = legacy(&mut fragment, late, "todo", 1.0);
+        let late_dag = dag(&mut fragment, late, "committed", &[], 2.0);
+        // An old link against the old order: A@1 supersedes B@2.
+        let against = plain_goal(&mut fragment, "against", 0.5);
+        let against_b = legacy(&mut fragment, against, "doing", 2.0);
+        let against_a = legacy(&mut fragment, against, "todo", 1.0);
+        fragment += entity! { ExclusiveId::force_ref(&against_a) @
+            metadata::supersedes: &against_b,
+        };
+        // An old state with a time and no word.
+        let wordless = plain_goal(&mut fragment, "wordless", 0.5);
+        legacy(&mut fragment, wordless, "todo", 1.0);
+        let bare = genid().id;
+        fragment += entity! { ExclusiveId::force_ref(&bare) @
+            metadata::tag: &KIND_STATUS_ID,
+            board::status_of: &wordless,
+            metadata::created_at: point(2.0),
+        };
+
+        // The old winners, as the register triblespace maintained computes
+        // them over these facts: the one state it holds current per goal.
+        let element = derive_element(
+            &fragment.facts().clone().to_blob(),
+            board::status_of.id(),
+            metadata::created_at.id(),
+        )
+        .unwrap();
+        let register = LwwIndex::decode(&element).unwrap().query().unwrap();
+        let old_winner = |events: &[Id]| -> Id {
+            let current: Vec<Id> = events
+                .iter()
+                .copied()
+                .filter(|event| register.contains(*event))
+                .collect();
+            assert_eq!(current.len(), 1, "{current:x?}");
+            current[0]
+        };
+        let line_winner = old_winner(&[line1, line2, line3]);
+        let tie_winner = old_winner(&[tie_a, tie_b]);
+        let tie_loser = if tie_winner == tie_a { tie_b } else { tie_a };
+
+        let (directory, storage) = raw_pile(fragment);
+        let pile = directory.path().join("open-compass.pile");
+        let faculty = Goals::with_storage(storage);
+        let heads = |goal: Id| -> BTreeSet<Id> {
+            faculty
+                .reading(&fmt_id(goal))
+                .unwrap()
+                .heads
+                .into_iter()
+                .map(|(event, _)| event)
+                .collect()
+        };
+        // Unlinked, every old state is a head of its own.
+        assert_eq!(heads(line), BTreeSet::from([line1, line2, line3]));
+        assert_eq!(heads(tie), BTreeSet::from([tie_a, tie_b]));
+        let before = supersedes_links(&faculty);
+
+        let report = faculty.link_legacy_status().unwrap();
+        assert_eq!(
+            (report.goals, report.events, report.verified, report.written, report.held),
+            (6, 12, 4, 4, 0),
+            "{report:?}"
+        );
+        let unorderable: BTreeMap<Id, String> = report.unorderable.iter().cloned().collect();
+        assert_eq!(
+            unorderable.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([against, wordless]),
+            "{report:?}"
+        );
+        assert!(unorderable[&against].contains("disagrees with the old order"), "{report:?}");
+        assert!(unorderable[&wordless].contains("with a word"), "{report:?}");
+
+        assert_eq!(heads(line), BTreeSet::from([line_winner]));
+        assert_eq!(heads(tie), BTreeSet::from([tie_winner]));
+        assert_eq!(heads(forked), BTreeSet::from([fork_a, fork_b]));
+        assert_eq!(heads(late), BTreeSet::from([late_legacy, late_dag]));
+        assert_eq!(heads(against), BTreeSet::from([against_a]));
+        // Exactly the old lines were linked: nothing into or out of a DAG
+        // event, and nothing on a goal it could not order.
+        let written: BTreeSet<(Id, Id)> =
+            supersedes_links(&faculty).difference(&before).copied().collect();
+        assert_eq!(
+            written,
+            BTreeSet::from([
+                (line2, line1),
+                (line3, line2),
+                (tie_winner, tie_loser),
+                (forked2, forked1),
+            ])
+        );
+
+        // A retry finds every link held and writes nothing at all.
+        let size = std::fs::metadata(&pile).unwrap().len();
+        let again = faculty.link_legacy_status().unwrap();
+        assert_eq!(
+            (again.verified, again.written, again.held, again.unorderable.len()),
+            (4, 0, 4, 2),
+            "{again:?}"
+        );
+        assert_eq!(std::fs::metadata(&pile).unwrap().len(), size);
+        assert_eq!(heads(line), BTreeSet::from([line_winner]));
+    }
+
+    /// A blocker is a note tagged `blocked`. It marks the goal everywhere it
+    /// is read and leaves the lane alone; a superseding note clears it.
+    #[test]
+    fn a_blocker_note_marks_the_goal_until_a_note_supersedes_it() {
+        let (_directory, storage) = raw_pile(Fragment::empty());
+        let faculty = Goals::with_storage(storage);
+        let goal = fmt_id(faculty.add("waits", AddOptions::default()).unwrap().goal);
+        faculty.move_goal(&goal, "committed", None).unwrap();
+        let blocker = faculty
+            .note(
+                &goal,
+                "waits on the signing cutover",
+                NoteOptions {
+                    tags: &["blocked".to_owned()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .note;
+        let board = faculty.list(ListOptions::default()).unwrap();
+        assert!(board.contains("== COMMITTED (1) =="), "{board}");
+        assert!(board.contains("waits (1 note) [blocked]"), "{board}");
+        let shown = faculty.show(&goal).unwrap().text;
+        assert!(shown.contains(&format!("Blocked by: {blocker:x}")), "{shown}");
+        for word in ["blocked", "committed"] {
+            let filtered = faculty
+                .list(ListOptions {
+                    statuses: &[word.to_owned()],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(filtered.contains("waits"), "{word}: {filtered}");
+        }
+        assert!(faculty
+            .priorities(ListOptions::default())
+            .unwrap()
+            .text
+            .contains("waits (committed, blocked)"));
+
+        let blocker_hex = format!("{blocker:x}");
+        faculty
+            .note(
+                &goal,
+                "signing landed",
+                NoteOptions {
+                    supersedes: std::slice::from_ref(&blocker_hex),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let board = faculty.list(ListOptions::default()).unwrap();
+        assert!(!board.contains("[blocked]"), "{board}");
+        assert!(!faculty.show(&goal).unwrap().text.contains("Blocked by"));
+        let filtered = faculty
+            .list(ListOptions {
+                statuses: &["blocked".to_owned()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!filtered.contains("waits"), "{filtered}");
+    }
+
+    /// The idle rule's candidates: committed goals, legacy doing included,
+    /// keyed by their last subtree event. A standing blocker keeps its goal
+    /// out without hiding a sibling; clearing the last blocker brings it back
+    /// with the clearing note as a fresh event.
+    #[test]
+    fn idle_candidates_follow_commitments_and_their_blockers() {
+        let mut fragment = Fragment::empty();
+        let legacy = plain_goal(&mut fragment, "old doing", 1.0);
+        fragment += goals::legacy_status_fragment(legacy, "doing", None, point(2.0)).unwrap();
+        let curious = plain_goal(&mut fragment, "old todo", 1.0);
+        fragment += goals::legacy_status_fragment(curious, "todo", None, point(2.0)).unwrap();
+        let (_directory, storage) = raw_pile(fragment);
+        let faculty = Goals::with_storage(storage);
+        let parent = faculty.add("parent", AddOptions::default()).unwrap().goal;
+        let parent_hex = fmt_id(parent);
+        let child = |title: &str| {
+            faculty
+                .add(
+                    title,
+                    AddOptions {
+                        status: "committed",
+                        parent: Some(&parent_hex),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .goal
+        };
+        let waiting = child("waiting step");
+        let moving = child("moving step");
+        faculty.move_goal(&parent_hex, "committed", None).unwrap();
+        let candidates = || -> BTreeMap<Id, Id> {
+            faculty
+                .committed_activity()
+                .unwrap()
+                .into_iter()
+                .map(|(goal, _, event)| (goal, event))
+                .collect()
+        };
+        let before = candidates();
+        assert_eq!(
+            before.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([legacy, parent, waiting, moving])
+        );
+
+        let blocker = faculty
+            .note(
+                &fmt_id(waiting),
+                "waits on review",
+                NoteOptions {
+                    tags: &["blocked".to_owned()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .note;
+        let blocked = candidates();
+        assert!(!blocked.contains_key(&waiting), "{blocked:?}");
+        // The sibling and the parent stay; the parent's subtree saw the note.
+        assert_eq!(blocked[&moving], before[&moving]);
+        assert_eq!(blocked[&parent], blocker);
+
+        // Time alone changes nothing: the same reading, the same events.
+        assert_eq!(candidates(), blocked);
+
+        let cleared = faculty
+            .note(
+                &fmt_id(waiting),
+                "review done",
+                NoteOptions {
+                    supersedes: &[fmt_id(blocker)],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .note;
+        let after = candidates();
+        assert_eq!(after[&waiting], cleared);
+        assert_ne!(after[&waiting], before[&waiting]);
+        assert_eq!(after[&parent], cleared);
+    }
+
+    /// A blocker superseded by a note on an unrelated goal.
+    /// The release still counts on the blocked goal, and with two blockers
+    /// the goal waits for the last.
+    #[test]
+    fn a_blocker_released_from_another_goal_restarts_the_clock_and_waits_for_the_last() {
+        let (_directory, storage) = raw_pile(Fragment::empty());
+        let faculty = Goals::with_storage(storage);
+        let add_committed = |title: &str| {
+            fmt_id(
+                faculty
+                    .add(
+                        title,
+                        AddOptions {
+                            status: "committed",
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .goal,
+            )
+        };
+        let waiting = add_committed("waiting");
+        let elsewhere = add_committed("elsewhere");
+        let block = |body: &str| {
+            faculty
+                .note(
+                    &waiting,
+                    body,
+                    NoteOptions {
+                        tags: &["blocked".to_owned()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .note
+        };
+        let first = block("waits on signing");
+        let second = block("waits on review");
+        let waiting_id = Id::from_hex(&waiting).unwrap();
+        let candidates = || -> BTreeMap<Id, Id> {
+            faculty
+                .committed_activity()
+                .unwrap()
+                .into_iter()
+                .map(|(goal, _, event)| (goal, event))
+                .collect()
+        };
+        assert!(!candidates().contains_key(&waiting_id));
+
+        let release = |of: Id| {
+            faculty
+                .note(
+                    &elsewhere,
+                    "released from another goal",
+                    NoteOptions {
+                        supersedes: &[fmt_id(of)],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .note
+        };
+        let one = release(first);
+        // One blocker still stands.
+        assert!(!candidates().contains_key(&waiting_id));
+        let last = release(second);
+        let after = candidates();
+        assert_eq!(after[&waiting_id], last, "{after:?}");
+        assert_ne!(after[&waiting_id], one);
+        assert!(!faculty.list(ListOptions::default()).unwrap().contains("[blocked]"));
+    }
+
     #[test]
     fn a_goal_with_two_titles_and_two_parents_lists_and_shows_both() {
         let mut fragment = Fragment::empty();
@@ -3668,7 +4237,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        fragment += goals::status_fragment(absent, "doing", None, point(2.0)).unwrap();
+        fragment += goals::status_fragment(absent, "committed", &[], None, point(2.0)).unwrap();
         let (bottom, bottom_id) = goals::priority_snapshot_fragment(goal, [], point(2.0));
         fragment += bottom;
         fragment += goals::priority_snapshot_fragment(absent, [bottom_id], point(2.0)).0;
@@ -3677,7 +4246,7 @@ mod tests {
 
         assert_eq!(
             list(handle, vec![], vec![], false).unwrap(),
-            format!("\n== TODO (1) ==\n- [{goal:x}] present goal\n\n")
+            format!("\n== CURIOUS (1) ==\n- [{goal:x}] present goal\n\n")
         );
         show(handle, format!("{goal:x}")).unwrap();
     }
@@ -3757,7 +4326,7 @@ mod tests {
         assert!(change.active);
         let second = prioritize(handle, format!("{a:x}"), format!("{x:x}"), None).unwrap();
         handle
-            .with_view(|facts, _, _| {
+            .with_view(|facts, _| {
                 assert!(!exists!(pattern!(facts, [{ _?event @
                     metadata::tag: &crate::schemas::compass::KIND_DEPRIORITIZE_ID,
                 }])));
@@ -3777,7 +4346,7 @@ mod tests {
         let removed = deprioritize(handle, format!("{a:x}"), format!("{x:x}"), None).unwrap();
         assert!(!removed.active);
         handle
-            .with_view(|facts, _, _| {
+            .with_view(|facts, _| {
                 let reading = goals::priority_reading(facts);
                 assert_eq!(reading.current[&a], BTreeSet::from([removed.event]));
                 assert_eq!(over_set(facts, removed.event), reading.current[&b].clone());
@@ -3809,12 +4378,12 @@ mod tests {
         assert_eq!(
             board(handle, vec![], vec![], false).unwrap(),
             Board {
-                text: format!("\n== TODO (2) ==\n- [{newer:x}] newer\n- [{older:x}] older\n\n"),
+                text: format!("\n== CURIOUS (2) ==\n- [{newer:x}] newer\n- [{older:x}] older\n\n"),
                 notes: vec![],
             }
         );
         handle
-            .with_view(|facts, _, _| {
+            .with_view(|facts, _| {
                 assert!(goals::active_priority_edges(facts).is_empty());
                 Ok(())
             })
@@ -3836,7 +4405,7 @@ mod tests {
         let flipped = prioritize(handle, format!("{b:x}"), format!("{a:x}"), None).unwrap();
         assert_eq!((flipped.higher, flipped.lower), (b, a));
         handle
-            .with_view(|facts, _, _| {
+            .with_view(|facts, _| {
                 assert_eq!(
                     goals::active_priority_edges(facts),
                     BTreeSet::from([(b, a)])
@@ -3854,7 +4423,7 @@ mod tests {
         // Flipping back is a flip too.
         prioritize(handle, format!("{a:x}"), format!("{b:x}"), None).unwrap();
         handle
-            .with_view(|facts, _, _| {
+            .with_view(|facts, _| {
                 assert_eq!(
                     goals::active_priority_edges(facts),
                     BTreeSet::from([(a, b)])
@@ -3887,7 +4456,7 @@ mod tests {
         let (_directory, storage) = raw_pile(fragment);
         let handle = GoalsStorage { storage: &storage };
         handle
-            .with_view(|facts, _, _| {
+            .with_view(|facts, _| {
                 assert_eq!(
                     goals::active_priority_edges(facts),
                     BTreeSet::from([(a, c), (c, b)])
@@ -3984,7 +4553,7 @@ mod tests {
         assert_eq!(
             board(handle, vec![], vec![], false).unwrap(),
             Board {
-                text: format!("\n== TODO (2) ==\n- [{second:x}] second\n- [{first:x}] first\n\n"),
+                text: format!("\n== CURIOUS (2) ==\n- [{second:x}] second\n- [{first:x}] first\n\n"),
                 notes: vec![],
             }
         );
@@ -4047,7 +4616,7 @@ mod tests {
             )
             .unwrap();
         assert!(named(&child.notes), "{:?}", child.notes);
-        let moved = goals.move_goal(&resident_hex, "doing", None).unwrap();
+        let moved = goals.move_goal(&resident_hex, "committed", None).unwrap();
         assert!(named(&moved.notes), "{:?}", moved.notes);
         let noted = goals
             .note(&resident_hex, "still writable", NoteOptions::default())
@@ -4087,9 +4656,7 @@ mod tests {
         assert!(format!("{error:#}").contains(&away_hex), "{error:#}");
 
         // Absence still refuses where it would change the answer.
-        let error = goals
-            .has_activity(genid().id, Epoch::from_unix_seconds(0.0), &["doing".into()])
-            .unwrap_err();
+        let error = goals.committed_activity().unwrap_err();
         assert!(
             error
                 .downcast_ref::<storage::IncompleteAttachedRead>()

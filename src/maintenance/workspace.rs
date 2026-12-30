@@ -82,9 +82,7 @@ where
     }
     let (succinct, rank9) = crate::storage::attach_fact_indexes(store, source)?;
     let mut targets = vec![succinct.handle(), rank9.handle()];
-    if role == schemas::compass::DEFAULT_SCOPE_ID {
-        targets.push(crate::goals::status_register_for_source(store, source)?.handle());
-    } else if role == schemas::wiki::DEFAULT_SCOPE_ID {
+    if role == schemas::wiki::DEFAULT_SCOPE_ID {
         targets.push(crate::knowledge::latest_for_source(store, source)?.handle());
     } else if role == schemas::swarm_health::DEFAULT_SCOPE_ID {
         targets.push(

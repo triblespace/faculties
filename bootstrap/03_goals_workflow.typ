@@ -1,27 +1,39 @@
-= Goals Goals Workflow
+= Goals Workflow
 
 `goals` is the goal/task tracker. Use it instead of an ephemeral harness
 task list when work should survive a session or move between agents.
 
-== Statuses
+== Lanes
 
-Goals presents four default statuses first:
+A goal's status is its lane, a stance toward the goal:
 
-  - `todo` — queued, not started
-  - `doing` — actively in progress
-  - `blocked` — waiting on something external
-  - `done` — finished, with an outcome note
+  - `curious` — worth wondering about, not yet promised
+  - `committed` — we mean to carry it through; it stays committed while the
+    work pauses, so it says nothing about who is working on it right now
+  - `achieved` — finished, with an outcome note
+  - `maintenance` — kept up over time
+  - `abandoned` — let go, with the reason in a note
 
-These are defaults, not a closed protocol. Projects may use other status names;
-Goals records them without assigning special transition or gate semantics.
+A committed goal does not go back to `curious`. Every other move is open, and
+projects may use other status words, which get their own columns. Goals
+recorded with the old words read in their lane (`todo` as curious, `doing` as
+committed, `done` as achieved, `cancelled` as abandoned), and a goal left in
+the old `blocked` status keeps its own column.
+
+== Blockers
+
+A blocker is a note, not a lane. `goals note <id> "waits on ..." --tag
+blocked` on the step that waits marks the goal `[blocked]`; it keeps its lane.
+A later note that supersedes the blocker clears it
+(`goals note <id> "..." --supersedes <blocker-note-id>`).
 
 == Daily flow
 
   + `goals list` — see active goals
-  + Pick one and run `goals move <id> doing`
+  + Pick one you mean to carry through and run `goals move <id> committed`
   + Add notes as decisions and context arrive: `goals note <id> "..."`
   + Record the outcome in a final note
-  + Run `goals move <id> done`
+  + Run `goals move <id> achieved`
   + Repeat
 
 Set `$PERSONA` (or pass `--persona`) when attribution matters. Status events
@@ -33,8 +45,13 @@ Write `@label` in a note (or a goal title) to mention a persona or a
 Relations group; use repeatable `--tag` values for topics, `--ref` for opaque exact
 artifact references, and `--supersedes <full-note-id>` when one note records a
 newer observation. Recognized `[text](faculty:hex)` links are stored as
-references automatically. Supersedes is provenance only: Goals still shows
-both notes and never infers a current one.
+references automatically. Goals shows both notes. Superseding a note clears
+the blocker or review request it recorded (`blocked`, `unclear` or `recheck`).
+An unrelated progress note leaves those requests open.
+
+Each move names the current status events the writer saw for that goal.
+If two writers move independently, both statuses remain visible until a
+later move supersedes both. That move must be valid from both statuses.
 
 == Workflow neutrality
 

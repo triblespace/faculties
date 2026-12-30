@@ -969,11 +969,6 @@ impl RefreshProbe {
             previous.map(|p| p.facts.presentations.collection.cover()),
             current.facts.presentations.collection.cover(),
         );
-        self.cover(
-            "Goals status",
-            previous.map(|p| p.goals_status_collection.cover()),
-            current.goals_status_collection.cover(),
-        );
     }
 
     fn frame(&self, previous: Option<&OrientObservation>, result: &Result<Option<WaitFrameLoad>>) {
@@ -1574,7 +1569,6 @@ struct OrientSources {
     relations: OrientSource,
     habits: Option<OrientSource>,
     presentations: ReceiptSource,
-    goals_status: Collection<LwwRegisterBlob>,
     #[cfg(test)]
     observations: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -1622,16 +1616,6 @@ impl OrientSources {
             }
         };
         let presentations = ReceiptSource::open(routing, pile, signer).await?;
-        #[cfg(test)]
-        pile.before_orient_status_registration()?;
-        let goals_status =
-            goals::status_register_for_source(pile, goals.source).map_err(|cause| {
-                OrientRegistrationError {
-                    label: "Goals",
-                    projection: "status register",
-                    cause,
-                }
-            })?;
         Ok(Self {
             claimed: false,
             addressed_only: false,
@@ -1643,7 +1627,6 @@ impl OrientSources {
             relations,
             habits,
             presentations,
-            goals_status,
             #[cfg(test)]
             observations: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1733,8 +1716,6 @@ impl CachedAttention {
 /// re-attach and decode only the collections whose inputs actually changed.
 struct PreviousObservation {
     facts: OrientFacts,
-    goals_status: LwwQuery,
-    goals_status_collection: AttachedSnapshot<FacultySnapshot, LwwRegisterBlob>,
     attention: Option<CachedAttention>,
 }
 
@@ -1742,8 +1723,6 @@ impl PreviousObservation {
     fn from_observation(observation: &OrientObservation) -> Self {
         Self {
             facts: observation.facts.clone(),
-            goals_status: observation.goals_status.clone(),
-            goals_status_collection: observation.goals_status_collection.clone(),
             attention: observation.attention.clone(),
         }
     }
@@ -1766,8 +1745,6 @@ struct OrientObservation {
     /// views only ever depend on records in their own lineage.
     payloads: DependencyTracker,
     facts: OrientFacts,
-    goals_status: LwwQuery,
-    goals_status_collection: AttachedSnapshot<FacultySnapshot, LwwRegisterBlob>,
     attention: Option<CachedAttention>,
     /// What this observation could not load
     /// ([`crate::storage::unread_foundations_note`]): every answer it gives
@@ -1793,7 +1770,6 @@ impl OrientObservation {
                 .as_ref()
                 .is_none_or(|fact| fact.is_current(snapshot))
             && self.facts.presentations.is_current(snapshot)
-            && self.goals_status_collection.is_current(snapshot)
             && StoreSnapshot::changes_for(
                 snapshot,
                 &self.snapshot,
@@ -1815,7 +1791,6 @@ impl OrientObservation {
             relations: self.facts.relations.view(),
             habits: self.facts.habits.as_ref().map(OrientFact::view),
             presentations: self.facts.presentations.view(),
-            goals_status: &self.goals_status,
             payloads: ObservedStore::with_tracker(
                 snapshot.clone(),
                 std::sync::Arc::clone(&self.payloads),
@@ -1847,14 +1822,6 @@ async fn maintain_inputs(
     {
         source.maintain(pile, signer).await?;
     }
-    #[cfg(test)]
-    pile.before_orient_maintenance("Goals status", "maintain register")?;
-    crate::storage::tolerate_own_lag(pile.maintain_attached(sources.goals_status, signer).await)
-        .map_err(|cause| OrientMaintenanceError {
-            label: "Goals",
-            projection: "status register",
-            cause,
-        })?;
     Ok(())
 }
 
@@ -1888,18 +1855,6 @@ fn observe_sources(
         .map(|source| source.observe(&snapshot))
         .transpose()?;
     let presentations = sources.presentations.observe(&snapshot)?;
-    // Positive known-winner membership uses the stored status cover. It may
-    // lag the fact cover; this passive test helper never builds the residual.
-    let status_collection = trace_refresh_call("Goals status", "attach", || {
-        snapshot.attached(sources.goals_status)
-    })
-    .map_err(|error| anyhow!("observe Goals status register: {error}"))?;
-    let status_index = trace_refresh_call("Goals status", "view", || {
-        status_collection.view::<LwwIndex>()
-    })
-    .map_err(|error| anyhow!("read Goals status register: {error}"))?;
-    let goals_status = trace_refresh_call("Goals status", "query", || status_index.query())
-        .map_err(|error| anyhow!("prepare Goals status register query: {error}"))?;
     Ok(OrientObservation {
         addressed_only: sources.addressed_only,
         snapshot,
@@ -1914,8 +1869,6 @@ fn observe_sources(
             habits,
             presentations,
         },
-        goals_status,
-        goals_status_collection: status_collection,
         attention: None,
         notes: Vec::new(),
     })
@@ -1994,7 +1947,6 @@ fn start_observation(
     ];
     let habits = sources.habits;
     let receipts_target = sources.presentations.rank9;
-    let status_target = sources.goals_status;
     let runtime = tokio::runtime::Handle::current();
     #[cfg(test)]
     let hold = sources.selection_hold.clone();
@@ -2081,7 +2033,6 @@ fn start_observation(
             prev_relations,
             prev_habits,
             prev_presentations,
-            prev_goals_status,
             prev_attention,
         ) = match previous {
             Some(prev) => (
@@ -2093,10 +2044,9 @@ fn start_observation(
                 Some(prev.facts.relations),
                 prev.facts.habits,
                 Some(prev.facts.presentations),
-                Some((prev.goals_status_collection, prev.goals_status)),
                 prev.attention,
             ),
-            None => (None, None, None, None, None, None, None, None, None, None),
+            None => (None, None, None, None, None, None, None, None, None),
         };
         let [messages, mail, teams, discord, goals, relations] = fact_sources;
         let (messages_fact, reused_messages) = observe(messages, prev_messages)?;
@@ -2149,31 +2099,6 @@ fn start_observation(
                     }
                 },
             };
-        let (status_collection, goals_status, unread_status, reused_goals_status) =
-            match prev_goals_status
-                .filter(|(col, _)| col.residual().is_empty() && col.is_current(&snapshot))
-            {
-                Some((col, query)) => (col, query, None, true),
-                None => {
-                    #[cfg(test)]
-                    refreshed_targets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let status_collection = trace_refresh_call("Goals status", "attach", || {
-                        reader.attached_acquiring(status_target)
-                    })?;
-                    let status_index = trace_refresh_call("Goals status", "view", || {
-                        status_collection.view::<LwwIndex>()
-                    })?;
-                    let unread_status = status_collection.residual().clone();
-                    let goals_status =
-                        trace_refresh_call("Goals status", "query", || status_index.query())?;
-                    (
-                        status_collection.into_frozen(),
-                        goals_status,
-                        Some(unread_status),
-                        false,
-                    )
-                }
-            };
         let facts = OrientFacts {
             messages: messages_fact,
             mail: mail_fact,
@@ -2197,22 +2122,11 @@ fn start_observation(
             discord: (reused_discord && reused_relations)
                 .then_some(prev.discord)
                 .flatten(),
-            goals: (reused_goals && reused_goals_status && reused_relations)
+            goals: (reused_goals && reused_relations)
                 .then_some(prev.goals)
                 .flatten(),
         });
-        let mut unread = unread.into_inner();
-        // The status register stands on the Goals foundations: name it only
-        // for one the Goals facts did not miss.
-        if let Some(unread_status) = unread_status {
-            if unread_status.members().any(|member| {
-                !unread
-                    .iter()
-                    .any(|(label, missing)| *label == "Goals" && missing.contains(member))
-            }) {
-                unread.push(("Goals status", unread_status));
-            }
-        }
+        let unread = unread.into_inner();
         let payloads = DependencyTracker::default();
         let mut notes = Vec::new();
         {
@@ -2229,8 +2143,6 @@ fn start_observation(
             snapshot,
             payloads,
             facts,
-            goals_status,
-            goals_status_collection: status_collection,
             attention,
             notes,
         })
@@ -2258,7 +2170,6 @@ struct OrientQuery<'a> {
     relations: &'a FactArchive,
     habits: Option<&'a FactArchive>,
     presentations: &'a FactArchive,
-    goals_status: &'a LwwQuery,
     /// The reader every payload is read through: the current snapshot, with
     /// each consultation charged to the observation's read-set.
     payloads: ObservedStore<FacultySnapshot>,
@@ -2267,7 +2178,6 @@ struct OrientQuery<'a> {
 /// Only the admitted Goals sources its overview actually reads.
 struct GoalsQuery<'a, R = ObservedStore<FacultySnapshot>> {
     goals: &'a FactArchive,
-    goals_status: &'a LwwQuery,
     payloads: R,
 }
 
@@ -2275,7 +2185,6 @@ impl OrientQuery<'_> {
     fn goals(&self) -> GoalsQuery<'_> {
         GoalsQuery {
             goals: self.goals,
-            goals_status: self.goals_status,
             payloads: self.payloads.clone(),
         }
     }
@@ -2369,7 +2278,6 @@ fn frozen_reader(
 
 struct GoalsSources {
     facts: OrientSource,
-    status: Collection<LwwRegisterBlob>,
 }
 
 impl GoalsSources {
@@ -2379,9 +2287,7 @@ impl GoalsSources {
         signer: &NodeKey,
     ) -> Result<Self> {
         let facts = OrientSource::open(routing, store, signer, GOALS_SCOPE_ID, "Goals").await?;
-        // Stored views only: Goals writers and the host's maintainer keep them.
-        let status = goals::status_register_for_source(store, facts.source)?;
-        Ok(Self { facts, status })
+        Ok(Self { facts })
     }
 
     async fn overview(
@@ -2396,34 +2302,21 @@ impl GoalsSources {
         let control = store.read_control();
         // Over what is here: the overview names each Goals
         // foundation it could not load instead of refusing the wake.
-        let (facts, status, notes) = tokio::task::spawn_blocking(move || {
+        let (facts, notes) = tokio::task::spawn_blocking(move || {
             let reader = frozen_reader(frozen, runtime, control);
             let (facts, unread_facts) =
                 crate::storage::acquire_facts_read(&reader, self.facts.rank9)?.into_parts();
-            let status = reader.attached_acquiring(self.status)?;
-            let index = status.view::<LwwIndex>()?;
-            let unread_status = status.residual();
-            let mut notes: Vec<String> =
+            let notes: Vec<String> =
                 crate::storage::unread_foundations_note("Goals", &unread_facts)
                     .into_iter()
                     .collect();
-            if unread_status
-                .members()
-                .any(|member| !unread_facts.contains(member))
-            {
-                notes.extend(crate::storage::unread_foundations_note(
-                    "Goals status",
-                    unread_status,
-                ));
-            }
-            Ok::<_, anyhow::Error>((facts, index.query()?, notes))
+            Ok::<_, anyhow::Error>((facts, notes))
         })
         .await
         .context("join frozen Goals selection")??;
         let text = crate::storage::read_presentable(store, snapshot, |reader, unreadable| {
             let query = GoalsQuery {
                 goals: &facts,
-                goals_status: &status,
                 payloads: ObservedStore::new(reader.clone()),
             };
             let (mut goals, _) = render_native_goals_goals(&query, doing, todo, unreadable)?;
@@ -4499,39 +4392,30 @@ fn render_native_mail(
     Ok((out, shown))
 }
 
-fn latest_goal_status<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
+/// A goal's status heads with their words, in event order: one for an
+/// ordinary goal, several for concurrent moves, none before the first.
+fn goal_status_heads<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
     query: &GoalsQuery<'_, R>,
     goal: Id,
-) -> Result<Option<(Id, String, IntervalValue)>> {
-    find!(
-        (event: Id, status: goals::TextHandle, at: IntervalValue),
-        and!(
-            pattern!(query.goals, [{ ?event @
-                metadata::tag: &KIND_STATUS_ID,
-                board::status_of: &goal,
-                board::status: ?status,
-                metadata::created_at: ?at,
-            }]),
-            query.goals_status.has(event),
-        )
-    )
-    .next()
-    .map(|(event, status, at)| {
-        Ok((
-            event,
-            read_utf8(&query.payloads, status, "Goals status")?,
-            at,
-        ))
-    })
-    .transpose()
+) -> Result<Vec<(Id, String, IntervalValue)>> {
+    crate::schemas::compass::status_heads(query.goals, goal)
+        .into_iter()
+        .map(|(event, status, at)| {
+            Ok((
+                event,
+                read_utf8(&query.payloads, status, "Goals status")?.to_ascii_lowercase(),
+                at,
+            ))
+        })
+        .collect()
 }
 
 /// The Goals section of `orient wake`, `orient goals` and `orient show`.
 ///
 /// A payload read that `unreadable` accepts (one that cannot be had in this
 /// observation) costs only what depends on it, and is said in the section: a
-/// goal whose winning status text is unreadable cannot be placed in Doing or
-/// Todo and is named under "Not placed"; an unreadable title or tag is shown
+/// goal whose winning status text is unreadable cannot be placed in Committed
+/// or Curious and is named under "Not placed"; an unreadable title or tag is shown
 /// as unreadable on the goal's row. Any other error still fails the section.
 fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreList>(
     query: &GoalsQuery<'_, R>,
@@ -4549,12 +4433,13 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
         goals.iter().copied(),
         &goals::goal_priority_edges(query.goals),
     );
-    let mut doing = Vec::<(usize, i128, Id, Option<Id>)>::new();
-    let mut todo = Vec::<(usize, i128, Id, Option<Id>)>::new();
+    let mut doing = Vec::<(usize, i128, Id, Vec<Id>)>::new();
+    let mut todo = Vec::<(usize, i128, Id, Vec<Id>)>::new();
+    let mut concurrent = BTreeMap::<Id, String>::new();
     let mut unplaced = Vec::<String>::new();
     for task in goals {
-        let status = match latest_goal_status(query, task) {
-            Ok(status) => status,
+        let heads = match goal_status_heads(query, task) {
+            Ok(heads) => heads,
             Err(error) => match unreadable(&error) {
                 Some(reason) => {
                     unplaced.push(format!(
@@ -4566,9 +4451,21 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
                 None => return Err(error),
             },
         };
-        let (status_event, status, status_at) = status
-            .map(|(event, value, at)| (Some(event), value.to_ascii_lowercase(), interval_key(at)))
-            .unwrap_or_else(|| (None, "todo".to_owned(), None));
+        let status_events: Vec<Id> = heads.iter().map(|(event, _, _)| *event).collect();
+        let words: Vec<String> = heads.iter().map(|(_, word, _)| word.clone()).collect();
+        let status_at = heads.iter().filter_map(|(_, _, at)| interval_key(*at)).max();
+        if words.len() > 1 {
+            concurrent.insert(task, goals::read::heads_label(&words));
+        }
+        let in_lane = |lane: &str| {
+            if words.is_empty() {
+                lane == "curious"
+            } else {
+                words
+                    .iter()
+                    .any(|word| goals::read::lane_of_word(word) == Some(lane))
+            }
+        };
         let created = find!(
             at: IntervalValue,
             pattern!(query.goals, [{ task @ metadata::created_at: ?at }])
@@ -4578,13 +4475,16 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
         .unwrap_or(0);
         let key = status_at.unwrap_or(created);
         let rank = ranks.get(&task).copied().unwrap_or(usize::MAX);
-        match status.as_str() {
-            "doing" => doing.push((rank, key, task, status_event)),
-            "todo" => todo.push((rank, key, task, status_event)),
-            _ => {}
+        // Legacy words read in their lane; legacy blocked, the settled lanes,
+        // maintenance and custom words stay out of the wake, as before. A
+        // fork with a committed head is a commitment.
+        if in_lane("committed") {
+            doing.push((rank, key, task, status_events));
+        } else if in_lane("curious") {
+            todo.push((rank, key, task, status_events));
         }
     }
-    let compare = |left: &(usize, i128, Id, Option<Id>), right: &(usize, i128, Id, Option<Id>)| {
+    let compare = |left: &(usize, i128, Id, Vec<Id>), right: &(usize, i128, Id, Vec<Id>)| {
         left.0
             .cmp(&right.0)
             .then_with(|| right.1.cmp(&left.1))
@@ -4603,7 +4503,17 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
             }
         }
     };
-    let row = |task: Id| goal_row(query, task, unreadable, None);
+    let blocked = goals::read::blocked_goals(query.goals);
+    let row = |task: Id| -> Result<String> {
+        let mut line = goal_row(query, task, unreadable, None)?;
+        if let Some(label) = concurrent.get(&task) {
+            line.push_str(&format!(" (concurrent: {label})"));
+        }
+        if blocked.contains(&task) {
+            line.push_str(" [blocked]");
+        }
+        Ok(line)
+    };
     writeln!(out, "Goals:").unwrap();
     if doing.is_empty() && todo.is_empty() {
         writeln!(out, "- No goals.").unwrap();
@@ -4612,7 +4522,7 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
     }
     writeln!(
         out,
-        "Doing ({} of {}):",
+        "Committed ({} of {}):",
         doing.len().min(doing_limit),
         doing.len()
     )
@@ -4622,13 +4532,13 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
     } else {
         for (_, _, task, status_event) in doing.into_iter().take(doing_limit) {
             shown.insert(task);
-            shown.extend(status_event);
+            shown.extend(status_event.iter().copied());
             writeln!(out, "{}", row(task)?).unwrap();
         }
     }
     writeln!(
         out,
-        "Todo ({} of {}):",
+        "Curious ({} of {}):",
         todo.len().min(todo_limit),
         todo.len()
     )
@@ -4638,7 +4548,7 @@ fn render_native_goals_goals<R: BlobStoreGet + triblespace::prelude::BlobStoreLi
     } else {
         for (_, _, task, status_event) in todo.into_iter().take(todo_limit) {
             shown.insert(task);
-            shown.extend(status_event);
+            shown.extend(status_event.iter().copied());
             writeln!(out, "{}", row(task)?).unwrap();
         }
     }
@@ -4778,8 +4688,18 @@ fn render_native_horizons<R: BlobStoreGet + triblespace::prelude::BlobStoreList>
     )
     .collect::<BTreeSet<_>>()
     {
-        match latest_goal_status(query, goal) {
-            Ok(Some((_, status, _))) if status.eq_ignore_ascii_case("done") => continue,
+        match goal_status_heads(query, goal) {
+            Ok(heads)
+                if !heads.is_empty()
+                    && heads.iter().all(|(_, word, _)| {
+                        matches!(
+                            goals::read::lane_of_word(word),
+                            Some("achieved" | "abandoned")
+                        )
+                    }) =>
+            {
+                continue
+            }
             Ok(_) => rows.push((goal_last_moved(query, goal), goal)),
             Err(error) => match unreadable(&error) {
                 Some(reason) => unplaced.push(format!(
@@ -5697,7 +5617,6 @@ fn scoped_query<'a>(query: &'a OrientQuery<'a>) -> OrientQuery<'a> {
         relations: query.relations,
         habits: query.habits,
         presentations: query.presentations,
-        goals_status: query.goals_status,
         payloads: ObservedStore::new(query.payloads.clone().into_inner()),
     }
 }
@@ -5732,25 +5651,27 @@ fn load_goals_attention(
             if !assigned_goals.insert(id) {
                 continue;
             }
-            match latest_goal_status(&query.goals(), id)? {
-                Some((event, status, _)) => {
-                    let authored = exists!((by: Id), and!(
-                        own_identities.has(by),
-                        pattern!(query.goals, [{ event @ board::by: ?by }])
-                    ));
-                    if !authored {
-                        events.push(AttentionEvent::Goal {
-                            event,
-                            goal: id,
-                            status,
-                        });
-                    }
-                }
-                None => events.push(AttentionEvent::Goal {
+            let heads = goal_status_heads(&query.goals(), id)?;
+            if heads.is_empty() {
+                events.push(AttentionEvent::Goal {
                     event: id,
                     goal: id,
-                    status: "todo".to_owned(),
-                }),
+                    status: "curious".to_owned(),
+                });
+            }
+            // Each head another person wrote is news; a fork brings each.
+            for (event, status, _) in heads {
+                let authored = exists!((by: Id), and!(
+                    own_identities.has(by),
+                    pattern!(query.goals, [{ event @ board::by: ?by }])
+                ));
+                if !authored {
+                    events.push(AttentionEvent::Goal {
+                        event,
+                        goal: id,
+                        status,
+                    });
+                }
             }
         }
     }
@@ -6415,29 +6336,27 @@ fn news_actor(query: &OrientQuery<'_>, event: Id) -> String {
         .unwrap_or_default()
 }
 
-/// The lane a goal left, when the ledger records one before `current`.
-///
-/// One point-of-use query over the status events of a single goal — a handful
-/// of rows — ordered the way the LWW register orders them, so the predecessor
-/// named here is the state the winning event replaced. `None` for a goal whose
-/// first status this is.
+/// The statuses a status event moved from: the words of the status events
+/// of the same goal it supersedes, joined by ` | ` when it joined a fork.
+/// None for a first status, or one written before the DAG and not linked.
 fn previous_goal_status(query: &OrientQuery<'_>, goal: Id, current: Id) -> Option<String> {
-    let mut events: Vec<(i128, Id, goals::TextHandle)> = find!(
-        (event: Id, status: goals::TextHandle, at: IntervalValue),
-        pattern!(query.goals, [{ ?event @
-            metadata::tag: &KIND_STATUS_ID,
-            board::status_of: &goal,
-            board::status: ?status,
-            metadata::created_at: ?at,
-        }])
+    let mut words: Vec<String> = find!(
+        status: goals::TextHandle,
+        temp!((older, time), pattern!(query.goals, [
+            { current @ metadata::supersedes: ?older },
+            { ?older @
+                metadata::tag: &KIND_STATUS_ID,
+                board::status_of: &goal,
+                board::status: ?status,
+                metadata::created_at: ?time,
+            },
+        ]))
     )
-    .filter_map(|(event, status, at)| Some((interval_key(at)?, event, status)))
+    .filter_map(|status| read_utf8(&query.payloads, status, "Goals status").ok())
     .collect();
-    events.sort_by_key(|(at, event, _)| (*at, *event));
-    let position = events.iter().position(|(_, event, _)| *event == current)?;
-    events[..position]
-        .last()
-        .and_then(|(_, _, status)| read_utf8(&query.payloads, *status, "Goals status").ok())
+    words.sort();
+    words.dedup();
+    (!words.is_empty()).then(|| words.join(" | "))
 }
 
 /// The `News:` line for one attention event, carrying the content the reader
@@ -9561,7 +9480,7 @@ async fn wake_selection(
                 let query = observation.query(reader);
                 let (mut goals, shown) =
                     render_native_goals_goals(&query.goals(), doing_limit, todo_limit, unreadable)?;
-                // Horizons follow Doing and Todo. They are an overview, not
+                // Horizons follow Committed and Curious. They are an overview, not
                 // attention events, so nothing here is recorded as presented.
                 goals.push_str(&render_native_horizons(&query.goals(), unreadable)?);
                 let shown = match persona_id {
@@ -10983,10 +10902,6 @@ mod tests {
                 sources.presentations.source.handle(),
                 routes[&RECEIPTS_SCOPE_ID]
             );
-            assert_eq!(
-                sources.goals_status,
-                goals::status_register_for_source(&mut pile, sources.goals.source,).unwrap()
-            );
 
             let receipts = sources.presentations.source;
             save_presentations(&mut pile, &fixture.node(), receipts, anyone(), [id(91)]).unwrap();
@@ -11141,13 +11056,6 @@ mod tests {
             crate::storage::ensure_downstream(&mut pile, sources.goals.source, &fixture.signer)
                 .await
                 .unwrap();
-            // The node's maintainer seeds and carries the status register, a
-            // registered target there; the Goals writer's ensure finds it after.
-            crate::storage::tolerate_own_lag(
-                pile.maintain_attached(sources.goals_status, &fixture.signer)
-                    .await,
-            )
-            .unwrap();
             routes.retain(|scope, _| [MEMORY_SCOPE_ID, GOALS_SCOPE_ID].contains(scope));
             let missing = test_storage().with_collections(routes.clone());
             let options = WakePairsOptions {
@@ -11415,7 +11323,8 @@ mod tests {
                 let (goal, goal_id) =
                     goals::goal_fragment(label, vec!["observer".to_owned()], None, now).unwrap();
                 facts += goal;
-                let mut status = goals::status_fragment(goal_id, "doing", actor, now).unwrap();
+                let mut status =
+                    goals::status_fragment(goal_id, "committed", &[], actor, now).unwrap();
                 let status_id = status.root().unwrap();
                 let (mut note, note_id) =
                     goals::note_fragment(goal_id, label, vec![], vec![], vec![], actor, now)
@@ -11439,7 +11348,7 @@ mod tests {
                 goals::note_fragment(goal_id, "mine", vec![], vec![], vec![], Some(alias), now)
                     .unwrap()
                     .0;
-            facts += goals::status_fragment(goal_id, "done", Some(other), now).unwrap();
+            facts += goals::status_fragment(goal_id, "achieved", &[], Some(other), now).unwrap();
             // A goal without a status/actor is likewise unknown, not self.
             let (goal, goal_id) =
                 goals::goal_fragment("bare", vec!["observer".to_owned()], None, now).unwrap();
@@ -12477,7 +12386,6 @@ mod tests {
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
         let receipts = ReceiptSource::register(&mut pile, &fixture.node()).unwrap();
-        let status = goals::status_register_for_source(&mut pile, receipts.source).unwrap();
         let snapshot = pile.snapshot().unwrap();
         let rt = std::sync::Arc::new(crate::storage::runtime().unwrap());
 
@@ -12496,7 +12404,6 @@ mod tests {
             let reader = crate::storage::AcquiringReader::new(snapshot.clone(), rt.clone())
                 .with_control(control.clone());
             let attached_rank9 = reader.attached_acquiring(receipts.rank9).unwrap();
-            let attached_status = reader.attached_acquiring(status).unwrap();
 
             match interruption {
                 AcquiringReadInterrupted::Cancelled => control.cancel(),
@@ -12548,21 +12455,10 @@ mod tests {
                 expected_cancelled,
                 "attached.facts() ({interruption:?}): {err_facts:#}"
             );
-
-            let err_status: anyhow::Error = attached_status
-                .view::<LwwIndex>()
-                .err()
-                .expect("interrupted status LwwIndex view must fail")
-                .into();
-            assert_eq!(
-                next::is_cancelled(&err_status),
-                expected_cancelled,
-                "status_collection.view::<LwwIndex>() ({interruption:?}): {err_status:#}"
-            );
             if expected_cancelled {
-                assert!(finish_wait_selection(Ok(()), Err(err_status)).is_ok());
+                assert!(finish_wait_selection(Ok(()), Err(err_facts)).is_ok());
             } else {
-                assert!(finish_wait_selection(Ok(()), Err(err_status)).is_err());
+                assert!(finish_wait_selection(Ok(()), Err(err_facts)).is_err());
             }
         }
         pile.close().unwrap();
@@ -12872,7 +12768,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 1. Initial observation attaches all 9 targets (6 core + habits + receipts + goals_status).
+            // 1. Initial observation attaches all 8 targets (6 core + habits + receipts).
             let snap1 = pile.snapshot().unwrap();
             let obs1 = WaitSelection::start(snap1, &sources, None, None)
                 .task
@@ -12882,9 +12778,9 @@ mod tests {
             let initial = sources
                 .refreshed_targets
                 .load(std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(initial, 9);
+            assert_eq!(initial, 8);
 
-            // 2. Committing one Message refreshes ONLY messages (+1), reusing all 8 other targets.
+            // 2. Committing one Message refreshes ONLY messages (+1), reusing all 7 other targets.
             let msg_marker = *genid();
             let msg_fragment = entity! {
                 metadata::tag: &msg_marker,
@@ -12963,10 +12859,8 @@ mod tests {
                 succinct: shared.succinct,
                 rank9: shared.rank9,
             };
-            sources.goals_status =
-                goals::status_register_for_source(&mut pile, shared.source).unwrap();
 
-            // 1. Unseeded initial observation attaches the shared Rank9 ONCE + Goals status LWW ONCE (= 2, not 9).
+            // 1. Unseeded initial observation attaches the shared Rank9 ONCE (= 1, not 8).
             let snap1 = pile.snapshot().unwrap();
             let obs1 = WaitSelection::start(snap1.clone(), &sources, None, None)
                 .task
@@ -12977,11 +12871,11 @@ mod tests {
                 sources
                     .refreshed_targets
                     .load(std::sync::atomic::Ordering::Relaxed),
-                2
+                1
             );
 
             // 2. Seeded with a reusable Rank9 fact (e.g. from HealthSources on the same snapshot),
-            // WaitSelection attaches ZERO Rank9 targets and only Goals status LWW (+1 -> 3).
+            // WaitSelection attaches ZERO targets (stays 1).
             let obs_seeded = WaitSelection::start_seeded(
                 snap1,
                 &sources,
@@ -12997,10 +12891,10 @@ mod tests {
                 sources
                     .refreshed_targets
                     .load(std::sync::atomic::Ordering::Relaxed),
-                3
+                1
             );
 
-            // 3. One commit into the shared collection + maintenance refreshes Rank9 ONCE + LWW ONCE (+2 -> 5),
+            // 3. One commit into the shared collection + maintenance refreshes Rank9 ONCE (+1 -> 2),
             // and is visible through both messages and presentations without stale reuse.
             let receipt_event = *genid();
             let receipt = entity! {
@@ -13019,7 +12913,7 @@ mod tests {
                 sources
                     .refreshed_targets
                     .load(std::sync::atomic::Ordering::Relaxed),
-                5
+                2
             );
             assert!(obs2.facts.presentations.contains(receipt_event));
             pile.close().unwrap();
@@ -15871,116 +15765,6 @@ mod tests {
         assert!(person_anchors(&relations_source).is_empty());
     }
 
-    /// The status register's attachments may lag the facts' -- the facts
-    /// attached a commit the register has not -- and a read still answers
-    /// only for its stored status cover. Pending updates need explicit host
-    /// upkeep. An observation taken earlier keeps its own answer.
-    #[test]
-    fn a_status_register_keeps_stored_winners_until_explicit_upkeep() {
-        test_block_on(async {
-            let fixture = TestPile::new();
-            let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
-            let sources = OrientSources::open(&test_storage(), &mut pile, &fixture.node(), false)
-                .await
-                .unwrap();
-            let goal = id(46);
-            let unseen_goal = id(47);
-            let initial = goals::status_fragment(
-                goal,
-                "todo",
-                None,
-                clock::point(Epoch::from_tai_seconds(1.0)).unwrap(),
-            )
-            .unwrap();
-            let initial_id = initial.root().unwrap();
-            pile.commit(sources.goals.source, &fixture.signer, initial)
-                .unwrap();
-            maintain_sources(&mut pile, &fixture.signer, &sources)
-                .await
-                .unwrap();
-            let watermark = pile.snapshot().unwrap();
-            let observation = observe_snapshot(watermark, &sources).unwrap();
-
-            let next = goals::status_fragment(
-                goal,
-                "done",
-                None,
-                clock::point(Epoch::from_tai_seconds(2.0)).unwrap(),
-            )
-            .unwrap();
-            let next_id = next.root().unwrap();
-            let unseen = goals::status_fragment(
-                unseen_goal,
-                "doing",
-                None,
-                clock::point(Epoch::from_tai_seconds(3.0)).unwrap(),
-            )
-            .unwrap();
-            let unseen_id = unseen.root().unwrap();
-            pile.commit(sources.goals.source, &fixture.signer, next + unseen)
-                .unwrap();
-            drop(
-                pile.maintain_attached(sources.goals.succinct, &fixture.signer)
-                    .await
-                    .unwrap(),
-            );
-            let snapshot = pile
-                .maintain_attached(sources.goals.rank9, &fixture.signer)
-                .await
-                .unwrap();
-            let lagging = observe_sources(snapshot, &sources).unwrap();
-            // Facts are current, while the stored status register is not.
-            let status = lagging.snapshot.attached(sources.goals_status).unwrap();
-            assert_eq!(status.residual().len(), 1);
-            drop(status);
-            let query = lagging.query(&lagging.snapshot);
-            assert_eq!(
-                latest_goal_status(&query.goals(), goal).unwrap().unwrap().0,
-                initial_id
-            );
-            assert!(latest_goal_status(&query.goals(), unseen_goal)
-                .unwrap()
-                .is_none());
-
-            let ready = pile
-                .maintain_attached(sources.goals_status, &fixture.signer)
-                .await
-                .unwrap();
-            let advanced = observe_sources(ready, &sources).unwrap();
-            let query = advanced.query(&advanced.snapshot);
-            assert_eq!(
-                latest_goal_status(&query.goals(), goal).unwrap().unwrap().0,
-                next_id
-            );
-            assert_eq!(
-                latest_goal_status(&query.goals(), unseen_goal)
-                    .unwrap()
-                    .unwrap()
-                    .0,
-                unseen_id
-            );
-            let frozen = lagging.query(&lagging.snapshot);
-            assert_eq!(
-                latest_goal_status(&frozen.goals(), goal)
-                    .unwrap()
-                    .unwrap()
-                    .0,
-                initial_id
-            );
-            assert!(latest_goal_status(&frozen.goals(), unseen_goal)
-                .unwrap()
-                .is_none());
-            assert_eq!(
-                latest_goal_status(&observation.query(&observation.snapshot).goals(), goal)
-                    .unwrap()
-                    .unwrap()
-                    .0,
-                initial_id,
-            );
-            pile.close().unwrap();
-        });
-    }
-
     /// A goal whose winning status text never arrived cannot be placed in
     /// Doing or Todo. It is named in the Goals section instead of failing
     /// the section (and with it the whole wake).
@@ -15998,13 +15782,14 @@ mod tests {
             let (unread, unread_id) =
                 goals::goal_fragment("unread goal", Vec::new(), None, at(1.0)).unwrap();
             let readable_status =
-                goals::status_fragment(readable_id, "doing", None, at(2.0)).unwrap();
+                goals::status_fragment(readable_id, "committed", &[], None, at(2.0)).unwrap();
             // Only the status text's bytes are missing; the event is here.
             // (A different status than the readable goal's, whose identical
             // text blob would otherwise supply it.)
-            let (_, facts, metafacts, _) = goals::status_fragment(unread_id, "todo", None, at(2.0))
-                .unwrap()
-                .into_parts();
+            let (_, facts, metafacts, _) =
+                goals::status_fragment(unread_id, "curious", &[], None, at(2.0))
+                    .unwrap()
+                    .into_parts();
             let unread_status = Fragment::from_parts(
                 facts,
                 metafacts,
@@ -16148,22 +15933,31 @@ mod tests {
             .unwrap();
             // Created later, moved by a status event in between.
             let (moved, moved_id) = goal("moved horizon", &["horizon"], 3.0);
-            let moved_status = goals::status_fragment(moved_id, "doing", None, at(100.0)).unwrap();
+            let moved_status =
+                goals::status_fragment(moved_id, "committed", &[], None, at(100.0)).unwrap();
             // Finished: never shown, however long ago it moved.
             let (done, done_id) = goal("done horizon", &["horizon"], 4.0);
-            let done_status = goals::status_fragment(done_id, "done", None, at(50.0)).unwrap();
+            let done_first = goals::status_fragment(done_id, "curious", &[], None, at(4.0)).unwrap();
+            let done_status = goals::status_fragment(
+                done_id,
+                "achieved",
+                &[done_first.root().unwrap()],
+                None,
+                at(50.0),
+            )
+            .unwrap();
             pile.commit(
                 sources.goals.source,
                 &fixture.signer,
                 noted
                     + note
-                    + goals::status_fragment(noted_id, "todo", None, at(2.0)).unwrap()
+                    + goals::status_fragment(noted_id, "curious", &[], None, at(2.0)).unwrap()
                     + moved
                     + moved_status
                     + done
-                    + goals::status_fragment(done_id, "todo", None, at(4.0)).unwrap()
+                    + done_first
                     + done_status
-                    + goals::status_fragment(plain_id, "doing", None, at(600.0)).unwrap(),
+                    + goals::status_fragment(plain_id, "committed", &[], None, at(600.0)).unwrap(),
             )
             .unwrap();
             maintain_sources(&mut pile, &fixture.signer, &sources)
@@ -17157,13 +16951,13 @@ mod tests {
             .unwrap();
             pile.commit(sources.goals.source, &fixture.signer, goal)
                 .unwrap();
-            for (status, when) in [("doing", moment(2.0)), ("done", moment(3.0))] {
-                pile.commit(
-                    sources.goals.source,
-                    &fixture.signer,
-                    goals::status_fragment(goal_id, status, Some(author_id), when).unwrap(),
-                )
-                .unwrap();
+            let mut seen: Vec<Id> = Vec::new();
+            for (status, when) in [("committed", moment(2.0)), ("achieved", moment(3.0))] {
+                let event =
+                    goals::status_fragment(goal_id, status, &seen, Some(author_id), when).unwrap();
+                seen = vec![event.root().unwrap()];
+                pile.commit(sources.goals.source, &fixture.signer, event)
+                    .unwrap();
             }
             let (note, _) = goals::note_fragment(
                 goal_id,
@@ -17205,7 +16999,7 @@ mod tests {
             let short = &goal_hex[..8];
             assert!(
                 text.contains(&format!(
-                    "News: goal [{short}] \"Give the maintenance daemons their cores\": doing -> done by astra"
+                    "News: goal [{short}] \"Give the maintenance daemons their cores\": committed -> achieved by astra"
                 )),
                 "{text}"
             );
@@ -17327,7 +17121,8 @@ mod tests {
         .unwrap();
         *facts += goal;
         *facts += goals::mention_fragment(goal_id, mentions);
-        let status = goals::status_fragment(goal_id, "todo", Some(by), mention_moment(at)).unwrap();
+        let status =
+            goals::status_fragment(goal_id, "curious", &[], Some(by), mention_moment(at)).unwrap();
         let status_id = status.root().unwrap();
         *facts += status;
         (goal_id, status_id)
@@ -17446,9 +17241,10 @@ mod tests {
     fn a_group_tag_without_a_mention_wakes_nobody() {
         let cast = mention_cast();
         let mut facts = Fragment::empty();
-        let (goal, _) = mention_goal(&mut facts, "A crew topic", &["crew"], cast.bea, &[], 1.0);
-        facts +=
-            goals::status_fragment(goal, "doing", Some(cast.bea), mention_moment(2.0)).unwrap();
+        let (goal, first) =
+            mention_goal(&mut facts, "A crew topic", &["crew"], cast.bea, &[], 1.0);
+        facts += goals::status_fragment(goal, "committed", &[first], Some(cast.bea), mention_moment(2.0))
+            .unwrap();
         mention_note(
             &mut facts,
             goal,
@@ -17468,9 +17264,11 @@ mod tests {
     fn a_persona_tagged_goal_keeps_waking_its_assignee() {
         let cast = mention_cast();
         let mut facts = Fragment::empty();
-        let (goal, _) = mention_goal(&mut facts, "Assigned work", &["ada"], cast.bea, &[], 1.0);
+        let (goal, first) =
+            mention_goal(&mut facts, "Assigned work", &["ada"], cast.bea, &[], 1.0);
         let moved =
-            goals::status_fragment(goal, "doing", Some(cast.bea), mention_moment(2.0)).unwrap();
+            goals::status_fragment(goal, "committed", &[first], Some(cast.bea), mention_moment(2.0))
+                .unwrap();
         let moved_id = moved.root().unwrap();
         facts += moved;
         let note = mention_note(&mut facts, goal, "context for you", cast.bea, &[], 3.0);
@@ -17486,11 +17284,21 @@ mod tests {
     fn authoring_on_a_goal_does_not_subscribe_to_it() {
         let cast = mention_cast();
         let mut facts = Fragment::empty();
-        let (goal, _) = mention_goal(&mut facts, "Somebody's goal", &[], cast.bea, &[], 1.0);
+        let (goal, first) = mention_goal(&mut facts, "Somebody's goal", &[], cast.bea, &[], 1.0);
         mention_note(&mut facts, goal, "a passing comment", cast.ada, &[], 2.0);
-        facts +=
-            goals::status_fragment(goal, "doing", Some(cast.ada), mention_moment(3.0)).unwrap();
-        facts += goals::status_fragment(goal, "done", Some(cast.bea), mention_moment(4.0)).unwrap();
+        let committed =
+            goals::status_fragment(goal, "committed", &[first], Some(cast.ada), mention_moment(3.0))
+                .unwrap();
+        let committed_id = committed.root().unwrap();
+        facts += committed;
+        facts += goals::status_fragment(
+            goal,
+            "achieved",
+            &[committed_id],
+            Some(cast.bea),
+            mention_moment(4.0),
+        )
+        .unwrap();
         mention_note(&mut facts, goal, "a later reply", cast.bea, &[], 5.0);
         let seen = mention_news(cast.relations, facts, &[cast.ada]);
         assert!(seen[0].0.is_empty(), "{}", seen[0].1);
@@ -19823,9 +19631,6 @@ mod tests {
                 .maintain(&mut pile, &fixture.signer)
                 .await
                 .unwrap();
-            pile.maintain_attached(sources.goals_status, &fixture.signer)
-                .await
-                .unwrap();
 
             let (msg1_frag, msg1_id) =
                 message::message_fragment(bea, &message::Recipient::Person(ada), "hello one", now);
@@ -20130,9 +19935,6 @@ mod tests {
         let fixture = TestPile::new();
         let mut pile = open_store_as(&fixture.path, fixture.signer.verifying_key()).unwrap();
         let snap = pile.snapshot().unwrap();
-        let lww = triblespace::core::collection::lww_register::LwwIndex::default()
-            .query()
-            .unwrap();
         let query = OrientQuery {
             addressed_only: false,
             messages: &msg_archive,
@@ -20143,7 +19945,6 @@ mod tests {
             relations: &rel_archive,
             habits: None,
             presentations: &empty,
-            goals_status: &lww,
             payloads: ObservedStore::new(snap),
         };
         let unread = unread_messages(&query, ada).unwrap();
@@ -20249,7 +20050,6 @@ mod tests {
             relations: &rel_forked,
             habits: None,
             presentations: &empty,
-            goals_status: &lww,
             payloads: ObservedStore::new(snap2),
         };
         let err = unread_messages(&query_forked, ada)
@@ -21957,15 +21757,6 @@ fn canonical_latest_handle(source: Collection<SimpleArchive>) -> CollectionHandl
         .handle()
 }
 
-fn canonical_goals_status_handle(source: Collection<SimpleArchive>) -> CollectionHandle {
-    let mut scratch = triblespace::core::repo::memoryrepo::MemoryRepo::for_host(
-        ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
-    );
-    goals::status_register_for_source(&mut scratch, source)
-        .expect("canonical goals status LWW descriptor")
-        .handle()
-}
-
 fn canonical_knowledge_topic_handle(source: Collection<SimpleArchive>) -> CollectionHandle {
     let mut scratch = triblespace::core::repo::memoryrepo::MemoryRepo::for_host(
         ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
@@ -21976,9 +21767,9 @@ fn canonical_knowledge_topic_handle(source: Collection<SimpleArchive>) -> Collec
 }
 
 /// Render the supplemental Knowledge and Goals wake pairs from one frozen snapshot
-/// using exact canonical attachments (`LatestBlob`, `PortableBM25Blob`, and Goals'
-/// `status_of` + `created_at` `LwwRegisterBlob`). Never writes, maintains, or scans
-/// `attached_to`.
+/// using exact canonical attachments (`LatestBlob`, `PortableBM25Blob`). Goals
+/// status is read from the facts as status DAG heads. Never writes, maintains,
+/// or scans `attached_to`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_frozen_wake_supplemental(
     snapshot: &triblespace::core::repo::pile::PileSnapshot,
@@ -22121,35 +21912,16 @@ pub fn render_frozen_wake_supplemental(
         }
     }
 
-    if let Some((source, facts, unread_facts)) = goals_input {
-        let status_handle = canonical_goals_status_handle(source);
-        match Collection::<LwwRegisterBlob>::open(snapshot, status_handle) {
-            Ok(status_col) => {
-                let selected = snapshot
-                    .attached_acquiring(status_col)
-                    .context("select stored Goals LWW status register")?;
-                record_extra(&mut out, source.handle(), selected.residual(), unread_facts);
-                let lww_query = selected
-                    .view::<LwwIndex>()
-                    .context("read stored Goals LWW status register")?
-                    .query()?;
-                let query = GoalsQuery {
-                    goals: facts,
-                    goals_status: &lww_query,
-                    payloads: snapshot.clone(),
-                };
-                let (mut goals_text, _) =
-                    render_native_goals_goals(&query, doing_limit, todo_limit, &unreadable)?;
-                goals_text.push_str(&render_native_horizons(&query, &unreadable)?);
-                out.pairs
-                    .push((goals_command(doing_limit, todo_limit), goals_text));
-            }
-            Err(_) => {
-                if !source.admitted(snapshot)?.is_empty() {
-                    out.unavailable_attachments += 1;
-                }
-            }
-        }
+    if let Some((_source, facts, _unread_facts)) = goals_input {
+        let query = GoalsQuery {
+            goals: facts,
+            payloads: snapshot.clone(),
+        };
+        let (mut goals_text, _) =
+            render_native_goals_goals(&query, doing_limit, todo_limit, &unreadable)?;
+        goals_text.push_str(&render_native_horizons(&query, &unreadable)?);
+        out.pairs
+            .push((goals_command(doing_limit, todo_limit), goals_text));
     }
 
     out.missing_blobs = missing_count.get();

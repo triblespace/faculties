@@ -29,7 +29,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "rules_idle_list",
-        description: "List every doing goal whose whole subtree is currently quiet for the installed interval. Recheck before acting. Returns goal IDs for goals_show.",
+        description: "List every committed goal (goals recorded as doing included, and goals with any committed head among concurrent statuses) with no standing blocker note whose whole subtree is currently quiet for the installed interval. Recheck before acting. Returns goal IDs for goals_show.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {

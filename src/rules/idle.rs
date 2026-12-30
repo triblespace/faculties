@@ -211,7 +211,7 @@ fn nanos(epoch: Epoch) -> i128 {
 /// Goal, last activity and the deadline implied by one complete Goals snapshot.
 fn candidates(storage: &Storage, seconds: u64, installed: Epoch) -> Result<Vec<(Id, Id, i128)>> {
     Ok(Goals::with_storage(storage.clone())
-        .doing_activity()?
+        .committed_activity()?
         .into_iter()
         .map(|(goal, last, event)| {
             let deadline = nanos(last.max(installed)) + i128::from(seconds) * 1_000_000_000;
@@ -375,21 +375,10 @@ impl Observer {
                 None
             };
             let goals_root = storage.open_collection_read_as(writer.store(), GOALS, &node, runtime)?;
-            let status_target = crate::goals::status_register_for_source(writer.store(), goals_root)?;
             let plain_reader = AcquiringReader::new(sampled.clone(), runtime.clone());
             let goals_facts = super::related_facts(&plain_reader, goals_root, root, &facts)?;
-            let selected_status = plain_reader.attached_acquiring(status_target)?;
-            if !selected_status.residual().is_empty() {
-                return Err(crate::storage::IncompleteAttachedRead {
-                    unread: selected_status.residual().clone(),
-                }
-                .into());
-            }
-            let status_query = selected_status
-                .view::<triblespace::core::collection::lww_register::LwwIndex>()?
-                .query()?;
             let current: Vec<(Id, Id, i128)> =
-                Goals::doing_activity_in(&goals_facts, &status_query)?
+                Goals::committed_activity_in(&goals_facts)?
                     .into_iter()
                     .map(|(goal, last, event)| {
                         let deadline =

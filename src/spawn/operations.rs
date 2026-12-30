@@ -16438,7 +16438,7 @@ mod tests {
             .add(
                 "Build the widget",
                 crate::goals::AddOptions {
-                    status: "doing",
+                    status: "committed",
                     parent: Some(&parent_hex),
                     note: Some("Decided: use the small design."),
                     ..Default::default()
@@ -16463,7 +16463,7 @@ mod tests {
         assert!(brief.starts_with("# Goal: Build the widget\n"), "{brief}");
         assert!(brief.contains("The larger aim"));
         assert!(brief.contains("Decided: use the small design."));
-        assert!(brief.contains("check off") || brief.contains("move it to `done`"));
+        assert!(brief.contains("check off") || brief.contains("to `achieved` with an outcome note"));
         assert!(brief.trim_end().ends_with("Work in the lane."));
         assert_eq!(view.goal, [goal.goal]);
         let mut revision = view.goal_revision.clone();
@@ -16532,7 +16532,7 @@ mod tests {
         // Settling does not move the goal.
         f.settle(&launched.name, &launched).unwrap();
         let after = goals.reading(&goal_hex).unwrap();
-        assert_eq!(after.status, Some((goal.status_event, "doing".to_owned())));
+        assert_eq!(after.heads, [(goal.status_event, "committed".to_owned())]);
 
         // The notes are a new revision: the same goal renders a new zooid.
         let again = f.spawn.goal(&request).unwrap();

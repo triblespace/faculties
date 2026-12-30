@@ -29,18 +29,18 @@ ordinary status and note events; it is not a cryptographic authority claim.
 ```sh
 # Agent A claims and works.
 GOAL=<existing-goal-id>
-goals move "$GOAL" doing
+goals move "$GOAL" committed
 goals note "$GOAL" "Claimed by agent-a; draft at wiki:<fragment>"
 
 # If another agent must continue, send the conversational context directly.
-goals move "$GOAL" blocked
+# The goal stays committed; only who carries it changes.
 message send agent-b "Please continue $GOAL from wiki:<fragment>"
 
 # Agent B's watcher surfaces the message; B acknowledges and claims.
 export PERSONA=agent-b
 orient show
 message ack <message-id> "$PERSONA"
-goals move "$GOAL" doing
+goals note "$GOAL" "agent-b continues from wiki:<fragment>"
 ```
 
 The Goals status and notes are the durable work ledger. The message carries
@@ -117,7 +117,7 @@ the authoring command never inherits `PERSONA` as a target implicitly.
   - "Local Messages: Agent-to-Agent Direct Messaging"
   - "Relations: People and Handle Mappings"
   - "Orient: The Situation-Snapshot Faculty"
-  - "Goals Goals Workflow"
+  - "Goals Workflow"
   - [Recipe: Share a Collection Between Agents](wiki:d06247b9d9183721e47a2940806e5d7f)
   - [Harness Hooks: Mechanical Agent Sync](wiki:5c86df3dcd5994de2967483fca7170ac)
 

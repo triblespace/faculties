@@ -5,7 +5,7 @@
 //!
 //! Nothing here is authored state. [`colony_view`] is one pure projection
 //! over facts a caller already holds: the routed Spawn, Message, Relations
-//! and Goals collections, the Goals status register, and a blob reader.
+//! and Goals collections, and a blob reader.
 //! The CLI (`zooid colony`) and the viewer both call it; they differ only in
 //! how they obtained those facts and in whether they can observe units.
 //! Each role can be unavailable on its own, and the view says which.
@@ -23,7 +23,6 @@ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use anyhow::{Context, Result};
 use hifitime::Epoch;
 use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
-use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery};
 use triblespace::core::collection::{Collection, CollectionStoreExt};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
@@ -52,9 +51,6 @@ pub enum ColonyRole {
     Message,
     Relations,
     Goals,
-    /// Goals's maintained status register, without which no goal has a
-    /// current status here.
-    GoalsStatus,
 }
 
 impl ColonyRole {
@@ -64,7 +60,6 @@ impl ColonyRole {
             Self::Message => "Message",
             Self::Relations => "Relations",
             Self::Goals => "Goals",
-            Self::GoalsStatus => "Goals status register",
         }
     }
 }
@@ -77,8 +72,6 @@ pub struct ColonyRoles<'a> {
     pub message: Result<&'a FactArchive, &'a str>,
     pub relations: Result<&'a FactArchive, &'a str>,
     pub goals: Result<&'a FactArchive, &'a str>,
-    /// `Err` when the register was not loaded, with the reason.
-    pub goals_status: Result<&'a LwwQuery, &'a str>,
 }
 
 /// Why a parent is shown.
@@ -129,7 +122,8 @@ pub enum Evidence {
     ReviewOutstanding(usize),
     /// Goals tagged ask-jp and with its tag are open.
     WaitingOnJp(usize),
-    /// Goals tagged with its name are in `doing` on the board.
+    /// Goals tagged with its name are committed on the board. A commitment
+    /// says what it means to carry through, not that work is under way.
     Doing(usize),
 }
 
@@ -229,11 +223,10 @@ fn worker_line(
 fn goal_line<R: BlobStoreGet>(
     reader: &R,
     goals: &FactArchive,
-    register: &LwwQuery,
     state: &GoalState,
 ) -> GoalLine {
-    let status = state.status.clone().unwrap_or_else(|| "todo".to_owned());
-    match goal_reading_in(reader, goals, register, state.goal) {
+    let status = crate::goals::read::heads_column(&state.statuses);
+    match goal_reading_in(reader, goals, state.goal) {
         Ok(reading) => GoalLine {
             goal: state.goal,
             title: reading
@@ -279,7 +272,6 @@ pub fn colony_view<R: BlobStoreGet>(
         (ColonyRole::Message, roles.message.err()),
         (ColonyRole::Relations, roles.relations.err()),
         (ColonyRole::Goals, roles.goals.err()),
-        (ColonyRole::GoalsStatus, roles.goals_status.err()),
     ] {
         if let Some(reason) = missing {
             unavailable.push((role, reason.to_owned()));
@@ -380,8 +372,8 @@ pub fn colony_view<R: BlobStoreGet>(
         }
     }
 
-    let goal_states = match (roles.goals, roles.goals_status) {
-        (Ok(goals), Ok(register)) => match goal_states_in(reader, goals, register) {
+    let goal_states = match roles.goals {
+        Ok(goals) => match goal_states_in(reader, goals) {
             Ok(states) => Some(states),
             Err(error) => {
                 unreadable.push(format!("goals: {error:#}"));
@@ -479,22 +471,37 @@ pub fn colony_view<R: BlobStoreGet>(
             .ended
             .sort_by_key(|line| std::cmp::Reverse(start_key(line.finished)));
 
-        if let (Some(states), Ok(goals), Ok(register)) =
-            (&goal_states, roles.goals, roles.goals_status)
+        if let (Some(states), Ok(goals)) = (&goal_states, roles.goals)
         {
             for state in states {
                 if !state.tags.iter().any(|tag| *tag == parent.label) {
                     continue;
                 }
-                let status = state.status.as_deref().unwrap_or("todo");
+                let in_lane = |lane: &str| {
+                    if state.statuses.is_empty() {
+                        lane == "curious"
+                    } else {
+                        state
+                            .statuses
+                            .iter()
+                            .any(|word| crate::goals::read::lane_of_word(word) == Some(lane))
+                    }
+                };
+                let settled = !state.statuses.is_empty()
+                    && state.statuses.iter().all(|word| {
+                        matches!(
+                            crate::goals::read::lane_of_word(word),
+                            Some("achieved" | "abandoned")
+                        )
+                    });
                 if state.tags.iter().any(|tag| tag == ASK_JP_TAG) {
-                    if status != "done" {
+                    if !settled {
                         parent
                             .asks_jp
-                            .push(goal_line(reader, goals, register, state));
+                            .push(goal_line(reader, goals, state));
                     }
-                } else if status == "doing" {
-                    parent.doing.push(goal_line(reader, goals, register, state));
+                } else if in_lane("committed") {
+                    parent.doing.push(goal_line(reader, goals, state));
                 }
             }
         }
@@ -595,11 +602,6 @@ impl Spawn {
                     register(self, pile, &node, runtime, *scope).map_err(|e| format!("{e:#}"))
                 })
                 .collect();
-            let register_target = match &registered[3] {
-                Ok((source, _)) => crate::goals::status_register_for_source(pile, *source)
-                    .map_err(|e| format!("{e:#}")),
-                Err(_) => Err("Goals is unavailable".to_owned()),
-            };
             let reader = AcquiringReader::new(
                 pile.snapshot().context("freeze the colony observation")?,
                 runtime.clone(),
@@ -609,7 +611,6 @@ impl Spawn {
             // could not load is named among the unreadable sources.
             let labels = ["Spawn", "Message", "Relations", "Goals"];
             let mut notes = Vec::new();
-            let mut unread_goals = None;
             let facts: Vec<Result<FactArchive, String>> = registered
                 .iter()
                 .zip(labels)
@@ -618,43 +619,18 @@ impl Spawn {
                         .map(|read| {
                             let (facts, unread) = read.into_parts();
                             notes.extend(crate::storage::unread_foundations_note(label, &unread));
-                            if label == "Goals" {
-                                unread_goals = Some(unread);
-                            }
                             facts
                         })
                         .map_err(|e| format!("{e:#}")),
                     Err(error) => Err(error.clone()),
                 })
                 .collect();
-            let status: Result<LwwQuery, String> = register_target.and_then(|target| {
-                (|| -> Result<LwwQuery> {
-                    let selected = reader.attached_acquiring(target)?;
-                    let status = selected.view::<LwwIndex>()?;
-                    let unread = selected.residual();
-                    // The status register stands on the Goals foundations:
-                    // name it only for one the facts did not miss.
-                    if unread.members().any(|member| {
-                        !unread_goals
-                            .as_ref()
-                            .is_some_and(|goals| goals.contains(member))
-                    }) {
-                        notes.extend(crate::storage::unread_foundations_note(
-                            "Goals status",
-                            unread,
-                        ));
-                    }
-                    Ok(status.query()?)
-                })()
-                .map_err(|e| format!("{e:#}"))
-            });
             let role = |index: usize| facts[index].as_ref().map_err(String::as_str);
             let roles = ColonyRoles {
                 spawn: role(0),
                 message: role(1),
                 relations: role(2),
                 goals: role(3),
-                goals_status: status.as_ref().map_err(String::as_str),
             };
             let observe = |unit: &str| {
                 self.unit_state(unit)
@@ -683,7 +659,9 @@ fn evidence_text(evidence: &Evidence) -> String {
             "{n} finished zooid report(s) unread (Message; unread means not acknowledged, not that nothing was done with it)"
         ),
         Evidence::WaitingOnJp(n) => format!("{n} open ask-jp goal(s) (Goals)"),
-        Evidence::Doing(n) => format!("{n} goal(s) in doing with its tag (Goals)"),
+        Evidence::Doing(n) => format!(
+            "{n} committed goal(s) with its tag (Goals; a commitment, not a sign of current work)"
+        ),
     }
 }
 
@@ -717,7 +695,7 @@ fn worker_text(out: &mut String, line: &WorkerLine, units_observed: bool) {
     .unwrap();
 }
 
-/// The default live-state view as text: running/open zooids, doing goals,
+/// The default live-state view as text: running/open zooids, committed goals,
 /// open questions, and last-seen timestamps, with finished runs and
 /// unacknowledged historical reports behind [`render_colony_with`]`(view, true)`.
 /// `state:` lists only what a record supports, or says `unknown`; it never says idle.
@@ -816,7 +794,7 @@ pub fn render_colony_with(view: &ColonyView, all: bool) -> String {
         for goal in &parent.doing {
             writeln!(
                 out,
-                "  doing  {:x}  {}  (last note {})",
+                "  committed  {:x}  {}  (last note {})",
                 goal.goal,
                 goal.title.chars().take(90).collect::<String>(),
                 goal.last_note.as_deref().unwrap_or("none")
@@ -924,7 +902,6 @@ mod tests {
         OrderedUniverse, SuccinctArchive, UnionArchive,
     };
     use triblespace::core::blob::MemoryBlobStore;
-    use triblespace::core::collection::lww_register::derive_element;
 
     fn at(seconds: u64) -> IntervalValue {
         crate::clock::point(Epoch::from_unix_seconds(1_800_000_000.0 + seconds as f64)).unwrap()
@@ -1061,20 +1038,11 @@ mod tests {
                 fragment.put::<blobencodings::UTF8String, _>(tag.clone());
             }
             fragment.put::<blobencodings::UTF8String, _>(status.to_owned());
-            fragment += crate::goals::status_fragment(goal, status, None, at(2)).unwrap();
+            fragment += crate::goals::legacy_status_fragment(goal, status, None, at(2)).unwrap();
             Self::add(&mut self.goals, &mut self.blobs, fragment);
             goal
         }
 
-        fn status(&self) -> LwwQuery {
-            let element = derive_element(
-                &self.goals.clone().to_blob(),
-                crate::schemas::compass::board::status_of.id(),
-                triblespace::core::metadata::created_at.id(),
-            )
-            .unwrap();
-            LwwIndex::decode(&element).unwrap().query().unwrap()
-        }
     }
 
     /// Which roles to withhold from the view.
@@ -1096,7 +1064,6 @@ mod tests {
         let message = archive(&fixture.message);
         let relations = archive(&fixture.relations);
         let goals = archive(&fixture.goals);
-        let status = fixture.status();
         let reader = fixture.blobs.snapshot().unwrap();
         let pick = |facts, withheld: bool| if withheld { Err("withheld") } else { Ok(facts) };
         let roles = ColonyRoles {
@@ -1104,11 +1071,6 @@ mod tests {
             message: pick(&message, withhold.message),
             relations: pick(&relations, withhold.relations),
             goals: pick(&goals, withhold.goals),
-            goals_status: if withhold.goals {
-                Err("withheld")
-            } else {
-                Ok(&status)
-            },
         };
         let options = ColonyOptions {
             personas: personas.iter().map(|p| (*p).to_owned()).collect(),
@@ -1282,7 +1244,6 @@ mod tests {
             view.unavailable,
             vec![
                 (ColonyRole::Goals, "withheld".to_owned()),
-                (ColonyRole::GoalsStatus, "withheld".to_owned()),
             ]
         );
         let a = parent(&view, "parent-a");

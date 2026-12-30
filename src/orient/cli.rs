@@ -102,10 +102,10 @@ enum Command {
         /// Max local messages to show
         #[arg(long, default_value_t = 10)]
         message_limit: usize,
-        /// Max doing goals to show
+        /// Max committed goals to show (the flag name predates the lanes)
         #[arg(long, default_value_t = 5)]
         doing_limit: usize,
-        /// Max todo goals to show
+        /// Max curious goals to show (the flag name predates the lanes)
         #[arg(long, default_value_t = 5)]
         todo_limit: usize,
     },
@@ -139,10 +139,10 @@ enum Command {
         /// separately. A smaller budget gives a coarser recollection.
         #[arg(long, default_value_t = super::WAKE_CHARS)]
         chars: usize,
-        /// Max doing goals to show
+        /// Max committed goals to show (the flag name predates the lanes)
         #[arg(long, default_value_t = 5)]
         doing_limit: usize,
-        /// Max todo goals to show
+        /// Max curious goals to show (the flag name predates the lanes)
         #[arg(long, default_value_t = 5)]
         todo_limit: usize,
         /// Print the wake as command/result JSON lines instead of a report
@@ -184,14 +184,15 @@ enum Command {
         #[arg(long = "for", value_name = "PERSONA")]
         recipient: Option<String>,
     },
-    /// The Goals section of `orient wake`: priority-ranked doing and todo
-    /// goals, then every not-done `horizon` goal, longest unmoved first.
+    /// The Goals section of `orient wake`: priority-ranked committed and
+    /// curious goals, then every `horizon` goal not yet achieved or
+    /// abandoned, longest unmoved first.
     /// Never records presentation.
     Goals {
-        /// Max doing goals to show
+        /// Max committed goals to show (the flag name predates the lanes)
         #[arg(long, default_value_t = 5)]
         doing_limit: usize,
-        /// Max todo goals to show
+        /// Max curious goals to show (the flag name predates the lanes)
         #[arg(long, default_value_t = 5)]
         todo_limit: usize,
     },

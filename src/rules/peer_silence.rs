@@ -1288,7 +1288,7 @@ mod tests {
         let goal = Goals::with_storage(storage.clone()).add(
             "quiet work",
             AddOptions {
-                status: "doing",
+                status: "committed",
                 persona: Some(WATCHER),
                 ..Default::default()
             },
@@ -1644,7 +1644,7 @@ mod tests {
             .add(
                 "idle clock check",
                 AddOptions {
-                    status: "doing",
+                    status: "committed",
                     persona: Some(WATCHER),
                     ..Default::default()
                 },

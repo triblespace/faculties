@@ -110,7 +110,8 @@ pub mod rules {
         "0ABBDDCACF13EC3328C1F92A14B3A431" as idle_seconds: inlineencodings::U256BE;
         /// Reading under which this sensor observed the subtree.
         "4FD6E8DDBD7AA8CCB4819224133B06DA" as observed_under: inlineencodings::GenId;
-        /// Goal with a current doing status at this observation.
+        /// Goal in the committed lane (or recorded as `doing`) with no
+        /// standing blocker at this observation. The name predates the lanes.
         "E3A6EA1190D1100580EBC463E7A88C1C" as doing: inlineencodings::GenId;
         /// Latest observed subtree activity, before or after its deadline.
         "087D4F14607496A11ED4676417F0C9B3" as activity_event: inlineencodings::GenId;

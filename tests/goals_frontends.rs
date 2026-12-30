@@ -71,9 +71,8 @@ impl Fixture {
     }
 
     /// What the maintenance worker does between a write and a read: carry
-    /// the Goals and Relations sources through their fact chains and the
-    /// Goals status register. Reads see what the worker carried; the test
-    /// is the worker here.
+    /// the Goals and Relations sources through their fact chains. Reads see
+    /// what the worker carried; the test is the worker here.
     fn carry(&self) {
         let signer = load_signer(&self.pile, Some(&self.key)).unwrap();
         let mut pile = open_pile_strict_as(&self.pile, signer.verifying_key()).unwrap();
@@ -84,8 +83,6 @@ impl Fixture {
             let source = open_configured(&mut pile, scope, signer.verifying_key()).unwrap();
             carry_facts(&mut pile, source, &signer);
         }
-        let status = goals::status_register_collection(&mut pile, signer.verifying_key()).unwrap();
-        pollster::block_on(async { drop(pile.maintain_attached(status, &signer).await.unwrap()) });
         pile.close().unwrap();
     }
 }
@@ -145,7 +142,7 @@ fn clean_child(command: &mut Command) {
 /// key -- ATTACHes no other key believes -- and its own reads see it at once,
 /// prefixes included. The owner's reads see the same actions from their
 /// bytes before its worker attaches them, and after. The attached fact pair
-/// and status register name no policy, so there is no grant to give.
+/// names no policy, so there is no grant to give.
 #[test]
 fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     use faculties::storage::FactRead;
@@ -214,11 +211,9 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     .unwrap();
     grant_collection_write(&mut pile, source.handle(), &owner, writer.verifying_key()).unwrap();
     let (succinct, rank9) = faculties::storage::attach_fact_indexes(&mut pile, source).unwrap();
-    let status = goals::status_register_collection(&mut pile, owner.verifying_key()).unwrap();
     let snapshot = pile.snapshot().unwrap();
     assert!(succinct.policy(&snapshot).is_err());
     assert!(rank9.policy(&snapshot).is_err());
-    assert!(status.policy(&snapshot).is_err());
     let facts = snapshot.read_facts(rank9).unwrap();
     assert!(goals::goal_ids(&facts).contains(&first.goal));
     assert!(goals::goal_ids(&facts).contains(&pending.goal));
@@ -230,7 +225,6 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
     let mut writer_pile = Pile::open_as(&fixture.pile, writer.verifying_key()).unwrap();
     carry_facts(&mut writer_pile, relations, &writer);
     carry_facts(&mut writer_pile, source, &writer);
-    pollster::block_on(writer_pile.maintain_attached(status, &writer)).unwrap();
     writer_pile.close().unwrap();
 
     // The denied command must reach the source-WRITE check, not fail
@@ -345,7 +339,7 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
         serde_json::json!({
             "persona": "source-writer",
             "id": first_id,
-            "status": "doing",
+            "status": "committed",
         }),
     );
     let before = check(&before, &moved);
@@ -367,7 +361,7 @@ fn source_writer_appends_actions_and_reads_them_without_view_grants() {
         serde_json::json!({
             "persona": "source-writer",
             "id": &unknown[..16],
-            "status": "doing",
+            "status": "committed",
         }),
     );
     assert!(!missing_goal.status.success());
@@ -512,9 +506,9 @@ fn direct_operations_return_action_ids_and_preserve_additive_semantics() {
         .unwrap();
     let child_id = format!("{:x}", child.goal);
     assert_eq!(operations.resolve(&parent_id[..12]).unwrap(), parent.goal);
-    let moved = operations.move_goal(&child_id, " DOING ", None).unwrap();
+    let moved = operations.move_goal(&child_id, " COMMITTED ", None).unwrap();
     assert_eq!(moved.goal, child.goal);
-    assert_eq!(moved.status, "doing");
+    assert_eq!(moved.status, "committed");
     assert_ne!(moved.event, child.status_event);
 
     let supersedes = vec![format!("{:x}", parent.note.unwrap())];
@@ -620,7 +614,7 @@ fn priority_layers_preserve_hidden_paths_and_distinguish_structural_edges() {
             "first",
             AddOptions {
                 tags: &tags,
-                status: "doing",
+                status: "committed",
                 ..AddOptions::default()
             },
         )
@@ -629,7 +623,7 @@ fn priority_layers_preserve_hidden_paths_and_distinguish_structural_edges() {
         .add(
             "hidden",
             AddOptions {
-                status: "done",
+                status: "achieved",
                 ..AddOptions::default()
             },
         )
@@ -690,12 +684,12 @@ fn priority_layers_preserve_hidden_paths_and_distinguish_structural_edges() {
     assert!(layer1.contains(&format!("[{:x}] unrelated", unrelated.goal)));
     assert!(view
         .text
-        .contains(&format!("== LAYER 2 ==\n- [{parent_id}] first (doing)")));
+        .contains(&format!("== LAYER 2 ==\n- [{parent_id}] first (committed)")));
     assert!(!view.text.contains("== LAYER 3 =="));
     assert!(view
         .text
-        .contains(&format!("== LAYER 4 ==\n- [{last_id}] last (todo)")));
-    assert!(!view.text.contains("] hidden (done)"));
+        .contains(&format!("== LAYER 4 ==\n- [{last_id}] last (curious)")));
+    assert!(!view.text.contains("] hidden (achieved)"));
     assert!(view
         .text
         .contains(&format!("[{parent_id}] first > [{hidden_id}]* (explicit)")));
@@ -726,7 +720,7 @@ fn priority_layers_preserve_hidden_paths_and_distinguish_structural_edges() {
         })
         .unwrap()
         .text
-        .contains("] hidden (done)"));
+        .contains("] hidden (achieved)"));
     let done = vec![" DONE ".to_owned()];
     let view = operations
         .priorities(ListOptions {
@@ -734,8 +728,8 @@ fn priority_layers_preserve_hidden_paths_and_distinguish_structural_edges() {
             ..ListOptions::default()
         })
         .unwrap();
-    assert!(view.text.contains("] hidden (done)"));
-    assert!(!view.text.contains("] first (doing)"));
+    assert!(view.text.contains("] hidden (achieved)"));
+    assert!(!view.text.contains("] first (committed)"));
 }
 
 #[test]
@@ -881,7 +875,7 @@ fn explicit_mcp_persona_attributes_add_move_and_note_events() {
     call(
         &faculty,
         "goals_move",
-        serde_json::json!({"id":id,"status":"doing","persona":format!("{person:x}")}),
+        serde_json::json!({"id":id,"status":"committed","persona":format!("{person:x}")}),
     );
     call(
         &faculty,
@@ -1226,21 +1220,33 @@ fn priority_pair_uses_the_board_and_keeps_skips_local() {
         };
         format!("{:x}", ops.add(title, options).unwrap().goal)
     };
-    let a = add("First choice", "doing");
-    let b = add("Second choice", "blocked");
-    let unclear = add("Explain me", "todo");
+    // A held commitment: committed, with a standing blocker note. It stays
+    // in the game; a blocker is not a reason to stop ranking it.
+    let a = add("First choice", "committed");
+    ops.note(
+        &a,
+        "waits on review",
+        NoteOptions {
+            tags: &["blocked".to_owned()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b = add("Second choice", "maintenance");
+    let unclear = add("Explain me", "curious");
     ops.mark_unclear(&unclear, None).unwrap();
-    let review = add("Review me", "todo");
+    let review = add("Review me", "curious");
     ops.mark_recheck(&review, None).unwrap();
-    add("Finished", "done");
+    add("Finished", "achieved");
+    add("Dropped", "abandoned");
 
     let faculty = fixture.mcp();
     let offer = |args| call(&faculty, "goals_priority_pair", args);
     let initial = offer(serde_json::json!({"seed": 7}));
     assert_eq!(initial, ops.priority_pair(7, &[]).unwrap().text);
     assert_eq!(initial.lines().count(), 2);
-    assert!(initial.contains(&format!("[{a}] (doing) First choice")));
-    assert!(initial.contains(&format!("[{b}] (blocked) Second choice")));
+    assert!(initial.contains(&format!("[{a}] (committed) First choice")));
+    assert!(initial.contains(&format!("[{b}] (maintenance) Second choice")));
     for pair in [[&a, &b], [&b, &a]] {
         assert!(offer(serde_json::json!({"skip": [pair]})).contains("among 2 playable goals"));
     }

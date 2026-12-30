@@ -25,8 +25,8 @@ pub mod read;
 mod render;
 
 pub use operations::{
-    AddOptions, AddedGoal, AddedNote, GoalNote, GoalReading, GoalState, Goals, ListOptions,
-    MovedGoal, NoteOptions, PriorityChange, TaggedGoal,
+    AddOptions, AddedGoal, AddedNote, GoalNote, GoalReading, GoalState, Goals, LegacyStatusLinks,
+    ListOptions, MovedGoal, NoteOptions, PriorityChange, TaggedGoal,
 };
 
 pub use read::{
@@ -37,16 +37,14 @@ pub use read::{
 };
 
 use crate::storage::FactRead;
-use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 
 use anybytes::View;
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
+use ed25519_dalek::SigningKey;
 use triblespace::core::collection::{
-    CollectionCommit, CollectionRead, CollectionRegistrationError, CollectionSnapshotExt,
+    CollectionCommit, CollectionRead, CollectionSnapshotExt,
     CollectionStoreExt,
 };
 use triblespace::core::metadata;
@@ -59,22 +57,19 @@ use triblespace::prelude::*;
 use crate::collection_names::open_configured;
 use crate::schemas::compass::{
     board, DEFAULT_SCOPE_ID, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_SPECS,
-    KIND_STATUS_ID,
+    KIND_STATUS_DAG_ID, KIND_STATUS_ID,
 };
 use crate::storage::FactArchive;
 
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
 pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 
-/// One coherent Goals source snapshot plus its maintained status register.
-///
-/// Facts, positive status membership, and blob reader are captured at one
-/// immutable store observation without requiring equal support. Maintained
-/// artifacts are cache exhaust, never additional semantic authority.
+/// One coherent Goals source snapshot: facts and blob reader captured at one
+/// immutable store observation. Status is read from the facts themselves
+/// ([`crate::schemas::compass::status_heads`]).
 pub struct GoalsSnapshot<R = PileSnapshot> {
     facts: FactArchive,
     store_snapshot: R,
-    status: LwwQuery,
 }
 
 impl<R> GoalsSnapshot<R> {
@@ -88,42 +83,10 @@ impl<R> GoalsSnapshot<R> {
         &self.store_snapshot
     }
 
-    /// Known complete LWW winners attached from the same store observation.
-    pub fn status_register(&self) -> &LwwQuery {
-        &self.status
+    /// Consume the coherent snapshot into facts and store snapshot.
+    pub fn into_parts(self) -> (FactArchive, R) {
+        (self.facts, self.store_snapshot)
     }
-
-    /// Consume the coherent snapshot into facts, store snapshot, and status index.
-    pub fn into_parts(self) -> (FactArchive, R, LwwQuery) {
-        (self.facts, self.store_snapshot, self.status)
-    }
-}
-
-/// The exact maintained LWW projection used for current Goals status.
-pub fn status_register_collection<S>(
-    store: &mut S,
-    authority: VerifyingKey,
-) -> Result<Collection<LwwRegisterBlob>>
-where
-    S: CollectionStoreExt + SnapshotSource,
-    <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead + CollectionRead,
-{
-    let source = crate::collection_names::open_configured(store, DEFAULT_SCOPE_ID, authority)?;
-    Ok(status_register_for_source(store, source)?)
-}
-
-pub(crate) fn status_register_for_source<S>(
-    store: &mut S,
-    source: Collection<blobencodings::SimpleArchive>,
-) -> std::result::Result<Collection<LwwRegisterBlob>, CollectionRegistrationError<S::PutError>>
-where
-    S: CollectionStoreExt + SnapshotSource,
-    <S as SnapshotSource>::Snapshot: BlobStoreGet + CapabilityProofRead,
-{
-    store.attach(
-        source,
-        register_coordinates(board::status_of.id(), metadata::created_at.id()),
-    )
 }
 
 fn validate_label(label: &str, value: &str) -> Result<()> {
@@ -276,15 +239,42 @@ pub fn tag_fragment(goal: Id, tags: &[String]) -> Fragment {
     entity! { ExclusiveId::force_ref(&goal) @ board::tag*: tags.iter().map(String::as_str) }
 }
 
-/// One intrinsic status event. Exact replay has the same entity id; two
-/// independently timed actions remain distinct events.
+/// One status event in the goal's status DAG: the goal, the word, who
+/// moved it, when, and every head the writer saw (`observed`), which go into
+/// the event's identity as `metadata::supersedes`. An event observing the
+/// same heads at the same moment is the same event; two writers who saw the
+/// same head write two heads, and readers show both.
 ///
 /// The goal is named through `board::status_of`, not `board::task`: this
-/// event is a state of *the status of* that goal, which is a narrower claim
-/// than *attached to* it and is the register's identity. `board::task`
-/// remains readable on events written before that identity existed, but is
-/// no longer written or read for status.
+/// event is a state of *the status of* that goal.
 pub fn status_fragment(
+    goal: Id,
+    status: impl Into<String>,
+    observed: &[Id],
+    by: Option<Id>,
+    created_at: IntervalValue,
+) -> Result<Fragment> {
+    let status = canonical_status(status)?;
+    let mut observed = observed.to_vec();
+    observed.sort();
+    observed.dedup();
+    Ok(entity! {
+        metadata::tag*: [KIND_STATUS_ID, KIND_STATUS_DAG_ID].iter(),
+        board::status_of: &goal,
+        board::status: status.as_str(),
+        board::by?: by.as_ref(),
+        metadata::supersedes*: observed.iter(),
+        metadata::created_at: created_at,
+    })
+}
+
+/// A status event as writers made them before the status DAG: no DAG tag
+/// and no links. Ordinary writers never make these any more. Two uses
+/// remain: tests build them to stand for old history, which the legacy
+/// migration links, and the bootstrap seed keeps its fixed `todo` status in
+/// these exact bytes, so replaying any generation of the seed re-commits the
+/// same event instead of adding a fresh head to a goal that has moved on.
+pub fn legacy_status_fragment(
     goal: Id,
     status: impl Into<String>,
     by: Option<Id>,
@@ -494,8 +484,7 @@ pub(crate) fn materialize_collection(
     Ok((facts, store_snapshot))
 }
 
-/// Capture Goals facts and the positive status LWW index through one store
-/// observation. An admitted producer first maintains the available mapping
+/// Capture Goals facts through one store observation. An admitted producer first maintains the available mapping
 /// inputs; other readers attach resident targets without publishing equations.
 /// Missing source payloads do not block an already-readable target view.
 pub async fn materialize_indexed_collection<S>(
@@ -509,8 +498,7 @@ where
     materialize_indexed_source(pile, source).await
 }
 
-/// Attach the resident Goals views: the fact archive carried over the
-/// source and the status register.
+/// Attach the resident Goals view: the fact archive carried over the source.
 ///
 /// A read attaches what the maintenance worker has carried and never
 /// maintains. Under one-of-three roots every host key is admitted everywhere,
@@ -529,24 +517,13 @@ where
 {
     let succinct = pile.attach(source, simple_to_succinct())?;
     let rank9 = pile.attach(source, raw_to_rank9(succinct))?;
-    let status_target = status_register_for_source(pile, source)?;
     let store_snapshot = pile.snapshot().context("freeze resident Goals targets")?;
     let fact_archive = store_snapshot
         .read_facts(rank9)
         .context("read Goals fact collection")?;
-    // Read the stored status register independently. Its maintenance may lag
-    // the fact cover; a positive join uses only the winners actually present.
-    let status = store_snapshot
-        .attached(status_target)
-        .context("observe Goals status register")?
-        .view::<LwwIndex>()
-        .context("read Goals status register")?
-        .query()
-        .context("prepare Goals status register query")?;
     Ok(GoalsSnapshot {
         facts: fact_archive,
         store_snapshot,
-        status,
     })
 }
 
@@ -580,13 +557,23 @@ mod tests {
     use triblespace::core::repo::memoryrepo::MemoryRepo;
     use triblespace::macros::{find, pattern};
 
+    /// The goal's one status head; a fork fails the test.
+    fn sole_status<P: TriblePattern>(
+        facts: &P,
+        goal: Id,
+    ) -> Option<crate::schemas::compass::StatusEvent> {
+        let heads = crate::schemas::compass::status_heads(facts, goal);
+        assert!(heads.len() <= 1, "fork: {heads:?}");
+        heads.first().copied()
+    }
+
     fn at(value: i128) -> IntervalValue {
         let value = Epoch::from_unix_seconds(value as f64);
         (value, value).try_to_inline().unwrap()
     }
 
     /// What the maintenance worker does between reads: carry the source's
-    /// commits through the chain and the status register.
+    /// commits through the chain.
     async fn carry(
         store: &mut MemoryRepo,
         source: Collection<blobencodings::SimpleArchive>,
@@ -594,67 +581,8 @@ mod tests {
     ) {
         let succinct = store.attach(source, simple_to_succinct()).unwrap();
         let rank9 = store.attach(source, raw_to_rank9(succinct)).unwrap();
-        let status = status_register_for_source(store, source).unwrap();
         drop(store.maintain_attached(succinct, signer).await.unwrap());
         drop(store.maintain_attached(rank9, signer).await.unwrap());
-        drop(store.maintain_attached(status, signer).await.unwrap());
-    }
-
-    /// An unmaintained register has no stored winners. The source remains
-    /// named pending input until the host explicitly maintains its targets.
-    #[test]
-    fn an_unmaintained_status_register_waits_for_upkeep() {
-        pollster::block_on(async {
-            let owner = SigningKey::from_bytes(&[25; 32]);
-            let mut store = MemoryRepo::for_host(owner.verifying_key());
-            let source =
-                crate::collection_names::open(&mut store, DEFAULT_SCOPE_ID, owner.verifying_key())
-                    .unwrap();
-            let (mut first, goal) = goal_fragment("first", vec![], None, at(1)).unwrap();
-            first += status_fragment(goal, "doing", None, at(1)).unwrap();
-            store.commit(source, &owner, first).unwrap();
-            let resident = materialize_indexed_source(&mut store, source)
-                .await
-                .unwrap();
-            let register = status_register_for_source(&mut store, source).unwrap();
-            assert!(store
-                .snapshot()
-                .unwrap()
-                .attached(register)
-                .unwrap()
-                .cover()
-                .is_empty());
-            assert!(crate::schemas::compass::latest_status_event(
-                resident.facts(),
-                resident.status_register(),
-                goal,
-            )
-            .is_none());
-            assert_eq!(
-                store
-                    .snapshot()
-                    .unwrap()
-                    .attached(register)
-                    .unwrap()
-                    .residual()
-                    .len(),
-                1
-            );
-            carry(&mut store, source, &owner).await;
-            let current = materialize_indexed_source(&mut store, source)
-                .await
-                .unwrap();
-            assert_eq!(
-                crate::schemas::compass::latest_status_event(
-                    current.facts(),
-                    current.status_register(),
-                    goal,
-                )
-                .unwrap()
-                .1,
-                crate::schemas::compass::text_handle("doing")
-            );
-        });
     }
 
     #[test]
@@ -667,26 +595,24 @@ mod tests {
                 crate::collection_names::open(&mut store, DEFAULT_SCOPE_ID, owner.verifying_key())
                     .unwrap();
             let (mut first, goal) = goal_fragment("earlier", vec![], None, at(1)).unwrap();
-            first += status_fragment(goal, "todo", None, at(1)).unwrap();
+            let initial = status_fragment(goal, "curious", &[], None, at(1)).unwrap();
+            let initial_id = initial.root().unwrap();
+            first += initial;
             store.commit(source, &owner, first).unwrap();
             carry(&mut store, source, &owner).await;
             let warm = materialize_indexed_source(&mut store, source)
                 .await
                 .unwrap();
             assert_eq!(
-                crate::schemas::compass::latest_status_event(
-                    warm.facts(),
-                    warm.status_register(),
-                    goal,
-                )
+                sole_status(warm.facts(), goal)
                 .unwrap()
                 .1,
-                crate::schemas::compass::text_handle("todo"),
+                crate::schemas::compass::text_handle("curious"),
             );
 
             let (mut later, new_goal) = goal_fragment("later", vec![], None, at(2)).unwrap();
-            later += status_fragment(new_goal, "todo", None, at(2)).unwrap();
-            later += status_fragment(goal, "done", None, at(2)).unwrap();
+            later += status_fragment(new_goal, "curious", &[], None, at(2)).unwrap();
+            later += status_fragment(goal, "achieved", &[initial_id], None, at(2)).unwrap();
             store.commit(source, &owner, later).unwrap();
             let before = store
                 .snapshot()
@@ -707,20 +633,12 @@ mod tests {
                     BTreeSet::from([goal]),
                 );
                 assert_eq!(
-                    crate::schemas::compass::latest_status_event(
-                        resident.facts(),
-                        resident.status_register(),
-                        goal,
-                    )
+                    sole_status(resident.facts(), goal)
                     .unwrap()
                     .1,
-                    crate::schemas::compass::text_handle("todo"),
+                    crate::schemas::compass::text_handle("curious"),
                 );
-                assert!(crate::schemas::compass::latest_status_event(
-                    resident.facts(),
-                    resident.status_register(),
-                    new_goal,
-                )
+                assert!(sole_status(resident.facts(), new_goal)
                 .is_none());
                 assert_eq!(
                     resident
@@ -744,14 +662,10 @@ mod tests {
                 BTreeSet::from([goal, new_goal]),
             );
             assert_eq!(
-                crate::schemas::compass::latest_status_event(
-                    current.facts(),
-                    current.status_register(),
-                    goal,
-                )
+                sole_status(current.facts(), goal)
                 .unwrap()
                 .1,
-                crate::schemas::compass::text_handle("done"),
+                crate::schemas::compass::text_handle("achieved"),
             );
         });
     }
@@ -765,13 +679,15 @@ mod tests {
                 crate::collection_names::open(&mut store, DEFAULT_SCOPE_ID, owner.verifying_key())
                     .unwrap();
             let (mut first, goal) = goal_fragment("resident goal", vec![], None, at(1)).unwrap();
-            first += status_fragment(goal, "todo", None, at(1)).unwrap();
+            let initial = status_fragment(goal, "curious", &[], None, at(1)).unwrap();
+            let initial_id = initial.root().unwrap();
+            first += initial;
             store.commit(source, &owner, first).unwrap();
             carry(&mut store, source, &owner).await;
 
             let (mut later, new_goal) = goal_fragment("cold goal", vec![], None, at(2)).unwrap();
-            later += status_fragment(new_goal, "todo", None, at(2)).unwrap();
-            later += status_fragment(goal, "done", None, at(2)).unwrap();
+            later += status_fragment(new_goal, "curious", &[], None, at(2)).unwrap();
+            later += status_fragment(goal, "achieved", &[initial_id], None, at(2)).unwrap();
             let mut remote = MemoryRepo::default();
             let arriving = remote.commit(source, &owner, later.clone()).unwrap();
             store
@@ -794,14 +710,10 @@ mod tests {
                 .unwrap();
             assert_eq!(goal_ids(resident.facts()), BTreeSet::from([goal]));
             assert_eq!(
-                crate::schemas::compass::latest_status_event(
-                    resident.facts(),
-                    resident.status_register(),
-                    goal,
-                )
+                sole_status(resident.facts(), goal)
                 .unwrap()
                 .1,
-                crate::schemas::compass::text_handle("todo"),
+                crate::schemas::compass::text_handle("curious"),
             );
             assert!(!resident.store_snapshot().contains_blob(cold).unwrap());
             assert_eq!(
@@ -824,110 +736,14 @@ mod tests {
                 .unwrap();
             assert_eq!(goal_ids(current.facts()), BTreeSet::from([goal, new_goal]));
             assert_eq!(
-                crate::schemas::compass::latest_status_event(
-                    current.facts(),
-                    current.status_register(),
-                    goal,
-                )
+                sole_status(current.facts(), goal)
                 .unwrap()
                 .1,
-                crate::schemas::compass::text_handle("done"),
+                crate::schemas::compass::text_handle("achieved"),
             );
         });
     }
 
-    #[test]
-    fn status_register_is_attached_to_its_source_and_carries_no_policy() {
-        let mut store = MemoryRepo::default();
-        let authority = SigningKey::from_bytes(&[13; 32]).verifying_key();
-        let policy =
-            CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::delegable(authority));
-        let source = store.collection("shared-compass", policy).unwrap();
-
-        let register = status_register_for_source(&mut store, source).unwrap();
-        let snapshot = store.snapshot().unwrap();
-        let descriptor: TribleSet = snapshot.get(register.handle()).unwrap();
-
-        assert_eq!(
-            triblespace::core::collection::descriptor::parents(&descriptor).unwrap(),
-            vec![source.handle()]
-        );
-        assert!(register.policy(&snapshot).is_err());
-    }
-
-    #[test]
-    fn facts_ahead_of_status_register_do_not_admit_unknown_winners() {
-        pollster::block_on(async {
-            let signer = SigningKey::from_bytes(&[14; 32]);
-            let goal = genid().id;
-            let unseen_goal = genid().id;
-            let initial = status_fragment(goal, "todo", None, at(1)).unwrap();
-            let initial_id = initial.root().unwrap();
-            let next = status_fragment(goal, "done", None, at(2)).unwrap();
-            let next_id = next.root().unwrap();
-            let unseen = status_fragment(unseen_goal, "doing", None, at(3)).unwrap();
-            let unseen_id = unseen.root().unwrap();
-            let mut store = MemoryRepo::for_host(signer.verifying_key());
-            let source = store
-                .collection(
-                    "status-lag",
-                    crate::collection_names::private_policy(signer.verifying_key()),
-                )
-                .unwrap();
-            let target = status_register_for_source(&mut store, source).unwrap();
-            store.commit(source, &signer, initial).unwrap();
-            let ready = store.maintain_attached(target, &signer).await.unwrap();
-            let lagging = ready
-                .attached(target)
-                .unwrap()
-                .view::<LwwIndex>()
-                .unwrap()
-                .query()
-                .unwrap();
-            store.commit(source, &signer, next + unseen).unwrap();
-            let snapshot = store.snapshot().unwrap();
-            let facts = snapshot
-                .collection(source)
-                .unwrap()
-                .view::<TribleSet>()
-                .unwrap();
-            assert_eq!(
-                crate::schemas::compass::latest_status_event(&facts, &lagging, goal)
-                    .unwrap()
-                    .0,
-                initial_id
-            );
-            assert_eq!(
-                crate::schemas::compass::latest_status_event(&facts, &lagging, unseen_goal),
-                None
-            );
-
-            let ready = store.maintain_attached(target, &signer).await.unwrap();
-            let advanced = ready
-                .attached(target)
-                .unwrap()
-                .view::<LwwIndex>()
-                .unwrap()
-                .query()
-                .unwrap();
-            assert_eq!(
-                crate::schemas::compass::latest_status_event(&facts, &advanced, goal)
-                    .unwrap()
-                    .0,
-                next_id
-            );
-            assert_eq!(
-                crate::schemas::compass::latest_status_event(&facts, &advanced, unseen_goal)
-                    .unwrap()
-                    .0,
-                unseen_id
-            );
-        });
-    }
-
-    /// Facts an open-world union can hold, each of which a reader of the whole
-    /// collection once refused. Every one is now read: the view comes back and
-    /// holds every fact that was committed.
     #[test]
     fn open_world_collection_facts_are_read_never_refused() {
         fn text(fragment: &mut Fragment, value: &str) -> TextHandle {
@@ -1141,8 +957,8 @@ mod tests {
     #[test]
     fn exact_status_replay_has_one_intrinsic_identity() {
         let goal = genid().id;
-        let first = status_fragment(goal, "Doing", None, at(11)).unwrap();
-        let second = status_fragment(goal, "doing", None, at(11)).unwrap();
+        let first = status_fragment(goal, "Committed", &[], None, at(11)).unwrap();
+        let second = status_fragment(goal, "committed", &[], None, at(11)).unwrap();
         assert_eq!(first.root(), second.root());
         assert_eq!(first.facts(), second.facts());
     }

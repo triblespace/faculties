@@ -1276,7 +1276,6 @@ struct PreparedInputs {
         &'static str,
         Collection<Rank9AcceleratedSuccinctArchiveBlob>,
     )>,
-    goals_register: Option<Collection<LwwRegisterBlob>>,
     health_register: Option<Collection<LwwRegisterBlob>>,
     knowledge_latest: Option<Collection<LatestBlob>>,
 }
@@ -1299,7 +1298,6 @@ where
 {
     let mut sources = requested.clone();
     let mut collections = Vec::new();
-    let mut goals_register = None;
     let mut health_register = None;
     let mut knowledge_latest = None;
     for (scope, label) in collection_scopes(&sources) {
@@ -1312,12 +1310,6 @@ where
             let rank9 = pile
                 .attach(source, raw_to_rank9(succinct))
                 .map_err(|error| format!("attach {label}: {error:#}"))?;
-            if scope == GOALS_SCOPE_ID {
-                goals_register = Some(
-                    crate::goals::status_register_for_source(pile, source)
-                        .map_err(|error| format!("attach Goals status: {error:#}"))?,
-                );
-            }
             if scope == HEALTH_SCOPE_ID {
                 // The register maintenance keeps for swarm health
                 // (maintenance/workspace.rs); attaching it again is idempotent.
@@ -1351,7 +1343,6 @@ where
         sources,
         unavailable,
         collections,
-        goals_register,
         health_register,
         knowledge_latest,
     })
@@ -1367,7 +1358,6 @@ fn read_inputs(
         mut sources,
         mut unavailable,
         collections,
-        goals_register,
         health_register,
         knowledge_latest,
     } = prepared;
@@ -1410,24 +1400,6 @@ fn read_inputs(
                 .collect();
             let mut lww = BTreeMap::new();
             let mut latest = BTreeMap::new();
-            if scope == GOALS_SCOPE_ID {
-                if let Some(target) = goals_register {
-                    let collection = snapshot
-                        .attached_acquiring(target)
-                        .map_err(|e| e.to_string())?;
-                    let index = collection.view::<LwwIndex>().map_err(|e| e.to_string())?;
-                    let status_unread = collection.residual().clone();
-                    notes.extend(index_note("Goals status", &status_unread, &unread));
-                    revision.include_attached(&collection, &status_unread);
-                    lww.insert(
-                        (
-                            crate::schemas::compass::board::status_of.id(),
-                            triblespace::core::metadata::created_at.id(),
-                        ),
-                        index.query().map_err(|e| e.to_string())?,
-                    );
-                }
-            }
             if scope == HEALTH_SCOPE_ID {
                 if let Some(target) = health_register {
                     let collection = snapshot
@@ -2564,7 +2536,7 @@ mod tests {
             .add(
                 "Typed widget goal",
                 AddOptions {
-                    status: "doing",
+                    status: "committed",
                     ..Default::default()
                 },
             )

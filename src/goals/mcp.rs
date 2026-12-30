@@ -15,11 +15,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "goals_add",
         description: "Add a goal with an initial status and optional note. Title and note are literal text; leading @ characters never read host files. An @label inside the title or note mentions that Relations persona or group (Orient tells them once); a tag equal to a persona's own label assigns the goal to it.",
-        input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"parent":{"type":"string","description":"Parent goal id or unique prefix"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string","description":"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment."}},"required":["title"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"curious","description":"A lane: curious, committed, achieved, maintenance or abandoned."},"parent":{"type":"string","description":"Parent goal id or unique prefix"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string","description":"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment."}},"required":["title"],"additionalProperties":false}"#,
     },
     Tool {
         name: "goals_list",
-        description: "List goals in kanban columns. Done goals are hidden unless all is true or their status is explicitly selected.",
+        description: "List goals in lane columns (curious, committed, achieved, maintenance, abandoned). Goals recorded under the old words read in their lane; old blocked goals keep their own column. Achieved and abandoned goals are hidden unless all is true or a status is selected. Concurrent status heads show together in a concurrent statuses column. A status filter selects a whole lane, old words included, and a goal any of whose heads is in it; `blocked` selects goals with a standing blocker note. [blocked] marks a goal whose note tagged blocked no later note supersedes.",
         input_schema: r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#,
     },
     Tool {
@@ -34,7 +34,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "goals_move",
-        description: "Append a status event to a goal.",
+        description: "Move a goal to a lane: curious, committed, achieved, maintenance or abandoned. Committed is a standing commitment and stays while work pauses; it does not go back to curious. The old words todo, doing, done and cancelled are refused with their lane. Blockers are not a status: add a note tagged blocked, and clear it with a note that supersedes it.",
         input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string","description":"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment."}},"required":["id","status"],"additionalProperties":false}"#,
     },
     Tool {
@@ -73,7 +73,7 @@ const TOOLS: &[Tool] = &[
 #[serde(deny_unknown_fields)]
 struct AddArguments {
     title: String,
-    #[serde(default = "todo")]
+    #[serde(default = "curious")]
     status: String,
     parent: Option<String>,
     #[serde(default)]
@@ -82,8 +82,8 @@ struct AddArguments {
     persona: Option<String>,
 }
 
-fn todo() -> String {
-    "todo".to_owned()
+fn curious() -> String {
+    "curious".to_owned()
 }
 
 #[derive(Deserialize)]

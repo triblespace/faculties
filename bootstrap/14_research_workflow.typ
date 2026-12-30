@@ -20,7 +20,7 @@ GOAL=$(goals add "Investigate <topic>" \
   --tag research \
   --note "Hypothesis: ..." \
   | grep -oE '[0-9a-f]{32}')
-goals move "$GOAL" doing
+goals move "$GOAL" committed
 
 # 2. Search.
 web search "<query>"
@@ -49,7 +49,7 @@ goals note "$GOAL" "Wrote up finding: see wiki:<frag-id>"
 
 # 6. Record the outcome and close the goal.
 goals note "$GOAL" "Conclusion: ..."
-goals move "$GOAL" done
+goals move "$GOAL" achieved
 ```
 
 == Why each step
@@ -93,7 +93,7 @@ data-plane that fills in the per-paper fragments.
   - "Web: Search and Fetch Through Provider APIs"
   - "Files Faculty: Archiving and Citing Artefacts"
   - "Knowledge Fragment Style Guide"
-  - "Goals Goals Workflow"
+  - "Goals Workflow"
   - "When to Use Codex (and When Not To)"
 
 Next stop: [Recipe: Multi-Agent Coordination](wiki:45e1b9bef3ad9836536ab7bce367deb0).

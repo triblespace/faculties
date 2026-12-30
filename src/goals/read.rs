@@ -1,7 +1,6 @@
 //! The Goals board and its priority order, read from any fact source.
 //!
-//! Everything here is a function of facts, a status register and a text
-//! reader. Nothing opens a store, so the hosted tool and a guest faculty
+//! Everything here is a function of facts and a text reader. Nothing opens a store, so the hosted tool and a guest faculty
 //! loaded at runtime can compile this one file. Keep it that way: its only
 //! crate-internal import is the schema in `schemas/compass.rs`.
 
@@ -18,8 +17,9 @@ use triblespace::macros::{find, pattern};
 use triblespace::prelude::*;
 
 use crate::schemas::compass::{
-    board, interval_key, latest_status_event, text_handle, IntervalValue, TextHandle,
-    DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_STATUS_ID,
+    board, interval_key, text_handle, IntervalValue, TextHandle,
+    KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KNOWN_STATUSES, LANES,
+    LEGACY_STATUSES,
 };
 
 pub fn goal_ids<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
@@ -419,6 +419,172 @@ pub(crate) fn validate_label(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The note tag that records a blocker on the goal whose step waits. The
+/// goal keeps its lane; the blocker stands until a note supersedes it, so
+/// clearing it is an ordinary note event that the activity clock sees.
+pub const BLOCKED_TAG: &str = "blocked";
+
+/// The lane a status word reads as: a lane names itself, a legacy word its
+/// lane. Legacy `blocked` and words outside both lists have none.
+pub fn lane_of_word(word: &str) -> Option<&'static str> {
+    LANES.iter().copied().find(|lane| *lane == word).or_else(|| {
+        LEGACY_STATUSES
+            .iter()
+            .find(|(legacy, _)| *legacy == word)
+            .and_then(|(_, lane)| *lane)
+    })
+}
+
+/// [`lane_of_word`] for a stored status handle, compared without reading its
+/// text. A goal with no status event yet reads as `curious`.
+pub fn lane_of(status: Option<TextHandle>) -> Option<&'static str> {
+    let Some(status) = status else {
+        return Some("curious");
+    };
+    KNOWN_HANDLES
+        .iter()
+        .find(|(handle, _)| *handle == status)
+        .and_then(|(_, word)| lane_of_word(word))
+}
+
+/// [`KNOWN_STATUSES`] with their handles, hashed once.
+static KNOWN_HANDLES: std::sync::LazyLock<Vec<(TextHandle, &'static str)>> =
+    std::sync::LazyLock::new(|| KNOWN_STATUSES.map(|word| (text_handle(word), word)).to_vec());
+
+/// The heading a status word is shown under: its lane, legacy `blocked`
+/// marked as such, and any other word as written.
+pub fn status_column(word: &str) -> String {
+    match lane_of_word(word) {
+        Some(lane) => lane.to_owned(),
+        None if word == "blocked" => "blocked (legacy status)".to_owned(),
+        None => word.to_owned(),
+    }
+}
+
+/// A status word as a reading states it: a lane as itself, a legacy word as
+/// its lane with the word that was recorded.
+pub fn status_label(word: &str) -> String {
+    match lane_of_word(word) {
+        Some(lane) if lane != word => format!("{lane} (recorded as {word})"),
+        _ => status_column(word),
+    }
+}
+
+/// The heading of a goal whose status has several heads.
+pub const CONCURRENT_COLUMN: &str = "concurrent statuses";
+
+/// Lanes a goal is done with: the board hides it unless asked for all, when
+/// every head is achieved or abandoned. No head is not settled.
+pub fn is_settled(heads: &[TextHandle]) -> bool {
+    !heads.is_empty()
+        && heads
+            .iter()
+            .all(|head| matches!(lane_of(Some(*head)), Some("achieved" | "abandoned")))
+}
+
+/// Statuses that keep a goal in the priority game's pool: any head
+/// `curious`, `committed` or `maintenance` (their legacy words included) or
+/// legacy `blocked`, or no head yet. Custom words stay out, as before the
+/// lanes.
+pub fn is_open(heads: &[TextHandle]) -> bool {
+    heads.is_empty()
+        || heads.iter().any(|head| {
+            matches!(lane_of(Some(*head)), Some("curious" | "committed" | "maintenance"))
+                || known_word(Some(*head)) == Some("blocked")
+        })
+}
+
+/// Whether any head reads in `lane`; no head reads as curious.
+pub fn in_lane(heads: &[TextHandle], lane: &str) -> bool {
+    if heads.is_empty() {
+        return lane_of(None) == Some(lane);
+    }
+    heads.iter().any(|head| lane_of(Some(*head)) == Some(lane))
+}
+
+/// The known word a status handle names, if any, without reading its text.
+fn known_word(status: Option<TextHandle>) -> Option<&'static str> {
+    let status = status?;
+    KNOWN_HANDLES
+        .iter()
+        .find(|(handle, _)| *handle == status)
+        .map(|(_, word)| *word)
+}
+
+/// Whether a goal's status heads select it for `filter` (words from
+/// [`board_statuses`]). A lane word, or a legacy word for one, selects a goal
+/// with any head in that lane, legacy records included. `blocked` selects
+/// goals with a standing blocker note and goals with a head left in the
+/// legacy status. Any other word selects a goal with a head of exactly that
+/// word.
+pub fn status_selected(filter: &[String], heads: &[TextHandle], blocked: bool) -> bool {
+    filter.iter().any(|word| match lane_of_word(word) {
+        Some(lane) => in_lane(heads, lane),
+        None if word == "blocked" => {
+            blocked || heads.iter().any(|head| known_word(Some(*head)) == Some("blocked"))
+        }
+        None => heads.contains(&text_handle(word)),
+    })
+}
+
+/// The column a goal's heads put it under: its lane or word for one head,
+/// [`CONCURRENT_COLUMN`] for several, curious for none.
+pub fn heads_column(words: &[String]) -> String {
+    match words {
+        [] => "curious".to_owned(),
+        [word] => status_column(word),
+        _ => CONCURRENT_COLUMN.to_owned(),
+    }
+}
+
+/// A goal's heads as a reading states them: one as [`status_label`],
+/// several joined by ` | ` with their lanes, none as curious.
+pub fn heads_label(words: &[String]) -> String {
+    match words {
+        [] => "curious".to_owned(),
+        [word] => status_label(word),
+        _ => words
+            .iter()
+            .map(|word| status_label(word))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
+}
+
+/// The status a writer records when moving a goal whose heads it saw are
+/// `current` to `value`.
+///
+/// Legacy words are refused with the lane to use instead, so new facts
+/// speak the lanes. A blocker is a note, not a status. A committed goal
+/// does not go back to curious: it stays
+/// committed while its work pauses, or is achieved, maintained or
+/// abandoned. Every other move is allowed, custom words included. Readers
+/// still read whatever a merge brings, this rule included.
+pub fn checked_status(current: &[TextHandle], value: &str) -> Result<String> {
+    let status = value.trim().to_lowercase();
+    validate_label("status", &status)?;
+    if status.is_empty() {
+        bail!("status must not be empty; the lanes are {}", LANES.join(", "));
+    }
+    match LEGACY_STATUSES.iter().find(|(legacy, _)| *legacy == status) {
+        Some((_, Some(lane))) => bail!("status `{status}` is now `{lane}`; the lanes are {}", LANES.join(", ")),
+        Some((_, None)) => bail!(
+            "`blocked` is not a status any more: the goal keeps its lane, and a note tagged `{BLOCKED_TAG}` records the blocker until a later note supersedes it"
+        ),
+        None => {}
+    }
+    // Judged against every head the writer saw: one committed head is
+    // enough, so a move cannot pass through a fork back to curious.
+    if status == "curious"
+        && current
+            .iter()
+            .any(|head| lane_of(Some(*head)) == Some("committed"))
+    {
+        bail!("a committed goal does not go back to curious; it stays committed while work pauses, or moves to achieved, maintenance or abandoned");
+    }
+    Ok(status)
+}
+
 /// All goal IDs.
 pub(crate) fn all_goal_ids<P: TriblePattern>(space: &P) -> Vec<Id> {
     find!(id: Id, pattern!(space, [{ ?id @ metadata::tag: &KIND_GOAL_ID }])).collect()
@@ -501,22 +667,19 @@ pub(crate) fn task_created_at<P: TriblePattern>(space: &P, task_id: Id) -> Optio
         .map(|(_, at)| at)
 }
 
-pub(crate) fn render_board<'a, P, R>(
+pub(crate) fn render_board<P>(
     reader: &impl BlobStoreGet,
-    space: &'a P,
-    status_register: R,
+    space: &P,
     status_filter: &[String],
     tag_filter: &[String],
     show_done: bool,
 ) -> Result<String>
 where
     P: TriblePattern,
-    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
     Ok(read_board(
         reader,
         space,
-        status_register,
         status_filter,
         tag_filter,
         show_done,
@@ -537,17 +700,15 @@ fn read_word_cached(
     Ok(decoded)
 }
 
-fn render_board_with_priorities<'a, P, R>(
+fn render_board_with_priorities<P>(
     reader: &impl BlobStoreGet,
-    space: &'a P,
-    status_register: R,
+    space: &P,
     status_filter: &[String],
     tag_filter: &[String],
     show_done: bool,
 ) -> Result<Board>
 where
     P: TriblePattern,
-    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
     let goal_ids = goal_ids(space);
     let prio_reading = priority_reading(space);
@@ -574,41 +735,11 @@ where
         ));
     }
 
-    let todo_handle = text_handle("todo");
-    let done_handle = text_handle("done");
-    let status_filter_handles: Vec<TextHandle> =
-        status_filter.iter().map(|s| text_handle(s)).collect();
+    let blocked = blocked_goals(space);
     let tag_filter_handles: Vec<TextHandle> = tag_filter.iter().map(|t| text_handle(t)).collect();
 
-    // One bulk query for every goal's current status event (exact same
-    // `(decoded_lower, status.raw)` tie-break as `latest_status_event`).
-    let mut latest_by_goal: HashMap<Id, ((Option<i128>, [u8; 32]), TextHandle, IntervalValue)> =
-        HashMap::new();
-    for (goal, _event, status, at) in find!(
-        (goal: Id, _event: Id, status: TextHandle, at: IntervalValue),
-        and!(
-            pattern!(space, [{ ?_event @
-                metadata::tag: &KIND_STATUS_ID,
-                board::status_of: ?goal,
-                board::status: ?status,
-                metadata::created_at: ?at,
-            }]),
-            status_register.has(_event),
-        )
-    ) {
-        let decoded: Option<(i128, i128)> = at.try_from_inline().ok();
-        let key = (decoded.map(|(lower, _)| lower), status.raw);
-        match latest_by_goal.entry(goal) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((key, status, at));
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if key >= entry.get().0 {
-                    entry.insert((key, status, at));
-                }
-            }
-        }
-    }
+    // One bulk read of every goal's status heads.
+    let heads_by_goal = crate::schemas::compass::all_status_heads(space);
 
     // One bulk query for all goal tags; filter by content handle before any blob fetch.
     let mut tag_handles_by_goal: HashMap<Id, BTreeSet<TextHandle>> = HashMap::new();
@@ -621,16 +752,21 @@ where
         }
     }
 
-    let mut active_goals: Vec<(Id, TextHandle, Option<IntervalValue>)> = Vec::new();
+    let mut active_goals: Vec<(Id, Vec<TextHandle>, Option<IntervalValue>)> = Vec::new();
     let mut active_set: HashSet<Id> = HashSet::new();
     for &task_id in &goal_ids {
-        let latest = latest_by_goal.get(&task_id).copied();
-        let status_handle = latest.map(|(_, status, _)| status).unwrap_or(todo_handle);
-        if status_filter_handles.is_empty() {
-            if !show_done && status_handle == done_handle {
+        let heads = heads_by_goal.get(&task_id).map(Vec::as_slice).unwrap_or(&[]);
+        let words: Vec<TextHandle> = heads.iter().map(|(_, status, _)| *status).collect();
+        // Sorted by the newest head's time, a fork by its latest head.
+        let latest_at = heads
+            .iter()
+            .map(|(_, _, at)| *at)
+            .max_by_key(|at| (interval_key(*at), at.raw));
+        if status_filter.is_empty() {
+            if !show_done && is_settled(&words) {
                 continue;
             }
-        } else if !status_filter_handles.contains(&status_handle) {
+        } else if !status_selected(status_filter, &words, blocked.contains(&task_id)) {
             continue;
         }
         if !tag_filter_handles.is_empty() {
@@ -645,7 +781,7 @@ where
             }
         }
         active_set.insert(task_id);
-        active_goals.push((task_id, status_handle, latest.map(|(_, _, at)| at)));
+        active_goals.push((task_id, words, latest_at));
     }
 
     if active_goals.is_empty() {
@@ -707,7 +843,7 @@ where
     }
 
     let mut word_cache: HashMap<TextHandle, String> = HashMap::new();
-    for w in DEFAULT_STATUSES {
+    for w in KNOWN_STATUSES {
         word_cache.insert(text_handle(w), w.to_owned());
     }
     for w in status_filter {
@@ -718,8 +854,13 @@ where
     }
 
     let mut columns: HashMap<String, Vec<TaskRow>> = HashMap::new();
-    for (task_id, status_handle, status_at) in active_goals {
-        let status = read_word_cached(reader, &mut word_cache, status_handle)?;
+    for (task_id, status_handles, status_at) in active_goals {
+        let words: Vec<String> = status_handles
+            .iter()
+            .map(|&handle| read_word_cached(reader, &mut word_cache, handle))
+            .collect::<Result<_>>()?;
+        let status = heads_column(&words);
+        let concurrent = (words.len() > 1).then(|| heads_label(&words));
         let mut tags: Vec<String> = match tag_handles_by_goal.get(&task_id) {
             Some(handles) => handles
                 .iter()
@@ -759,18 +900,23 @@ where
             sort_key,
             note_count: notes,
             parents,
+            blocked: blocked.contains(&task_id),
+            concurrent,
         });
     }
 
     let mut ordered_statuses = Vec::new();
-    for status in DEFAULT_STATUSES {
+    for status in LANES
+        .into_iter()
+        .chain(["blocked (legacy status)", CONCURRENT_COLUMN])
+    {
         if columns.contains_key(status) {
             ordered_statuses.push(status.to_string());
         }
     }
     let mut extras: Vec<String> = columns
         .keys()
-        .filter(|s| !DEFAULT_STATUSES.contains(&s.as_str()))
+        .filter(|s| !ordered_statuses.contains(s))
         .cloned()
         .collect();
     extras.sort();
@@ -786,12 +932,17 @@ where
             let indent = "  ".repeat(depth);
             writeln!(
                 output,
-                "{}- [{}] {}{}{}",
+                "{}- [{}] {}{}{}{}{}",
                 indent,
                 row.id_hex,
                 row.title,
+                row.concurrent
+                    .as_ref()
+                    .map(|label| format!(" ({label})"))
+                    .unwrap_or_default(),
                 row.tag_suffix(),
-                row.note_suffix()
+                row.note_suffix(),
+                if row.blocked { " [blocked]" } else { "" },
             )?;
         }
     }
@@ -813,6 +964,10 @@ struct TaskRow {
     /// Every parent the goal names, in id order; it nests under the first
     /// one the board also shows.
     parents: Vec<Id>,
+    /// A note tagged [`BLOCKED_TAG`] stands on the goal.
+    blocked: bool,
+    /// The heads, labelled, when the status has more than one.
+    concurrent: Option<String>,
 }
 
 impl TaskRow {
@@ -923,6 +1078,122 @@ fn order_rows(rows: Vec<TaskRow>, ranks: &BTreeMap<Id, usize>) -> Vec<(TaskRow, 
     ordered
 }
 
+/// Priority layers and the direct relations that touch the selected goals.
+/// `status_filter` holds words [`board_statuses`] returned and selects as
+/// [`status_selected`]; without one, settled goals ([`is_settled`]) are left
+/// out unless `show_done`. Filters select displayed goals, never remove
+/// ordering evidence.
+pub fn read_priority_layers<P>(
+    reader: &impl BlobStoreGet,
+    space: &P,
+    status_filter: &[String],
+    tag_filter: &[String],
+    show_done: bool,
+) -> Result<Board>
+where
+    P: TriblePattern,
+{
+    let goals = all_goal_ids(space);
+    let explicit = active_priority_edges(space);
+    let edges = goal_priority_edges(space);
+    let ranks = priority_ranks(goals.iter().copied(), &edges);
+    let notes = priority_notes(space, goals.iter().copied(), &edges);
+    let blocked = blocked_goals(space);
+    let heads_by_goal = crate::schemas::compass::all_status_heads(space);
+    let heads_of = |goal: &Id| -> Vec<TextHandle> {
+        heads_by_goal
+            .get(goal)
+            .map(|heads| heads.iter().map(|(_, status, _)| *status).collect())
+            .unwrap_or_default()
+    };
+    let mut selected = BTreeSet::new();
+    for &goal in &goals {
+        let status = heads_of(&goal);
+        if status_filter.is_empty() {
+            if !show_done && is_settled(&status) {
+                continue;
+            }
+        } else if !status_selected(status_filter, &status, blocked.contains(&goal)) {
+            continue;
+        }
+        if !tag_filter.is_empty()
+            && !tag_filter
+                .iter()
+                .any(|tag| exists!(pattern!(space, [{ goal @ board::tag: tag.as_str() }])))
+        {
+            continue;
+        }
+        selected.insert(goal);
+    }
+
+    let mut text = String::from(
+        "Priority layers use the full board, including filtered goals; ID order is display only.\n\
+         Within acyclic layers, goals are incomparable; different layers can also be incomparable.\n",
+    );
+    // Only ids and graph ranks are sorted; goal payloads are read at rendering.
+    let mut ordered: Vec<_> = selected.iter().copied().collect();
+    ordered.sort_by_key(|goal| (ranks[goal], *goal));
+    let mut layer = None;
+    for goal in ordered {
+        let rank = ranks[&goal];
+        if layer != Some(rank) {
+            writeln!(text, "\n== LAYER {} ==", rank + 1)?;
+            layer = Some(rank);
+        }
+        let words: Vec<String> = heads_of(&goal)
+            .into_iter()
+            .map(|status| word(reader, status, &KNOWN_STATUSES))
+            .collect::<Result<_>>()?;
+        let status = heads_label(&words);
+        writeln!(
+            text,
+            "- [{goal:x}] {} ({status}{})",
+            task_title(reader, space, goal)?,
+            if blocked.contains(&goal) { ", blocked" } else { "" },
+        )?;
+    }
+    if selected.is_empty() {
+        writeln!(text, "\nNo matching goals.")?;
+    }
+    writeln!(
+        text,
+        "\nDirect relations (higher > lower; * = outside selection):"
+    )?;
+    let mut any = false;
+    for &(higher, lower) in &edges {
+        if !selected.contains(&higher) && !selected.contains(&lower) {
+            continue;
+        }
+        let structural = exists!(pattern!(space, [{
+            higher @ metadata::tag: &KIND_GOAL_ID, board::parent: &lower
+        }, { lower @ metadata::tag: &KIND_GOAL_ID }]));
+        let kind = match (explicit.contains(&(higher, lower)), structural) {
+            (true, true) => "explicit + child-before-parent",
+            (true, false) => "explicit",
+            _ => "child-before-parent",
+        };
+        writeln!(
+            text,
+            "- [{higher:x}]{} > [{lower:x}]{} ({kind})",
+            if selected.contains(&higher) {
+                format!(" {}", task_title(reader, space, higher)?)
+            } else {
+                "*".to_owned()
+            },
+            if selected.contains(&lower) {
+                format!(" {}", task_title(reader, space, lower)?)
+            } else {
+                "*".to_owned()
+            }
+        )?;
+        any = true;
+    }
+    if !any {
+        writeln!(text, "(none touching selected goals)")?;
+    }
+    Ok(Board { text, notes })
+}
+
 /// Status filter words as the board compares them.
 pub fn board_statuses(filter: Vec<String>) -> Result<Vec<String>> {
     let filter: Vec<String> = filter.into_iter().map(normalize_status).collect();
@@ -935,22 +1206,19 @@ pub fn board_statuses(filter: Vec<String>) -> Result<Vec<String>> {
 /// The goals board, with the advisory notes about its priority order.
 ///
 /// `status_filter` holds words [`board_statuses`] returned.
-pub fn read_board<'a, P, R>(
+pub fn read_board<P>(
     reader: &impl BlobStoreGet,
-    space: &'a P,
-    status_register: R,
+    space: &P,
     status_filter: &[String],
     tag_filter: &[String],
     show_done: bool,
 ) -> Result<Board>
 where
     P: TriblePattern,
-    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
     render_board_with_priorities(
         reader,
         space,
-        status_register,
         status_filter,
         tag_filter,
         show_done,
@@ -966,7 +1234,8 @@ pub const UNCLEAR_TAG: &str = "unclear";
 /// It ranks nothing and moves no status.
 pub const RECHECK_TAG: &str = "recheck";
 
-fn unanswered_tagged_goals<P: TriblePattern>(facts: &P, tag: &str) -> BTreeSet<Id> {
+/// Each `(goal, note)` for a note tagged `tag` that no other note supersedes.
+fn unanswered_tagged_notes<P: TriblePattern>(facts: &P, tag: &str) -> BTreeSet<(Id, Id)> {
     let superseded: BTreeSet<Id> = find!(
         (newer: Id, old: Id),
         pattern!(facts, [{ ?newer @
@@ -985,8 +1254,23 @@ fn unanswered_tagged_goals<P: TriblePattern>(facts: &P, tag: &str) -> BTreeSet<I
         }])
     )
     .filter(|(_, note)| !superseded.contains(note))
-    .map(|(goal, _)| goal)
     .collect()
+}
+
+fn unanswered_tagged_goals<P: TriblePattern>(facts: &P, tag: &str) -> BTreeSet<Id> {
+    unanswered_tagged_notes(facts, tag)
+        .into_iter()
+        .map(|(goal, _)| goal)
+        .collect()
+}
+
+/// The notes tagged [`BLOCKED_TAG`] that stand on `goal`, in id order.
+pub fn standing_blockers<P: TriblePattern>(facts: &P, goal: Id) -> Vec<Id> {
+    unanswered_tagged_notes(facts, BLOCKED_TAG)
+        .into_iter()
+        .filter(|(of, _)| *of == goal)
+        .map(|(_, note)| note)
+        .collect()
 }
 
 /// Goals with an unanswered unclear note: a note tagged [`UNCLEAR_TAG`] that
@@ -1010,18 +1294,25 @@ pub fn recheck_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
     unanswered_tagged_goals(facts, RECHECK_TAG)
 }
 
-/// The priority game's pool: open goals (`todo`, `doing`, `blocked`, or no
-/// status yet) with a title, except those awaiting explanation or review.
+/// Goals with a standing blocker: a note tagged [`BLOCKED_TAG`] that no
+/// other note supersedes. The goal keeps its lane. Clearing the last blocker
+/// is the superseding note, itself an event on the goal.
+pub fn blocked_goals<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
+    unanswered_tagged_goals(facts, BLOCKED_TAG)
+}
+
+/// The priority game's pool: open goals ([`is_open`]: curious, committed,
+/// maintenance, their legacy words, legacy blocked, or no status yet) with a
+/// title, except those awaiting explanation or review. A blocker note does
+/// not take a goal out of the pool.
 /// Status handles are compared as the board does, without loading every
 /// goal's status text or title.
-pub fn playable_goals<'a, P, R>(facts: &'a P, register: R) -> BTreeSet<Id>
+pub fn playable_goals<P>(facts: &P) -> BTreeSet<Id>
 where
     P: TriblePattern,
-    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
     let unclear = unclear_goals(facts);
     let recheck = recheck_goals(facts);
-    let open = ["todo", "doing", "blocked"].map(text_handle);
     find!(goal: Id, pattern!(facts, [{ ?goal @
         metadata::tag: &KIND_GOAL_ID,
         board::title: _?title,
@@ -1029,8 +1320,12 @@ where
     .filter(|&goal| {
         !unclear.contains(&goal)
             && !recheck.contains(&goal)
-            && latest_status_event(facts, register, goal)
-                .is_none_or(|(_, status, _)| open.contains(&status))
+            && is_open(
+                &crate::schemas::compass::status_heads(facts, goal)
+                    .into_iter()
+                    .map(|(_, status, _)| status)
+                    .collect::<Vec<_>>(),
+            )
     })
     .collect()
 }
@@ -1146,26 +1441,25 @@ pub fn priority_pair_skips(skip: &[[String; 2]]) -> Result<HashSet<(Id, Id)>> {
 /// `goals_priority_pair`'s answer: the two goals [`choose_pair`] offers from
 /// [`playable_goals`] for `seed`, one `[id] (status) title` line each, or the
 /// number of playable goals when no unskipped incomparable pair is left.
-pub fn priority_pair<'a, P, R>(
+pub fn priority_pair<P>(
     reader: &impl BlobStoreGet,
-    facts: &'a P,
-    register: R,
+    facts: &P,
     seed: u64,
     seen: &HashSet<(Id, Id)>,
 ) -> Result<String>
 where
     P: TriblePattern,
-    R: ContainsConstraint<'a, inlineencodings::GenId, Constraint: Send + Sync + 'a> + Copy,
 {
-    let open = playable_goals(facts, register);
+    let open = playable_goals(facts);
     let mut rng = seed;
     let mut text = String::new();
     if let Some((a, b)) = choose_pair(facts, &open, seen, &mut rng) {
         for goal in [a, b] {
-            let status = latest_status_event(facts, register, goal)
-                .map(|(_, status, _)| word(reader, status, &DEFAULT_STATUSES))
-                .transpose()?
-                .unwrap_or_else(|| "todo".to_owned());
+            let words: Vec<String> = crate::schemas::compass::status_heads(facts, goal)
+                .into_iter()
+                .map(|(_, status, _)| word(reader, status, &KNOWN_STATUSES))
+                .collect::<Result<_>>()?;
+            let status = heads_label(&words);
             writeln!(
                 text,
                 "[{goal:x}] ({status}) {}",

@@ -167,12 +167,12 @@ fn one_session_writes_and_reads_all_three_faculties() {
         &mut server,
         "goals_move",
         json!({
-            "id": goal, "status": "doing", "persona": "alice"
+            "id": goal, "status": "committed", "persona": "alice"
         }),
     );
     let shown = text(&call(&mut server, "goals_show", json!({"id": goal})));
     assert!(shown.contains(literal), "{shown}");
-    assert!(shown.contains("doing"), "{shown}");
+    assert!(shown.contains("Status: committed"), "{shown}");
 
     let sent = id(&call(
         &mut server,

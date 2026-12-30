@@ -64,10 +64,6 @@ impl TestPile {
                 drop(pile.maintain_attached(succinct, &signer).await.unwrap());
                 drop(pile.maintain_attached(rank9, &signer).await.unwrap());
             }
-            let status =
-                faculties::goals::status_register_collection(&mut pile, signer.verifying_key())
-                    .unwrap();
-            drop(pile.maintain_attached(status, &signer).await.unwrap());
 
             let policy = faculties::collection_names::private_policy(signer.verifying_key());
             let receipts = pile

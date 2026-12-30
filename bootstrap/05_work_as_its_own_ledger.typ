@@ -18,8 +18,8 @@ step? If separate, redesign until it's not.
 
   - `knowledge create` *is* the writing. The fragment is durable
     the moment it's saved.
-  - `goals move <id> doing` *is* the claim. No separate
-    "log that I started this".
+  - `goals move <id> committed` *is* the commitment. No separate
+    "log that I took this on".
   - `files add <path>` *is* the archive step. The handle is
     the citation.
   - Signed collection COMMITs *are* the publication history. Domain facts

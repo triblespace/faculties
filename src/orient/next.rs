@@ -2057,9 +2057,10 @@ mod tests {
         assert_eq!(timeout.kind(), NextKind::Timeout);
         second.acknowledge(timeout).unwrap();
         assert!(second.is_settled());
-        // Cancelled at a named step: two registrations of the opening. The
-        // observer does no maintenance any more, so there is no such step.
-        for (label, step) in [("Discord", "register Rank9"), ("Goals status", "register")] {
+        // Cancelled at a named step: two registrations of the opening, the
+        // second its last source. The observer does no maintenance any more,
+        // so there is no such step.
+        for (label, step) in [("Discord", "register Rank9"), ("Relations", "register Rank9")] {
             let (hook, ready, release) =
                 crate::storage::registration_test::Rendezvous::at(label, step);
             let mut call = configured(20);

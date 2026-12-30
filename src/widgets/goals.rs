@@ -1,8 +1,9 @@
 //! Read-only goals board for GORBIE.
 //!
 //! Renders goals from a triblespace pile's `goals` branch grouped into
-//! kanban columns by their latest status (default: todo / doing / blocked /
-//! done). The widget holds only UI + cached-query state; the host is
+//! columns by the lane of their latest status (curious / committed /
+//! achieved / maintenance / abandoned; old words read in their lane, an old
+//! `blocked` status keeps its own column, custom words follow). The widget holds only UI + cached-query state; the host is
 //! responsible for loading the goals dataset and passing its immutable
 //! [`DatasetView`](crate::widgets::DatasetView) at render time.
 //!
@@ -35,7 +36,7 @@ use GORBIE::themes::colorhash;
 use GORBIE::widgets::ChoiceToggle;
 
 use crate::schemas::compass::{
-    board as goals, interval_key, latest_status_event, DEFAULT_STATUSES, KIND_GOAL_ID,
+    board as goals, interval_key, KIND_GOAL_ID, LANES,
     KIND_NOTE_ID,
 };
 use crate::storage::FactArchive;
@@ -73,17 +74,20 @@ fn format_age(now_key: Option<i128>, maybe_key: Option<i128>) -> String {
 
 // ── Color palette (RAL-inspired, matches playground diagnostics) ────
 
-fn color_todo() -> egui::Color32 {
+fn color_curious() -> egui::Color32 {
     egui::Color32::from_rgb(0x57, 0xa6, 0x39) // RAL 6018
 }
-fn color_doing() -> egui::Color32 {
+fn color_committed() -> egui::Color32 {
     egui::Color32::from_rgb(0xf7, 0xba, 0x0b) // RAL 1003
 }
 fn color_blocked() -> egui::Color32 {
     egui::Color32::from_rgb(0xcc, 0x0a, 0x17) // RAL 3020
 }
-fn color_done() -> egui::Color32 {
+fn color_achieved() -> egui::Color32 {
     egui::Color32::from_rgb(0x15, 0x4e, 0xa1) // RAL 5005
+}
+fn color_maintenance() -> egui::Color32 {
+    egui::Color32::from_rgb(0x00, 0x83, 0x51) // RAL 6032
 }
 // Theme-adaptive neutrals. The default status colors are legible on both
 // light and dark backgrounds, but the
@@ -128,10 +132,11 @@ fn paper_frame(ui: &egui::Ui, shadow_offset: i8) -> egui::Frame {
 
 fn status_color(status: &str) -> egui::Color32 {
     match status {
-        "todo" => color_todo(),
-        "doing" => color_doing(),
-        "blocked" => color_blocked(),
-        "done" => color_done(),
+        "curious" => color_curious(),
+        "committed" => color_committed(),
+        "blocked (legacy status)" => color_blocked(),
+        "achieved" => color_achieved(),
+        "maintenance" => color_maintenance(),
         // Mid-grey fallback — legible on both light and dark panels
         // without needing a `&Ui` argument.
         _ => egui::Color32::from_rgb(0x80, 0x80, 0x80),
@@ -352,7 +357,7 @@ fn produce_items(
 
     match axis {
         SortAxis::Status => {
-            // Cluster by status — DEFAULT_STATUSES first, extras
+            // Cluster by lane, then legacy blocked, then extras
             // alphabetical. Within each lane keep the global sort_at
             // order, then run the parent forest so children sit under
             // visible parents.
@@ -360,10 +365,14 @@ fn produce_items(
             for (id, status, sort_at) in sorted {
                 by_status.entry(status).or_default().push((id, sort_at));
             }
-            let mut columns: Vec<String> = DEFAULT_STATUSES.iter().map(|s| s.to_string()).collect();
+            let mut columns: Vec<String> = LANES
+                .into_iter()
+                .chain(["blocked (legacy status)", crate::goals::read::CONCURRENT_COLUMN])
+                .map(str::to_owned)
+                .collect();
             let mut extras: Vec<String> = by_status
                 .keys()
-                .filter(|s| !DEFAULT_STATUSES.contains(&s.as_str()))
+                .filter(|s| !columns.contains(s))
                 .cloned()
                 .collect();
             extras.sort();
@@ -401,7 +410,7 @@ fn produce_items(
                     let status = id_status
                         .get(&id)
                         .cloned()
-                        .unwrap_or_else(|| "todo".to_string());
+                        .unwrap_or_else(|| "curious".to_string());
                     RenderItem { id, status, depth }
                 })
                 .collect()
@@ -481,9 +490,7 @@ impl GoalsBoard {
             // source cover; equal timestamps resolve by event id without doing
             // the identity/order joins again here.
             let space = dataset.facts;
-            let status_register = dataset
-                .lww_register(goals::status_of.id(), metadata::created_at.id())
-                .expect("Goals datasets carry their maintained status register");
+            let heads = crate::schemas::compass::all_status_heads(space);
             let mut goals: Vec<(Id, String, i128)> = Vec::new();
             for (gid, _t, created) in find!(
                 (gid: Id, _t: TextHandle, created: (i128, i128)),
@@ -494,19 +501,30 @@ impl GoalsBoard {
                     metadata::created_at: ?created,
                 }])
             ) {
-                let (status, sort_at) = latest_status_event(space, status_register, gid)
-                    .and_then(|(_, status, at)| {
-                        let status = dataset.reader.get::<View<str>, UTF8String>(status).ok()?;
-                        // A status time that does not decode still says the
-                        // status; only its sort position falls back to creation.
-                        Some((status.to_string(), interval_key(at).unwrap_or(created.0)))
+                let goal_heads = heads.get(&gid).map(Vec::as_slice).unwrap_or(&[]);
+                // A word that cannot be read here is left out of the column.
+                let words: Vec<String> = goal_heads
+                    .iter()
+                    .filter_map(|(_, status, _)| {
+                        let status = dataset.reader.get::<View<str>, UTF8String>(*status).ok()?;
+                        Some(status.to_lowercase())
                     })
-                    .unwrap_or_else(|| ("todo".to_string(), created.0));
+                    .collect();
+                // A status time that does not decode still says the status;
+                // only its sort position falls back to creation.
+                let sort_at = goal_heads
+                    .iter()
+                    .filter_map(|(_, _, at)| interval_key(*at))
+                    .max()
+                    .unwrap_or(created.0);
+                let status = crate::goals::read::heads_column(&words);
                 goals.push((gid, status, sort_at));
             }
             // Goal-level edges from the current priority snapshots; a cycle two
             // writers asserted is drawn as such.
             let active_priority_edges = crate::goals::active_priority_edges(space);
+            // Goals a standing note tagged `blocked` waits on; they keep their lane.
+            let blocked_goals = crate::goals::read::blocked_goals(space);
 
             // Per-status counts for the section header chips.
             let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -671,6 +689,7 @@ impl GoalsBoard {
                             &active_priority_edges,
                             &mut card_rects,
                             &needle,
+                            blocked_goals.contains(&id),
                         );
                         if let Some(info) = match_info {
                             if info.should_scroll_to {
@@ -725,6 +744,8 @@ fn render_goal_card(
     card_rects: &mut HashMap<Id, egui::Rect>,
     // Lowercased search needle ("" = no search).
     search_needle: &str,
+    // A standing blocker note is on the goal.
+    blocked: bool,
 ) {
     const DEP_LINE_STEP: f32 = 6.0;
     const DEP_LINE_BASE: f32 = 8.0;
@@ -784,6 +805,14 @@ fn render_goal_card(
                     }
                 }
 
+                if blocked {
+                    ui.label(
+                        egui::RichText::new("BLOCKED")
+                            .monospace()
+                            .small()
+                            .color(color_blocked()),
+                    );
+                }
                 if let Some(title) = goal_title(space, dataset, goal_id) {
                     let base = egui::TextFormat {
                         font_id: egui::TextStyle::Monospace.resolve(ui.style()),

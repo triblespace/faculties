@@ -17,7 +17,7 @@ reconciled explicitly.
   + `knowledge list --tag bootstrap` — see all the onboarding
     fragments (this one + the foundation + per-faculty fragments).
   + `goals list` — see active goals.
-  + `goals list todo` (filter to a tag with `--tag bootstrap`
+  + `goals list curious` (filter to a tag with `--tag bootstrap`
     if there are non-onboarding goals mixed in) — see your
     bootstrap tasks.
   + If this is a collaborating agent window, set `PERSONA` to your own
@@ -55,8 +55,8 @@ can't.
 
 == Step 4: pick up real work (15 min)
 
-  + `goals list doing` — anything in flight you should
-    take over?
+  + `goals list committed` — any commitment whose next step
+    nobody has picked up?
   + If nothing's in flight, ask the user (look up their handle
     via `relations list` if you don't already know it) what
     they need next.
@@ -82,7 +82,7 @@ fragments by id and title. The set covers two shapes:
   - [Authoring a Faculty](wiki:864c45bed65311b27b1cafe268b6ed2d) — minting schema ids,
     adding a binary, and landing a new faculty
   - [Knowledge Fragment Style Guide](wiki:82129c70b693f7e2d781d78ac5efbb86) — typst, atomic, cross-linked
-  - [Goals Goals Workflow](wiki:7cdd48c272ff344628fe74f4c07783e4) — todo / doing / blocked / done
+  - [Goals Workflow](wiki:7cdd48c272ff344628fe74f4c07783e4) — curious / committed / achieved / maintenance / abandoned
   - [Work As Its Own Ledger](wiki:996e648886cccb61d1afd48296b0a0cb) — the principle behind faculties
   - [Tool Selection: Faculties First](wiki:f4aff48fff04f313552f5b32244f9873) — quick-lookup table for
     "which tool here?"

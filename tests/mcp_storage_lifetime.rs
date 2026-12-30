@@ -195,7 +195,7 @@ fn catalog_retains_one_open_pile_across_tools_adapters_and_protocol_sessions() {
         call(
             &mut second,
             "goals_move",
-            json!({"id": goal, "status": "doing", "persona": "alice"}),
+            json!({"id": goal, "status": "committed", "persona": "alice"}),
         );
         let overview = text(&call(
             &mut second,
@@ -217,7 +217,7 @@ fn catalog_retains_one_open_pile_across_tools_adapters_and_protocol_sessions() {
         .unwrap()
         .text;
     assert!(persisted.contains("shared-pile-record"), "{persisted}");
-    assert!(persisted.contains("doing"), "{persisted}");
+    assert!(persisted.contains("Status: committed"), "{persisted}");
 }
 
 #[test]

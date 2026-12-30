@@ -14,7 +14,6 @@ use faculties::widgets::storage::WorkspaceObservation;
 use faculties::widgets::WidgetContext;
 use faculties::{clock, goals, message, relations, schemas, spawn};
 use hifitime::Epoch;
-use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::observed_store::DependencyTracker;
 use triblespace::core::collection::{
     AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
@@ -36,26 +35,6 @@ fn upkeep(
         pile, collection, signer,
     ))
     .unwrap();
-}
-
-/// The Goals writer's upkeep: seed the status register first (the
-/// coordinates `goals::status_register_for_source` attaches), then the views.
-fn goals_upkeep(
-    pile: &mut Pile,
-    collection: Collection<blobencodings::SimpleArchive>,
-    signer: &SigningKey,
-) {
-    let status = pile
-        .attach(
-            collection,
-            register_coordinates(
-                schemas::compass::board::status_of.id(),
-                metadata::created_at.id(),
-            ),
-        )
-        .unwrap();
-    pollster::block_on(faculties::storage::seed_attached(pile, status, signer)).unwrap();
-    upkeep(pile, collection, signer);
 }
 
 /// A prepared opening input larger than a page, Agy's 933,083 bytes.
@@ -128,7 +107,7 @@ impl Fixture {
             time(0),
         )
         .unwrap();
-        observations += goals::status_fragment(task, "doing", Some(rowan), time(1)).unwrap();
+        observations += goals::status_fragment(task, "committed", &[], Some(rowan), time(1)).unwrap();
         let (mut request, ask) = goals::goal_fragment(
             "Confirm the studio date",
             vec!["Iris".into(), "ask-jp".into()],
@@ -136,7 +115,7 @@ impl Fixture {
             time(2),
         )
         .unwrap();
-        request += goals::status_fragment(ask, "blocked", Some(iris), time(3)).unwrap();
+        request += goals::status_fragment(ask, "curious", &[], Some(iris), time(3)).unwrap();
         observations += goals::note_fragment(
             task,
             "Listening to track two",
@@ -160,7 +139,7 @@ impl Fixture {
         .unwrap()
         .0;
         pile.commit(goals, &signer, observations + request).unwrap();
-        goals_upkeep(&mut pile, goals, &signer);
+        upkeep(&mut pile, goals, &signer);
 
         let mut workers = Fragment::empty();
         let mut mail = Fragment::empty();

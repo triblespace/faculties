@@ -222,7 +222,7 @@ enum Command {
     },
     /// Every zooid, one line each.
     List,
-    /// Live state of the colony: each active parent persona's doing goals,
+    /// Live state of the colony: each active parent persona's committed goals,
     /// running zooids, open ask-jp goals, and when it was last seen. Pass
     /// `--all` to include finished runs with unread reports, ended-run tallies,
     /// ended helper-spawner zooids, and finished unparented runs. Read from

@@ -151,7 +151,7 @@ fn single_keyed_collection_shared_by_project_faculties_stays_isolated() {
         .add(
             "Ship single-collection workspace",
             GoalAddOptions {
-                status: "doing",
+                status: "committed",
                 persona: Some("alice"),
                 ..GoalAddOptions::default()
             },

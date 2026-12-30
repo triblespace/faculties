@@ -84,7 +84,7 @@ trible pile create ./self.pile
 trible pile signing-key init ./self.pile
 export PILE=./self.pile
 
-goals add "ship the demo" --status doing
+goals add "ship the demo" --status committed
 knowledge create "Hello" "First *typst* fragment."
 viewer               # picks up PILE from the environment
 ```
@@ -389,6 +389,77 @@ Use `tags: ["recheck"]` when a goal may no longer apply. The picker leaves
 that goal out until an answer supersedes each outstanding request. Pass
 the request's note ID in the answer's `supersedes` array. Neither tag
 changes the goal's status or priority.
+
+#### Goal lanes and blockers
+
+A goal's status is its lane, a stance toward the goal:
+
+- `curious`: worth wondering about; not yet promised.
+- `committed`: we mean to carry it through. It stays committed while work
+  pauses, so it is not a claim that someone is working on it now. A
+  committed goal does not go back to `curious`; it moves on to one of the
+  three below.
+- `achieved`, `maintenance` (kept up over time) and `abandoned`.
+
+The board hides `achieved` and `abandoned` unless `all` is set or a status
+is asked for. Goals recorded with the words used before the lanes read in
+their lane, and keep that word in their history: `todo` as `curious`,
+`doing` as `committed`, `done` as `achieved`, `cancelled` as `abandoned`.
+Nothing is rewritten. A goal left in the old `blocked` status keeps its own
+column until someone moves it. Writers refuse the old words and name the
+lane instead. Other words are still allowed and get their own columns.
+
+A blocker is a note, not a status. Add a `goals_note` with
+`tags: ["blocked"]` on the goal whose step waits. The goal keeps its lane
+and shows `[blocked]` until a later note supersedes every blocker note on
+it. The status filter `blocked` lists goals with a standing blocker and
+goals in the old status.
+
+The idle rule asks about committed goals whose subtree has been quiet for
+its interval, once per last event. A goal with a standing blocker waits.
+Clearing its last blocker is a new event, so after another quiet interval
+it is asked about once more.
+
+#### Status history is a DAG
+
+Each status move names the status events it saw for that goal
+(`metadata::supersedes`, part of the event's identity). The current status
+is every head: an event no later status event of the same goal supersedes.
+Two writers who saw the same head make two heads, and readers show both, as
+`concurrent statuses` with each head's lane (`committed | curious`). Nothing
+picks a winner by time. A move from a fork supersedes every head it saw.
+Filters, the priority pool and the idle rule count a forked goal if any head
+qualifies, so a fork is noticed rather than hidden. The lane rule is checked
+against every head the writer saw: one committed head refuses `curious`.
+
+#### Upgrading a pile written before the DAG
+
+Status events written before the DAG name no predecessor, so to an upgraded
+reader every old status event of a goal is a head. An old `doing` followed by
+`done` then reads as a fork with a committed head, and the idle rule can ask
+about it. Link the old history once, before anything acts on the board:
+
+1. Stop writers that still run the old Goals code (old moves add new
+   unlinked heads).
+2. Start the upgraded owner without placement, so no rule starts a zooid.
+3. Call `config_link_legacy_goal_status` with the current `observation` from
+   `config_inspect` and the exact `workspace` revision. It previews by
+   default and writes nothing; it refuses if the stored Goals index does not
+   cover the collection yet.
+4. Read `unorderable`. Those goals are left untouched and keep their heads.
+   An ordinary move resolves the current heads, since it supersedes every
+   head it saw, but it does not repair the ambiguous old facts: the goal is
+   still listed as unorderable on every later run. Inspect those goals with
+   their owner separately.
+5. Apply once (`apply: true`), then preview again and confirm `links: 0` and
+   the same `unorderable` list as before.
+6. Let sync carry the links to the other hosts, check a board there, and
+   only then enable placement.
+
+Per goal the migration orders the old events the way the old last-write-wins
+register did (raw `created_at` bytes, then event id), links each to the one
+before it, and checks that the only remaining legacy head is the old winner.
+It never links events written by the DAG, so a later fork stays a fork.
 
 #### Literal values and transport-specific UX
 
@@ -816,7 +887,7 @@ bootstrap import
 
 # Verify:
 knowledge list --tag bootstrap          # 21 fragments
-goals list                       # 7 hands-on goals in TODO
+goals list                       # 7 hands-on goals in CURIOUS
 ```
 
 The logical seed is built deterministically from the checked-in
@@ -859,7 +930,7 @@ they give agents a history they can actually trust and share.
 
 The design principle: **work is its own ledger**. Provenance and versioning
 should be a side effect of using the tool, not a separate obligation. When
-you move a goal to `doing`, you're not filing a status report — you're
+you move a goal to `committed`, you're not filing a status report — you're
 telling the tool what to show you next, and the history falls out naturally.
 
 ## The faculties

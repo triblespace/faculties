@@ -17,11 +17,13 @@ open and delivers successive reports to one callback, without per-turn hooks.
   - recent local messages
   - unread Mail
   - due Habits and Habit states needing attention
-  - goals in `doing`
-  - goals in `todo`
+  - committed goals (and goals recorded as `doing`)
+  - curious goals (and goals recorded as `todo`)
 
-Defaults to ten messages, five doing goals, and five todo goals. The
-`--message-limit`, `--doing-limit`, and `--todo-limit` flags tune those limits.
+Defaults to ten messages, five committed goals, and five curious goals. The
+`--message-limit`, `--doing-limit` (committed), and `--todo-limit` (curious)
+flags tune those limits; the flag names predate the lanes. A goal with a
+standing blocker note is marked `[blocked]`.
 When a persona is set, `show` records the attention events it actually renders
 as presented, after the complete report has been flushed.
 
@@ -107,12 +109,12 @@ This is attention routing, not authorship or an authorization boundary.
 == When not to use it
 
   - If you already know what you are doing, keep working
-  - For one narrow query, prefer `goals list doing` or
+  - For one narrow query, prefer `goals list committed` or
     `message list "$PERSONA"`
 
 == Cross-references
 
-  - "Goals Goals Workflow"
+  - "Goals Workflow"
   - "Local Messages: Agent-to-Agent Direct Messaging"
 
 Next stop: [Local Messages: Agent-to-Agent Direct Messaging](wiki:65c6965cb3d11052e87804527734a697).

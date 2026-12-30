@@ -61,4 +61,4 @@ boundaries after physical merge. Native `pile net sync` activates exact handles
 explicitly, proves READ before disclosure, and repairs admitted sparse records
 plus the requested blob closure without placing sync logic in a faculty.
 
-Next stop: [Goals Goals Workflow](wiki:7cdd48c272ff344628fe74f4c07783e4).
+Next stop: [Goals Workflow](wiki:7cdd48c272ff344628fe74f4c07783e4).

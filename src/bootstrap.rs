@@ -224,7 +224,7 @@ const GOALS_SEED: &[GoalsSeed] = &[
         created_nanosecond: 148_025_000,
         title: "Mark this goal done and write an outcome note",
         tags: &["bootstrap", "compass"],
-        note: "When you finish working through the bootstrap goals, move this one to done with `goals move <id> done` and add a final note recording what stuck and what you'd improve. The outcome note IS the audit trail.",
+        note: "When you finish working through the bootstrap goals, move this one to achieved with `goals move <id> achieved` and add a final note recording what stuck and what you'd improve. The outcome note IS the audit trail.",
     },
 ];
 
@@ -466,7 +466,10 @@ fn goals_fragment() -> Result<Fragment> {
             at,
         )?;
         out += goal_record;
-        out += goals::status_fragment(goal, "todo", None, at)?;
+        // The seed's status keeps the bytes every earlier generation wrote,
+        // so a replay re-commits the same event: a goal someone has since
+        // moved on keeps its one head instead of regaining a fresh one.
+        out += goals::legacy_status_fragment(goal, "todo", None, at)?;
         let (note_record, _) = goals::note_fragment(
             goal,
             spec.note,
@@ -599,9 +602,9 @@ pub fn import_with_storage(storage: &crate::storage::Storage) -> Result<ImportRe
         let goals_commit = writer
             .commit(goals_source, seed.goals)
             .context("Knowledge bootstrap facts were committed, but Goals publication failed")?;
-        let status = goals::status_register_for_source(writer.store(), goals_source)?;
         runtime
-            .block_on(writer.ensure_downstream_with(goals_source, status))
+            .block_on(writer.ensure_downstream_report(goals_source))
+            .map(drop)
             .context("Bootstrap Goals were committed, but ensuring its views failed")?;
 
         let after =
@@ -745,14 +748,94 @@ mod tests {
             let actual: TribleSet = view.iter().collect();
             assert!(expected.difference(&actual).is_empty());
         }
-        let status = goals::status_register_collection(&mut pile, signer.verifying_key()).unwrap();
-        assert!(!pollster::block_on(pile.maintain_attached(status, &signer))
-            .unwrap()
-            .attached(status)
-            .unwrap()
-            .cover()
-            .is_empty());
         pile.close().unwrap();
+    }
+
+    /// Replaying the seed never reopens a seed goal that has moved on: the
+    /// seed status is the same event in every generation. Covers a goal
+    /// moved by a DAG writer and one finished before the DAG and linked by
+    /// the legacy migration.
+    #[test]
+    fn replay_keeps_a_moved_seed_goal_at_its_one_head() {
+        let imported = imported("replay");
+        let signer = load_signer(&imported.pile, Some(&imported.key)).unwrap();
+        let seed = build(&signer.verifying_key()).unwrap();
+        let ids = goals::goal_ids(seed.goals.facts());
+        let mut ids = ids.into_iter();
+        let (moved, finished) = (ids.next().unwrap(), ids.next().unwrap());
+        let storage = crate::storage::Storage::new(imported.pile.clone(), Some(imported.key.clone()));
+        let faculty = goals::Goals::with_storage(storage.clone());
+        let head = |goal: Id| faculty.reading(&format!("{goal:x}")).unwrap().heads;
+        let seed_status = head(moved);
+        assert_eq!(seed_status.len(), 1);
+        assert_eq!(seed_status[0].1, "todo");
+        let seed_status = seed_status[0].0;
+        // The same event every pre-DAG generation wrote: built here the way
+        // main's status_fragment built it, independent of legacy_status_fragment.
+        let spec = GOALS_SEED
+            .iter()
+            .find(|spec| {
+                goals::goal_fragment(
+                    spec.title,
+                    spec.tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                    None,
+                    seed_time(spec.created_nanosecond),
+                )
+                .unwrap()
+                .1
+                    == moved
+            })
+            .expect("moved is a seed goal");
+        let pre_dag = triblespace::macros::entity! {
+            triblespace::core::metadata::tag: &crate::schemas::compass::KIND_STATUS_ID,
+            crate::schemas::compass::board::status_of: &moved,
+            crate::schemas::compass::board::status: "todo",
+            triblespace::core::metadata::created_at: seed_time(spec.created_nanosecond),
+        };
+        assert_eq!(seed_status, pre_dag.root().unwrap());
+        // A DAG move supersedes the seed status.
+        let achieved = faculty.move_goal(&format!("{moved:x}"), "achieved", None).unwrap().event;
+        // An old release finished the other goal before the DAG; the owner's
+        // migration then linked its legacy line.
+        let later = crate::clock::point_now().unwrap();
+        let old_done = goals::legacy_status_fragment(finished, "done", None, later).unwrap();
+        storage
+            .with_store(|pile, signer, _runtime| {
+                goals::commit_collection(pile, signer, old_done)?;
+                Ok(())
+            })
+            .unwrap();
+        // A raw commit only commits; an ordinary Goals write after it
+        // attaches the frontier, as on a maintained owner.
+        faculty
+            .note(&format!("{finished:x}"), "finished before the DAG", Default::default())
+            .unwrap();
+        let linked = faculty.link_legacy_status().unwrap();
+        assert!(linked.written >= 1, "{linked:?}");
+        let again = import(&imported.pile, Some(&imported.key)).unwrap();
+        assert_eq!(again.goals_commit, imported.report.goals_commit);
+        // The replay committed the same seed bytes: the seed status is still
+        // the one event the move superseded, and the move is the one head.
+        assert_eq!(head(moved), [(achieved, "achieved".to_owned())]);
+        let (goal_facts, _) = {
+            let mut pile = open_pile_strict_as(&imported.pile, signer.verifying_key()).unwrap();
+            let read = goals::materialize_collection(&mut pile, &signer).unwrap();
+            pile.close().unwrap();
+            read
+        };
+        use triblespace::macros::{find, pattern};
+        let seed_statuses: Vec<Id> = find!(
+            event: Id,
+            pattern!(&goal_facts, [{ ?event @
+                triblespace::core::metadata::tag: &crate::schemas::compass::KIND_STATUS_ID,
+                crate::schemas::compass::board::status_of: &moved,
+            }])
+        )
+        .filter(|event| *event != achieved)
+        .collect();
+        assert_eq!(seed_statuses, [seed_status]);
+        assert_eq!(head(finished).iter().map(|(_, w)| w.as_str()).collect::<Vec<_>>(), ["done"]);
+        assert_eq!(faculty.link_legacy_status().unwrap().written, 0);
     }
 
     #[test]

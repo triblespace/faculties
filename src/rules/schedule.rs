@@ -2174,7 +2174,7 @@ mod tests {
             .add(
                 "Quiet goal surviving Rules fork merge",
                 crate::goals::AddOptions {
-                    status: "doing",
+                    status: "committed",
                     persona: Some(&spawner),
                     ..Default::default()
                 },

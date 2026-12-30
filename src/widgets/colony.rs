@@ -441,8 +441,6 @@ fn draw_peer_zooid(ui: &mut Ui, zooid: &PeerZooid, now: hifitime::Epoch) {
 }
 
 fn read_colony(views: [Result<DatasetView<'_>, &str>; 4]) -> Result<ColonyView, String> {
-    use crate::schemas::compass::board;
-    use triblespace::core::metadata;
     let reader = views
         .iter()
         .find_map(|view| view.as_ref().ok().map(|dataset| dataset.reader))
@@ -453,10 +451,6 @@ fn read_colony(views: [Result<DatasetView<'_>, &str>; 4]) -> Result<ColonyView, 
         message: message.map(|view| view.facts),
         relations: relations.map(|view| view.facts),
         goals: goals.map(|view| view.facts),
-        goals_status: goals.as_ref().map_err(|reason| *reason).and_then(|view| {
-            view.lww_register(board::status_of.id(), metadata::created_at.id())
-                .ok_or("current Goals status unavailable")
-        }),
     };
     let at = crate::clock::point_now().map_err(|error| error.to_string())?;
     Ok(colony_view(
@@ -480,13 +474,10 @@ fn draw(ui: &mut Ui, view: &ColonyView, contexts: &mut Contexts<'_>) {
         format_time(view.observed_at)
     ));
     for (role, reason) in &view.unavailable {
-        if (*role == ColonyRole::GoalsStatus && view.available(ColonyRole::Goals))
-            || !matches!(
-                reason.as_str(),
-                "route missing from this workspace"
-                    | "routed evidence unavailable"
-                    | "current Goals status unavailable"
-            )
+        if !matches!(
+            reason.as_str(),
+            "route missing from this workspace" | "routed evidence unavailable"
+        )
         {
             ui.weak(reason);
         }
@@ -531,7 +522,7 @@ fn draw_parent(ui: &mut Ui, parent: &ParentView, contexts: &mut Contexts<'_>) {
         ui.label("Current activity unknown");
     }
     for goal in &parent.doing {
-        draw_goal(ui, goal, "Goals · doing");
+        draw_goal(ui, goal, "Goals · committed");
     }
     for goal in &parent.asks_jp {
         draw_goal(ui, goal, "Requested from JP");
