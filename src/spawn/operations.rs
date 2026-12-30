@@ -7484,6 +7484,23 @@ impl Spawn {
         }
     }
 
+    /// Quota comes from the same provider report whoever delivers the news.
+    fn read_claude_report(
+        &self,
+        name: &str,
+        claude: &mut ClaudeFeed,
+    ) -> Option<super::claude_feed::Turns> {
+        let turns = match claude.report.advance() {
+            Ok(turns) => turns.clone(),
+            Err(error) => {
+                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
+                return None;
+            }
+        };
+        self.record_claude_quota(name, &mut claude.quota, claude.report.rate_limits());
+        Some(turns)
+    }
+
     /// One read of a fed Claude ([`super::claude_feed`]). Nothing is written
     /// while a turn is under way: a turn has ended once a `result` follows
     /// the last write. Then the offer in flight, if any, is delivered if the
@@ -7501,14 +7518,9 @@ impl Spawn {
         out: &mut dyn std::io::Write,
     ) -> Result<Option<FeedEnd>> {
         let (name, run) = (&request.name, request.run);
-        let turns = match claude.report.advance() {
-            Ok(turns) => turns.clone(),
-            Err(error) => {
-                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
-                return Ok(None);
-            }
+        let Some(turns) = self.read_claude_report(name, claude) else {
+            return Ok(None);
         };
-        self.record_claude_quota(name, &mut claude.quota, claude.report.rate_limits());
         if !turns.idle_since(claude.written_at) {
             return Ok(None);
         }
@@ -7682,13 +7694,7 @@ impl Spawn {
         out: &mut dyn std::io::Write,
     ) -> Option<FeedEnd> {
         let (name, run) = (&request.name, request.run);
-        let turns = match claude.report.advance() {
-            Ok(turns) => turns.clone(),
-            Err(error) => {
-                eprintln!("zooid feed {name}: reading the run's report failed: {error:#}");
-                return None;
-            }
-        };
+        let turns = self.read_claude_report(name, claude)?;
         let transcript = self.claude_session_file(&claude.session);
         if claude.steered {
             claude.steered = !self.claude_took_in(name, run, handoff, transcript.as_deref());

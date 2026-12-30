@@ -1394,3 +1394,31 @@ fn a_fed_claude_without_an_account_records_no_quota() {
         .unwrap();
     assert_eq!(view.examined, 0, "{:?}", view.groups);
 }
+
+/// A node delivering news still needs the provider's own quota reading.
+/// Ending on the first result makes the assertion independent of wall time.
+#[test]
+fn a_claimed_fed_claude_records_quota_before_ending_its_context() {
+    let f = fixture();
+    std::fs::write(
+        f.directory.path().join("claude-account.sha256"),
+        "a1b2c3d4\n",
+    )
+    .unwrap();
+    let launched = fed_claude(&f, "claimed-quota-test");
+    let fake = FakeClaude::start_claimed(&f, &launched, |dir| {
+        std::fs::write(dir.join("rate"), "0.36").unwrap();
+        std::fs::write(dir.join("tokens"), "2000").unwrap();
+    });
+    until_ended(&fake);
+    assert_eq!(fake.finish().0, FeedEnd::ContextOver);
+    assert_eq!(rate_events(&f, &launched), 1);
+    let view = crate::quota::Quota::with_storage(f.storage.clone())
+        .show()
+        .unwrap();
+    assert_eq!(view.examined, 1);
+    let group = &view.groups[0];
+    assert_eq!(group.account, "a1b2c3d4");
+    assert_eq!(group.used_percent, [36.0]);
+    assert_eq!(group.observed, crate::quota::unix_to_tai_ns(1_797_278_401));
+}
