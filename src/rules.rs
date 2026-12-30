@@ -326,7 +326,7 @@ pub const IGNITE_SKIP: [&str; 10] = [
 ];
 
 /// The weekly window, as `ignite.sh` selects it.
-pub const WEEK_SECS: i64 = 604_800;
+pub use crate::quota::WEEK_SECS;
 
 const IGNITE_TEXT: &str = include_str!("rules/ignite.rules");
 

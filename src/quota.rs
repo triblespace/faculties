@@ -44,6 +44,10 @@ pub type IntervalValue = Inline<inlineencodings::NsTAIInterval>;
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
+/// Only weekly allowances inform pacing. History keeps every reported window.
+pub const WEEK_SECS: i64 = 604_800;
+pub(crate) const WEEK_NS: i128 = WEEK_SECS as i128 * NANOS_PER_SECOND;
+
 /// Pace margin in percentage points: within it a window is "on pace".
 pub const PACE_MARGIN_POINTS: f64 = 5.0;
 
