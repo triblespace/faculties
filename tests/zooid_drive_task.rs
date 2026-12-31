@@ -1738,7 +1738,7 @@ fn spawn_launches_a_nemotron_first_life_and_its_next_context_through_drive_task(
         tail: shown.runs.last().unwrap().predecessor_end.first().copied(),
         lived: faculties::spawn::context_span(&shown, first.run),
         journal: faculties::spawn::JournalStop::None,
-        waiting: faculties::spawn::Waiting::Messages(Vec::new()),
+        waiting: faculties::spawn::Waiting::messages(Vec::new()),
         provider_switch: None,
         host_stopped: false,
     };

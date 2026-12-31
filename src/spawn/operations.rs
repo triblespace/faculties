@@ -2385,25 +2385,76 @@ fn inbox_listing(messages: &[crate::message::MessageObservation]) -> String {
     text
 }
 
-fn stop_reason(name: &str, unread: &[crate::message::MessageObservation]) -> String {
+fn stop_reason(name: &str, unread: &UnreadInbox) -> String {
+    let header = if unread.truncated {
+        format!(
+            "Before you finish: at least {} message(s) sent to you ({name}) are unread (newest {} \
+             shown). They may change your task or its boundaries.",
+            unread.entries.len().saturating_add(1),
+            unread.entries.len()
+        )
+    } else {
+        format!(
+            "Before you finish: {} message(s) sent to you ({name}) are unread. They may change \
+             your task or its boundaries.",
+            unread.entries.len()
+        )
+    };
+    let partial = if unread.notes.is_empty() {
+        String::new()
+    } else {
+        format!("\nInbox read note: {}", unread.notes.join("; "))
+    };
+    let more = if unread.truncated {
+        format!(
+            "\nAdditional older unread message(s) exist beyond the newest {}; check `message_list` \
+             (reader {name}, unread true, limit 0 or a larger limit).",
+            unread.entries.len()
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "Before you finish: {} message(s) sent to you ({name}) are unread. They may change your \
-         task or its boundaries.\n{}\nHandle each: answer with `message_send` from {name} if it \
+        "{header}\n{}{more}{partial}\nHandle each: answer with `message_send` from {name} if it \
          asks something, and `message_ack` it once handled. This hook stops you only once: your \
          next reply ends the run and becomes your report, so give the whole report again, \
          including what these messages changed.",
-        unread.len(),
-        inbox_listing(unread)
+        inbox_listing(&unread.entries)
     )
 }
 
-fn post_context(name: &str, new: &[crate::message::MessageObservation]) -> String {
-    format!(
+fn post_context(
+    name: &str,
+    new: &[crate::message::MessageObservation],
+    truncated: bool,
+    window: usize,
+    notes: &[String],
+) -> String {
+    let mut text = format!(
         "New message(s) for {name} arrived while you work. They are shown once and are not \
          acknowledged; handle them before your next step if they bear on it, and `message_ack` \
          each once handled.\n{}",
         inbox_listing(new)
-    )
+    );
+    if truncated {
+        let _ = write!(
+            text,
+            "\nAt least {} unread message(s) for {name} exist; older unread messages beyond the \
+             newest {window} were not listed (check `message_list`, reader {name}, unread true, \
+             limit 0 or a larger limit).",
+            window.saturating_add(1)
+        );
+    }
+    if !notes.is_empty() {
+        let _ = write!(text, "\nInbox read note: {}", notes.join("; "));
+    }
+    text
+}
+
+struct UnreadInbox {
+    entries: Vec<crate::message::MessageObservation>,
+    truncated: bool,
+    notes: Vec<String>,
 }
 
 /// One item of news for one persona, as its source reads it now.
@@ -7018,19 +7069,36 @@ impl Spawn {
     fn unread_note(&self, name: &str) -> String {
         match self.unread(name) {
             Ok(unread) => {
-                let unread: Vec<String> = unread
+                let labels: Vec<String> = unread
+                    .entries
                     .iter()
                     .map(|entry| format!("{:x} from {}", entry.id, entry.from_label))
                     .collect();
-                if unread.is_empty() {
+                let mut text = if labels.is_empty() {
                     String::new()
+                } else if unread.truncated {
+                    format!(
+                        " It left at least {} message(s) sent to it unacknowledged (newest {} \
+                         shown): {}.",
+                        labels.len().saturating_add(1),
+                        labels.len(),
+                        labels.join(", ")
+                    )
                 } else {
                     format!(
                         " It left {} message(s) sent to it unacknowledged: {}.",
-                        unread.len(),
-                        unread.join(", ")
+                        labels.len(),
+                        labels.join(", ")
                     )
+                };
+                if !unread.notes.is_empty() {
+                    let _ = write!(
+                        text,
+                        " Its inbox read at settle was partial ({}).",
+                        unread.notes.join("; ")
+                    );
                 }
+                text
             }
             Err(error) => format!(" Its inbox could not be read at settle: {error:#}."),
         }
@@ -7038,16 +7106,20 @@ impl Spawn {
 
     /// The incoming messages addressed to `name` that it has not
     /// acknowledged: the one query settlement and the inbox hooks share.
-    fn unread(&self, name: &str) -> Result<Vec<crate::message::MessageObservation>> {
+    fn unread(&self, name: &str) -> Result<UnreadInbox> {
         let mut options = crate::message::ListOptions::new(name);
         options.unread = true;
         options.limit = 50;
         let list = crate::message::Message::with_storage(self.storage.clone()).list(&options)?;
-        Ok(list
-            .entries
-            .into_iter()
-            .filter(|entry| entry.incoming)
-            .collect())
+        Ok(UnreadInbox {
+            entries: list
+                .entries
+                .into_iter()
+                .filter(|entry| entry.incoming)
+                .collect(),
+            truncated: list.truncated,
+            notes: list.notes,
+        })
     }
 
     /// Answer one of a running claude zooid's inbox hooks: what its unit
@@ -7067,14 +7139,40 @@ impl Spawn {
                     return InboxAnswer::default();
                 }
                 match self.unread(&request.name) {
-                    Ok(unread) if unread.is_empty() => InboxAnswer::default(),
-                    Ok(unread) => InboxAnswer {
-                        output: Some(serde_json::json!({
-                            "decision": "block",
-                            "reason": stop_reason(&request.name, &unread),
-                        })),
-                        warning: None,
-                    },
+                    Ok(unread) if unread.entries.is_empty() && unread.notes.is_empty() => {
+                        InboxAnswer::default()
+                    }
+                    Ok(unread) if unread.entries.is_empty() => {
+                        let summary = unread.notes.join("; ");
+                        InboxAnswer {
+                            output: Some(serde_json::json!({
+                                "decision": "block",
+                                "reason": format!(
+                                    "Before you finish: your inbox read ({}) was partial \
+                                     ({summary}). Messages sent to you while you worked may be in \
+                                     the missing foundation(s). Check with `message_list` (reader \
+                                     {}, unread true) if you can, and say in your report if the \
+                                     inbox remained partial. This hook stops you only once: your \
+                                     next reply ends the run and becomes your report, so give the \
+                                     whole report again.",
+                                    request.name, request.name
+                                ),
+                            })),
+                            warning: Some(format!("zooid inbox: partial read: {summary}")),
+                        }
+                    }
+                    Ok(unread) => {
+                        let warning = (!unread.notes.is_empty()).then(|| {
+                            format!("zooid inbox: partial read: {}", unread.notes.join("; "))
+                        });
+                        InboxAnswer {
+                            output: Some(serde_json::json!({
+                                "decision": "block",
+                                "reason": stop_reason(&request.name, &unread),
+                            })),
+                            warning,
+                        }
+                    }
                     Err(error) => inbox_failure(InboxHook::Stop, &error),
                 }
             }
@@ -8242,15 +8340,69 @@ impl Spawn {
         };
         write(&mut file, &state).with_context(|| format!("write {}", path.display()))?;
         let unread = self.unread(&request.name)?;
+        let mut push_warning = |msg: String| match &mut warning {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&msg);
+            }
+            None => warning = Some(msg),
+        };
+        if !unread.notes.is_empty() {
+            push_warning(format!(
+                "zooid inbox: partial read: {}",
+                unread.notes.join("; ")
+            ));
+        }
+        if unread.truncated {
+            push_warning(format!(
+                "zooid inbox: more than {} unread message(s); older unacknowledged messages \
+                 beyond the newest {} were not checked",
+                unread.entries.len(),
+                unread.entries.len()
+            ));
+        }
+        let window = unread.entries.len();
         let new: Vec<_> = unread
+            .entries
             .into_iter()
             .filter(|entry| !state.shown.contains(&entry.id))
             .collect();
         if new.is_empty() {
-            return Ok(InboxAnswer {
-                output: None,
-                warning,
-            });
+            let output = if unread.truncated || !unread.notes.is_empty() {
+                let mut notice = String::new();
+                if unread.truncated {
+                    let _ = write!(
+                        notice,
+                        "At least {} unread message(s) for {} remain unacknowledged beyond the \
+                         newest {window} already shown; older unseen message(s) may exist — check \
+                         `message_list` (reader {}, unread true, limit 0 or a larger limit).",
+                        window.saturating_add(1),
+                        request.name,
+                        request.name
+                    );
+                }
+                if !unread.notes.is_empty() {
+                    if !notice.is_empty() {
+                        notice.push('\n');
+                    }
+                    let _ = write!(
+                        notice,
+                        "Your inbox read ({}) was partial ({}); no new resident messages were \
+                         shown, and unread message(s) may sit in the missing foundation(s).",
+                        request.name,
+                        unread.notes.join("; ")
+                    );
+                }
+                Some(serde_json::json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": notice,
+                    }
+                }))
+            } else {
+                None
+            };
+            return Ok(InboxAnswer { output, warning });
         }
         state.shown.extend(new.iter().map(|entry| entry.id));
         write(&mut file, &state).with_context(|| format!("write {}", path.display()))?;
@@ -8258,7 +8410,13 @@ impl Spawn {
             output: Some(serde_json::json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",
-                    "additionalContext": post_context(&request.name, &new),
+                    "additionalContext": post_context(
+                        &request.name,
+                        &new,
+                        unread.truncated,
+                        window,
+                        &unread.notes,
+                    ),
                 }
             })),
             warning,
@@ -8360,11 +8518,12 @@ impl Spawn {
             },
         };
         let waiting = match self.unread(name) {
-            Ok(mut messages) => {
+            Ok(mut unread) => {
                 // The list is newest first; told oldest first.
-                messages.reverse();
-                super::Waiting::Messages(
-                    messages
+                unread.entries.reverse();
+                super::Waiting::Messages {
+                    messages: unread
+                        .entries
                         .iter()
                         .map(|message| {
                             let text = match &message.body {
@@ -8374,7 +8533,9 @@ impl Spawn {
                             super::WaitingMessage::new(message.id, &message.from_label, text)
                         })
                         .collect(),
-                )
+                    truncated: unread.truncated,
+                    notes: unread.notes,
+                }
             }
             Err(error) => super::Waiting::Unknown(format!("{error:#}")),
         };
@@ -12120,7 +12281,7 @@ mod tests {
             tail: Some(tail),
             lived: context_span(&spawn.show(&first.name).unwrap(), first.run),
             journal: super::super::JournalStop::None,
-            waiting: super::super::Waiting::Messages(Vec::new()),
+            waiting: super::super::Waiting::messages(Vec::new()),
             provider_switch: None,
             host_stopped: false,
         };
@@ -13496,6 +13657,200 @@ mod tests {
             }
             other => panic!("unexpected body {other:?}"),
         }
+    }
+
+    #[test]
+    fn unread_consumers_preserve_truncation_and_partial_read_notes() {
+        use crate::storage::residual_fixture::{strand_in, unrelated_fragment};
+
+        // Part 1: 51 unread messages exceed unread()'s limit=50 window.
+        let f = fixture();
+        let launched = f.spawn.run(&f.request("Backlog test.")).unwrap();
+        let messages = crate::message::Message::with_storage(f.storage.clone());
+        for i in 0..51 {
+            messages
+                .send(&crate::message::SendOptions {
+                    from: "agent-cc",
+                    to: &launched.name,
+                    text: &format!("backlog item {i}"),
+                })
+                .unwrap();
+        }
+
+        // unread_note reports tight lower bound (at least 51), never an exact 50.
+        let settle_note = f.spawn.unread_note(&launched.name);
+        assert!(
+            settle_note.contains(
+                "It left at least 51 message(s) sent to it unacknowledged (newest 50 shown):"
+            ),
+            "{settle_note}"
+        );
+
+        // Stop hook reports lower bound + guidance.
+        let stop = f.spawn.inbox(&InboxRequest {
+            name: launched.name.clone(),
+            run: launched.run,
+            hook: InboxHook::Stop,
+            stop_hook_active: false,
+            now: 1_800_000_000,
+        });
+        let stop_text = stop
+            .output
+            .as_ref()
+            .and_then(|v| v.get("reason"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            stop_text.contains("at least 51 message(s) sent to you"),
+            "{stop_text}"
+        );
+        assert!(stop_text.contains("(newest 50 shown)"), "{stop_text}");
+
+        // Post hook first call shows newest 50 with truncation notice + warning.
+        let post1 = f.spawn.inbox(&InboxRequest {
+            name: launched.name.clone(),
+            run: launched.run,
+            hook: InboxHook::Post,
+            stop_hook_active: false,
+            now: 1_800_000_000,
+        });
+        let post1_ctx = post1
+            .output
+            .as_ref()
+            .and_then(|v| v.pointer("/hookSpecificOutput/additionalContext"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            post1_ctx.contains("At least 51 unread message(s)"),
+            "{post1_ctx}"
+        );
+        assert!(
+            post1
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("more than 50 unread")),
+            "{:?}",
+            post1.warning
+        );
+
+        // Post hook second call (after throttle): all newest 50 are in state.shown,
+        // yet the 51st stays unseen — must STILL inject additionalContext + warning!
+        let post2 = f.spawn.inbox(&InboxRequest {
+            name: launched.name.clone(),
+            run: launched.run,
+            hook: InboxHook::Post,
+            stop_hook_active: false,
+            now: 1_800_000_000 + INBOX_POST_INTERVAL_SECS + 5,
+        });
+        let post2_ctx = post2
+            .output
+            .as_ref()
+            .and_then(|v| v.pointer("/hookSpecificOutput/additionalContext"))
+            .and_then(|v| v.as_str())
+            .expect("second Post call must still tell model about older unseen unread messages");
+        assert!(
+            post2_ctx.contains("At least 51 unread message(s)")
+                && post2_ctx.contains("limit 0 or a larger limit"),
+            "{post2_ctx}"
+        );
+        assert!(
+            post2
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("more than 50 unread")),
+            "{:?}",
+            post2.warning
+        );
+
+        // previous_context renders Waiting::Messages with truncated=true (tight lower bounds).
+        let prev = f
+            .spawn
+            .previous_context(&launched.name, launched.run, None, None)
+            .unwrap();
+        let prev_text = super::super::previous_context_text(&prev);
+        assert!(
+            prev_text.contains("At least 51 message(s) sent to you are still unacknowledged")
+                && prev_text.contains("and at least 41 older"),
+            "{prev_text}"
+        );
+
+        // Part 2: partial empty inbox read (missing Message foundation, 0 resident unread).
+        let f2 = fixture();
+        let launched2 = f2.spawn.run(&f2.request("Partial inbox test.")).unwrap();
+        let away = strand_in(
+            &f2.storage,
+            crate::schemas::message::DEFAULT_SCOPE_ID,
+            unrelated_fragment(),
+        );
+
+        let partial_settle = f2.spawn.unread_note(&launched2.name);
+        assert!(
+            partial_settle.contains("Its inbox read at settle was partial")
+                && partial_settle.contains(&away),
+            "{partial_settle}"
+        );
+
+        let partial_stop = f2.spawn.inbox(&InboxRequest {
+            name: launched2.name.clone(),
+            run: launched2.run,
+            hook: InboxHook::Stop,
+            stop_hook_active: false,
+            now: 1_800_000_000,
+        });
+        let partial_stop_reason = partial_stop
+            .output
+            .as_ref()
+            .and_then(|v| v.get("reason"))
+            .and_then(|v| v.as_str())
+            .expect("partial empty Stop must block once with partial-read reason");
+        assert!(partial_stop_reason.contains(&away), "{partial_stop_reason}");
+        assert!(
+            partial_stop
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(&away)),
+            "{:?}",
+            partial_stop.warning
+        );
+
+        let partial_post = f2.spawn.inbox(&InboxRequest {
+            name: launched2.name.clone(),
+            run: launched2.run,
+            hook: InboxHook::Post,
+            stop_hook_active: false,
+            now: 1_800_000_000,
+        });
+        let partial_post_ctx = partial_post
+            .output
+            .as_ref()
+            .and_then(|v| v.pointer("/hookSpecificOutput/additionalContext"))
+            .and_then(|v| v.as_str())
+            .expect("partial empty Post must surface visible additionalContext");
+        assert!(
+            partial_post_ctx.contains("was partial")
+                && partial_post_ctx.contains(&away)
+                && !partial_post_ctx.contains("New message(s)"),
+            "{partial_post_ctx}"
+        );
+        assert!(
+            partial_post
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(&away)),
+            "{:?}",
+            partial_post.warning
+        );
+
+        let partial_prev = f2
+            .spawn
+            .previous_context(&launched2.name, launched2.run, None, None)
+            .unwrap();
+        let partial_prev_text = super::super::previous_context_text(&partial_prev);
+        assert!(
+            partial_prev_text.contains("Your inbox read when this context started was partial")
+                && partial_prev_text.contains(&away),
+            "{partial_prev_text}"
+        );
     }
 
     /// Five contexts of one zooid, each with its own report, oldest first.
@@ -18470,6 +18825,7 @@ mod tests {
             .spawn
             .unread("news-test")
             .unwrap()
+            .entries
             .iter()
             .any(|m| m.id == shown));
     }
@@ -19345,10 +19701,15 @@ mod tests {
         assert!(text.contains("for both of you"), "{text}");
         for persona in ["agent-cc", "shared-test"] {
             assert!(
-                f.spawn.unread(persona).unwrap().iter().any(|m| matches!(
-                    &m.body,
-                    crate::message::MessageText::Text(body) if body == "for both of you"
-                )),
+                f.spawn
+                    .unread(persona)
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .any(|m| matches!(
+                        &m.body,
+                        crate::message::MessageText::Text(body) if body == "for both of you"
+                    )),
                 "{persona}"
             );
         }

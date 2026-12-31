@@ -667,8 +667,22 @@ pub struct PreviousContext {
 /// next context is told them; or why they could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Waiting {
-    Messages(Vec<WaitingMessage>),
+    Messages {
+        messages: Vec<WaitingMessage>,
+        truncated: bool,
+        notes: Vec<String>,
+    },
     Unknown(String),
+}
+
+impl Waiting {
+    pub fn messages(messages: Vec<WaitingMessage>) -> Self {
+        Self::Messages {
+            messages,
+            truncated: false,
+            notes: Vec::new(),
+        }
+    }
 }
 
 /// One unacknowledged message: its id, who sent it, and the start of its
@@ -762,12 +776,26 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
     }
     let name = &previous.name;
     match &previous.waiting {
-        Waiting::Messages(messages) if !messages.is_empty() => {
-            text.push_str(&format!(
-                "{} message(s) sent to you are still unacknowledged. Your previous context may \
-                 already have read them. `message_ack` (by {name}) marks one handled. They are: ",
-                messages.len()
-            ));
+        Waiting::Messages {
+            messages,
+            truncated,
+            notes,
+        } if !messages.is_empty() => {
+            if *truncated {
+                text.push_str(&format!(
+                    "At least {} message(s) sent to you are still unacknowledged. Your previous \
+                     context may already have read them. `message_ack` (by {name}) marks one \
+                     handled. The newest {} shown are: ",
+                    messages.len().saturating_add(1),
+                    messages.len().min(WAITING_SHOWN)
+                ));
+            } else {
+                text.push_str(&format!(
+                    "{} message(s) sent to you are still unacknowledged. Your previous context may \
+                     already have read them. `message_ack` (by {name}) marks one handled. They are: ",
+                    messages.len()
+                ));
+            }
             let omitted = messages.len().saturating_sub(WAITING_SHOWN);
             let shown: Vec<String> = messages[omitted..]
                 .iter()
@@ -779,17 +807,33 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
                 })
                 .collect();
             text.push_str(&shown.join("; "));
-            if omitted > 0 {
+            if *truncated {
+                text.push_str(&format!(
+                    "; and at least {} older (`message_list`, reader {name}, unread true, limit 0 \
+                     or a larger limit)",
+                    omitted.saturating_add(1)
+                ));
+            } else if omitted > 0 {
                 text.push_str(&format!(
                     "; and {omitted} older (`orient_poll`, persona {name}, peek true)"
                 ));
+            }
+            if !notes.is_empty() {
+                text.push_str(&format!("; inbox read was partial ({})", notes.join("; ")));
             }
             text.push_str(
                 ". A finished zooid's message names its run: `zooid show <that zooid> --run \
                  <run>` prints that one run and its report, nothing older. ",
             );
         }
-        Waiting::Messages(_) => {}
+        Waiting::Messages { notes, .. } if !notes.is_empty() => {
+            text.push_str(&format!(
+                "Your inbox read when this context started was partial ({}); `message_list` \
+                 (reader {name}, unread true) reads it. ",
+                notes.join("; ")
+            ));
+        }
+        Waiting::Messages { .. } => {}
         Waiting::Unknown(why) => text.push_str(&format!(
             "Your inbox could not be read when this context started ({why}); `orient_poll` \
              (persona {name}, peek true) reads it. "
@@ -1604,7 +1648,7 @@ mod tests {
             tail: None,
             lived: None,
             journal: JournalStop::None,
-            waiting: Waiting::Messages(Vec::new()),
+            waiting: Waiting::messages(Vec::new()),
             provider_switch: None,
             host_stopped: false,
         };
@@ -1666,7 +1710,7 @@ mod tests {
             tail: None,
             lived: None,
             journal: JournalStop::None,
-            waiting: Waiting::Messages(messages.clone()),
+            waiting: Waiting::messages(messages.clone()),
             provider_switch: None,
             host_stopped: false,
         };
@@ -1716,10 +1760,48 @@ mod tests {
 
         let unknown = previous_context_text(&PreviousContext {
             waiting: Waiting::Unknown("store closed".to_owned()),
-            ..previous
+            ..previous.clone()
         });
         assert!(unknown.contains("could not be read when this context started (store closed)"));
         assert!(unknown.contains("`session/c-1`"), "{unknown}");
+
+        let truncated_text = previous_context_text(&PreviousContext {
+            waiting: Waiting::Messages {
+                messages: messages.clone(),
+                truncated: true,
+                notes: vec!["1 foundation(s) of Message could not be loaded".to_owned()],
+            },
+            ..previous.clone()
+        });
+        assert!(
+            truncated_text.contains("At least 13 message(s) sent to you are still unacknowledged"),
+            "{truncated_text}"
+        );
+        assert!(
+            truncated_text.contains("and at least 3 older"),
+            "{truncated_text}"
+        );
+        assert!(
+            truncated_text.contains(
+                "inbox read was partial (1 foundation(s) of Message could not be loaded)"
+            ),
+            "{truncated_text}"
+        );
+
+        let partial_empty = previous_context_text(&PreviousContext {
+            waiting: Waiting::Messages {
+                messages: Vec::new(),
+                truncated: false,
+                notes: vec!["1 foundation(s) of Message could not be loaded".to_owned()],
+            },
+            ..previous
+        });
+        assert!(
+            partial_empty.contains(
+                "Your inbox read when this context started was partial (1 foundation(s) of Message could not be loaded)"
+            ),
+            "{partial_empty}"
+        );
     }
 
     /// What a zooid wakes into states its situation and what it can do,
@@ -1737,7 +1819,7 @@ mod tests {
             tail: None,
             lived: None,
             journal: JournalStop::None,
-            waiting: Waiting::Messages(Vec::new()),
+            waiting: Waiting::messages(Vec::new()),
             provider_switch: None,
             host_stopped: true,
         };
@@ -1775,7 +1857,7 @@ mod tests {
             tail: None,
             lived: None,
             journal: JournalStop::None,
-            waiting: Waiting::Messages(vec![WaitingMessage::new(
+            waiting: Waiting::messages(vec![WaitingMessage::new(
                 Id::new([9; 16]).unwrap(),
                 "agent-cc",
                 "hello",
@@ -1980,7 +2062,11 @@ mod tests {
         let mut unset = reading(0);
         unset.heads.clear();
         let brief = goal_brief(&unset, None);
-        assert!(brief.text.contains(", no status recorded.\n"), "{}", brief.text);
+        assert!(
+            brief.text.contains(", no status recorded.\n"),
+            "{}",
+            brief.text
+        );
         assert!(brief.revision.is_empty());
     }
 
