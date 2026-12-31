@@ -131,6 +131,7 @@ pub(super) enum Command {
     },
     /// List the most recent source projections from one frozen Archive view.
     List {
+        /// Maximum entries to show (0 means unlimited).
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// List the files a source's library holds instead, by the
@@ -187,6 +188,7 @@ pub(super) enum Command {
     Search {
         #[arg(help = "Query text. Use @path for file input or @- for stdin.")]
         text: String,
+        /// Maximum matching nodes to show (0 means unlimited).
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },

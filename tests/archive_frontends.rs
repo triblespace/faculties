@@ -247,10 +247,78 @@ fn direct_cli_and_mcp_share_frozen_queries_and_literal_content() {
     assert!(fixture
         .call("archive_search", json!({"text":at}))
         .is_empty());
+    assert_eq!(
+        fixture.call("archive_list", json!({"limit":0})),
+        fixture.call("archive_list", json!({}))
+    );
+    assert_eq!(
+        fixture.call("archive_search", json!({"text":"quasar","limit":0})),
+        fixture.call("archive_search", json!({"text":"quasar"}))
+    );
+}
+
+#[test]
+fn archive_list_and_search_report_truncation_and_treat_zero_limit_as_unlimited() {
+    let fixture = Fixture::new();
+    // Empty archive with limit=0 stays quiet.
     assert!(fixture.call("archive_list", json!({"limit":0})).is_empty());
     assert!(fixture
-        .call("archive_search", json!({"text":"quasar","limit":0}))
+        .call("archive_list", json!({"library":true,"limit":0}))
         .is_empty());
+    fixture.call("archive_index", json!({}));
+    assert!(fixture
+        .call("archive_search", json!({"text":"nebula","limit":0}))
+        .is_empty());
+
+    // Claude Code projects each text part as its own node & projection:
+    // 4 projections total (3 matching "nebula", 1 matching "comet").
+    let multi = concat!(
+        r#"{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-03-01T10:00:01Z","message":{"role":"user","content":"nebula first message"}}"#,
+        "
+",
+        r#"{"type":"assistant","sessionId":"s1","uuid":"a1","parentUuid":"u1","timestamp":"2026-03-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"nebula second message"},{"type":"text","text":"nebula third part"}]}}"#,
+        "
+",
+        r#"{"type":"user","sessionId":"s1","uuid":"u2","parentUuid":"a1","timestamp":"2026-03-01T10:00:03Z","message":{"role":"user","content":"comet only once"}}"#,
+        "
+",
+    );
+    fixture.call(
+        "archive_import",
+        json!({"source":"claude-code","source_name":"multi.jsonl","content":multi}),
+    );
+    fixture.call("archive_index", json!({}));
+
+    // archive_list: 4 projections -> limit=1 warns, limit=4 exact no warn, limit=0 returns all 4 no warn.
+    let list_one = text(&fixture.call("archive_list", json!({"limit":1})));
+    assert!(
+        list_one.contains("(showing newest 1 archive projection(s); more exist — pass a larger limit or limit=0 for all)"),
+        "{list_one}"
+    );
+    assert_eq!(list_one.lines().count(), 2, "{list_one}");
+    let list_exact = text(&fixture.call("archive_list", json!({"limit":4})));
+    assert!(!list_exact.contains("(showing newest "), "{list_exact}");
+    assert_eq!(list_exact.lines().count(), 4, "{list_exact}");
+    let list_zero = text(&fixture.call("archive_list", json!({"limit":0})));
+    assert_eq!(list_zero, list_exact);
+
+    // archive_search for "nebula": 3 distinct matching blocks.
+    let search_one = text(&fixture.call("archive_search", json!({"text":"nebula","limit":1})));
+    assert!(
+        search_one.contains("(showing top 1 matching archive node(s); more exist — pass a larger limit or limit=0 for all)"),
+        "{search_one}"
+    );
+    assert_eq!(search_one.lines().count(), 2, "{search_one}");
+    let search_exact = text(&fixture.call("archive_search", json!({"text":"nebula","limit":3})));
+    assert!(!search_exact.contains("(showing top "), "{search_exact}");
+    assert_eq!(search_exact.lines().count(), 3, "{search_exact}");
+    let search_zero = text(&fixture.call("archive_search", json!({"text":"nebula","limit":0})));
+    assert_eq!(search_zero, search_exact);
+
+    // Single matching block with limit=1 must NOT warn.
+    let search_comet = text(&fixture.call("archive_search", json!({"text":"comet","limit":1})));
+    assert!(!search_comet.contains("(showing top "), "{search_comet}");
+    assert_eq!(search_comet.lines().count(), 1, "{search_comet}");
 }
 
 /// A ChatGPT export whose library holds one file no conversation names.

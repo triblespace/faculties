@@ -1494,10 +1494,17 @@ fn run_list(
 ) -> Result<()> {
     let observed = storage.load()?;
     let facts = storage.read_facts(&observed, out)?;
-    for projection in newest_projections(&facts, limit) {
+    let (projections, truncated) = newest_projections(&facts, limit);
+    let shown = projections.len();
+    for projection in projections {
         out.line(format!(
             "{}",
             render_projection_summary(&facts, observed.snapshot(), projection, reading)?
+        ))?;
+    }
+    if truncated {
+        out.line(format!(
+            "(showing newest {shown} archive projection(s); more exist — pass a larger limit or limit=0 for all)"
         ))?;
     }
     Ok(())
@@ -1577,7 +1584,12 @@ fn run_list_library(storage: ArchiveStorage<'_>, limit: usize, out: &mut Out<'_>
     }
     files.sort();
     let total = files.len();
-    for (conversation, time, file) in files.into_iter().take(limit) {
+    let take_count = if limit == 0 {
+        total
+    } else {
+        limit.min(total)
+    };
+    for (conversation, time, file) in files.into_iter().take(take_count) {
         out.line(format!(
             "{file:X} {} {} {} {}",
             match conversation.is_empty() {
@@ -1589,8 +1601,10 @@ fn run_list_library(storage: ArchiveStorage<'_>, limit: usize, out: &mut Out<'_>
             texts(&facts, reader, file, &metadata::name)?.join(" / "),
         ))?;
     }
-    if total > limit {
-        out.line(format!("{limit} of {total} library files"))?;
+    if take_count < total {
+        out.line(format!(
+            "(showing {take_count} of {total} library files; pass a larger limit or limit=0 for all)"
+        ))?;
     }
     Ok(())
 }
@@ -1685,14 +1699,21 @@ fn projection_time(facts: &FactArchive, projection: Id) -> Option<i128> {
     })
 }
 
-/// The `limit` newest source projections: descending by time, then by id,
-/// untimed ones last.
+/// The `limit` newest source projections (`limit == 0` means unlimited):
+/// descending by time, then by id, untimed ones last, together with whether
+/// at least one further projection exists past `limit`.
 ///
 /// Times are read newest first from the receipt and block timestamp
-/// attributes and the reading stops at `limit`, so a listing costs the
-/// projections it shows and those that share their times. Untimed
-/// projections are enumerated only when fewer than `limit` are timed.
-fn newest_projections(facts: &FactArchive, limit: usize) -> Vec<Id> {
+/// attributes, bounding admitted output at `limit + 1` (a time tie still
+/// builds its full candidate set). When timed projections exceed `limit`,
+/// untimed projections are skipped; when timed projections equal `limit`,
+/// untimed projections are probed only until the first match without sorting.
+fn newest_projections(facts: &FactArchive, limit: usize) -> (Vec<Id>, bool) {
+    let target = if limit == 0 {
+        usize::MAX
+    } else {
+        limit.saturating_add(1)
+    };
     let mut receipts = facts
         .iter_attribute_value_entities_rev(
             &archive_schema::source_projection::source_timestamp.id(),
@@ -1707,7 +1728,7 @@ fn newest_projections(facts: &FactArchive, limit: usize) -> Vec<Id> {
         }]))
     };
     let mut listed = Vec::new();
-    while listed.len() < limit {
+    while listed.len() < target {
         let Some(raw) = [receipts.peek(), blocks.peek()]
             .into_iter()
             .flatten()
@@ -1746,10 +1767,19 @@ fn newest_projections(facts: &FactArchive, limit: usize) -> Vec<Id> {
                 .filter(|projection| {
                     is_projection(*projection) && projection_time(facts, *projection) == Some(lower)
                 })
-                .take(limit - listed.len()),
+                .take(target - listed.len()),
         );
     }
-    if listed.len() < limit {
+    let mut truncated = limit > 0 && listed.len() > limit;
+    if limit > 0 && listed.len() == limit {
+        truncated = find!(
+            projection: Id,
+            pattern!(facts, [{
+                ?projection @ metadata::tag: &archive_schema::source_projection::KIND
+            }])
+        )
+        .any(|projection| projection_time(facts, projection).is_none());
+    } else if listed.len() < target {
         let mut untimed: Vec<Id> = find!(
             projection: Id,
             pattern!(facts, [{
@@ -1760,9 +1790,13 @@ fn newest_projections(facts: &FactArchive, limit: usize) -> Vec<Id> {
         .collect();
         untimed.sort_unstable_by(|left, right| right.cmp(left));
         untimed.dedup();
-        listed.extend(untimed.into_iter().take(limit - listed.len()));
+        listed.extend(untimed.into_iter().take(target - listed.len()));
+        truncated = limit > 0 && listed.len() > limit;
     }
-    listed
+    if truncated {
+        listed.truncate(limit);
+    }
+    (listed, truncated)
 }
 
 /// [`resolve_archive_prefix`] over the archive's projections and nodes.
@@ -2139,9 +2173,14 @@ fn run_search(
             .into_iter()
             .map(move |block| (block, score))
         })
-        .filter(|(block, _)| shown.insert(*block))
-        .take(limit);
+        .filter(|(block, _)| shown.insert(*block));
+    let mut emitted = 0usize;
+    let mut truncated = false;
     for (block, score) in hits {
+        if limit > 0 && emitted >= limit {
+            truncated = true;
+            break;
+        }
         let receipts: BTreeSet<_> = find!(
             receipt: Id,
             pattern!(&facts, [{
@@ -2175,6 +2214,12 @@ fn run_search(
             "{score:.4} {block:X} receipt {}{turn} {}",
             receipt_ids.join(","),
             block_snippet(&facts, observed.snapshot(), block, reading)?,
+        ))?;
+        emitted += 1;
+    }
+    if truncated {
+        out.line(format!(
+            "(showing top {emitted} matching archive node(s); more exist — pass a larger limit or limit=0 for all)"
         ))?;
     }
     Ok(())
@@ -4940,8 +4985,9 @@ mod tests {
     }
 
     /// The listing as it was before it read times newest first: every
-    /// projection's time, sorted, then the first `limit`.
-    fn all_projections_newest_first(facts: &FactArchive, limit: usize) -> Vec<Id> {
+    /// projection's time, sorted, then the first `limit` (`0` = unlimited),
+    /// paired with whether any projection was truncated.
+    fn all_projections_newest_first(facts: &FactArchive, limit: usize) -> (Vec<Id>, bool) {
         let mut rows: Vec<_> = find!(
             projection: Id,
             pattern!(facts, [{
@@ -4951,10 +4997,15 @@ mod tests {
         .map(|projection| (projection_time(facts, projection), projection))
         .collect();
         rows.sort_unstable_by(|left, right| right.cmp(left));
-        rows.into_iter()
-            .take(limit)
+        let total = rows.len();
+        let take_count = if limit == 0 { total } else { limit.min(total) };
+        let truncated = limit > 0 && total > limit;
+        let ids = rows
+            .into_iter()
+            .take(take_count)
             .map(|(_, projection)| projection)
-            .collect()
+            .collect();
+        (ids, truncated)
     }
 
     #[test]
@@ -5042,6 +5093,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn newest_projections_detects_single_trailing_untimed_at_exact_timed_limit() {
+        use triblespace::core::blob::encodings::succinctarchive::{SuccinctArchive, UnionArchive};
+        use triblespace::core::trible::TribleSet;
+        use triblespace::prelude::inlineencodings::NsTAIInterval;
+        use triblespace::prelude::{entity, fucid};
+
+        let at = |ns: i128| -> Inline<NsTAIInterval> {
+            let epoch = Epoch::from_tai_duration(hifitime::Duration::from_total_nanoseconds(ns));
+            (epoch, epoch).try_to_inline().unwrap()
+        };
+        let mut timed_only = TribleSet::new();
+        let p1 = fucid();
+        let p2 = fucid();
+        timed_only += entity! { &p1 @
+            metadata::tag: &archive_schema::source_projection::KIND,
+            archive_schema::source_projection::source_timestamp: at(10),
+        }
+        .into_facts();
+        timed_only += entity! { &p2 @
+            metadata::tag: &archive_schema::source_projection::KIND,
+            archive_schema::source_projection::source_timestamp: at(20),
+        }
+        .into_facts();
+        let facts_timed: FactArchive = UnionArchive::new(vec![SuccinctArchive::from(&timed_only)]);
+        let (ids, trunc) = newest_projections(&facts_timed, 2);
+        assert_eq!(ids, vec![p2.id, p1.id]);
+        assert!(!trunc, "exact 2 timed projections with 0 untimed must not warn");
+
+        let mut with_untimed = timed_only;
+        let p_untimed = fucid();
+        with_untimed += entity! { &p_untimed @
+            metadata::tag: &archive_schema::source_projection::KIND,
+        }
+        .into_facts();
+        let facts_mixed: FactArchive =
+            UnionArchive::new(vec![SuccinctArchive::from(&with_untimed)]);
+        let (ids_mixed, trunc_mixed) = newest_projections(&facts_mixed, 2);
+        assert_eq!(ids_mixed, vec![p2.id, p1.id]);
+        assert!(
+            trunc_mixed,
+            "2 timed + 1 untimed at limit=2 must report truncation without rendering untimed"
+        );
+        let (ids_all, trunc_all) = newest_projections(&facts_mixed, 0);
+        assert_eq!(ids_all, vec![p2.id, p1.id, p_untimed.id]);
+        assert!(!trunc_all, "limit=0 must return all projections with no truncation");
+    }
+
+    #[test]
+    fn search_deduplicates_multi_fact_block_and_ignores_unheld_payload_for_truncation() {
+        use crate::blockdag;
+        use triblespace::prelude::entity;
+
+        let fixture = fixture();
+        let fact_a = blockdag::text_fact(
+            archive_schema::content_fact::modality::TEXT,
+            archive_schema::content_fact::direction::IN,
+            "quasar first fact on same block",
+        )
+        .unwrap();
+        let fact_b = blockdag::text_fact(
+            archive_schema::content_fact::modality::TEXT,
+            archive_schema::content_fact::direction::IN,
+            "quasar second fact on same block",
+        )
+        .unwrap();
+        let fact_b_id = fact_b.root().unwrap();
+        let orphan_fact = blockdag::text_fact(
+            archive_schema::content_fact::modality::TEXT,
+            archive_schema::content_fact::direction::IN,
+            "quasar orphan unheld fact",
+        )
+        .unwrap();
+        let block = blockdag::block([], None, fact_a).unwrap();
+        let block_id = block.root().unwrap();
+        let mut fragment = blockdag::source_projection(
+            archive_schema::source_projection::SOURCE_CODEX,
+            "multi-fact/source",
+            b"raw".to_vec(),
+            block,
+        )
+        .unwrap();
+        fragment += fact_b;
+        fragment += orphan_fact;
+        fragment += entity! { triblespace::core::id::ExclusiveId::force_ref(&block_id) @
+            archive_schema::block::holds: &fact_b_id,
+        };
+        let signer = load_signer(&fixture.pile, Some(&fixture.key)).unwrap();
+        let mut pile = open_pile_strict(&fixture.pile).unwrap();
+        let collection = open_configured(
+            &mut pile,
+            archive_schema::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        pile.commit(collection, &signer, fragment).unwrap();
+        pile.close().unwrap();
+
+        archive_collection::ensure_succinct_index(&fixture.pile, Some(&fixture.key)).unwrap();
+        archive_collection::ensure_bm25_index(&fixture.pile, Some(&fixture.key)).unwrap();
+
+        let one = printed(|out| run_search(storage(&fixture), "quasar", 1, Reading::default(), out))
+            .unwrap();
+        assert_eq!(one.lines().count(), 1, "{one}");
+        assert!(
+            !one.contains("(showing top "),
+            "second fact on the same block and unheld payload must not trigger truncation: {one}"
+        );
+        let zero =
+            printed(|out| run_search(storage(&fixture), "quasar", 0, Reading::default(), out))
+                .unwrap();
+        assert_eq!(zero, one);
     }
 
     #[test]

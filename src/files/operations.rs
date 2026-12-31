@@ -1001,14 +1001,10 @@ fn cmd_list<P: TriblePattern>(
     let mut entries: Vec<(String, String, String, Vec<String>)> = Vec::new();
     let mut truncated = false;
 
-    for (eid, h) in find!(
+    'files: for (eid, h) in find!(
         (eid: Id, h: FileHandle),
         pattern!(space, [{ ?eid @ metadata::tag: &KIND_FILE, file::content: ?h }])
     ) {
-        if limit > 0 && entries.len() >= limit {
-            truncated = true;
-            break;
-        }
         // Filter by content handle across the file, ancestor directories, and
         // enclosing imports, so a file the filter drops costs no blob fetch.
         let bearers = tag_bearers_of(space, eid);
@@ -1019,6 +1015,13 @@ fn cmd_list<P: TriblePattern>(
         }) {
             continue;
         }
+        // Once at the row cap with no non-empty MIME filter, every tag-matching
+        // file yields at least one row (`or_absent` supplies "?"), so confirm
+        // truncation without reading its media-type, name, or tag blobs.
+        if limit > 0 && entries.len() >= limit && filter_mime.is_none_or(str::is_empty) {
+            truncated = true;
+            break;
+        }
         let mimes: Vec<String> = or_absent(media_types_of(space, reader, eid)?, "?")
             .into_iter()
             .filter(|mime| filter_mime.is_none_or(|prefix| mime.starts_with(prefix)))
@@ -1026,12 +1029,20 @@ fn cmd_list<P: TriblePattern>(
         if mimes.is_empty() {
             continue;
         }
+        if limit > 0 && entries.len() >= limit {
+            truncated = true;
+            break;
+        }
         let names = or_absent(names_of(space, reader, eid)?, "?");
         let tags = tags_of_bearers(space, reader, &bearers, filter_tags);
 
         let hash = handle_hex(h);
         for mime in &mimes {
             for name in &names {
+                if limit > 0 && entries.len() >= limit {
+                    truncated = true;
+                    break 'files;
+                }
                 entries.push((hash.clone(), name.clone(), mime.clone(), tags.clone()));
             }
         }
@@ -1781,7 +1792,13 @@ fn cmd_similar<P: TriblePattern>(
         })
         .collect();
     hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    hits.truncate(options.limit);
+    let total = hits.len();
+    let take_count = if options.limit == 0 {
+        total
+    } else {
+        options.limit.min(total)
+    };
+    hits.truncate(take_count);
     let partial = scores.partial_note("Files");
     if hits.is_empty() {
         out.line(format!("no files similar to {label}"))?;
@@ -1812,6 +1829,11 @@ fn cmd_similar<P: TriblePattern>(
         };
         out.line(format!(
             "  {cos:.3}  {name}  ({mime})  {hash}{tagstr}{others}"
+        ))?;
+    }
+    if take_count < total {
+        out.line(format!(
+            "(showing {take_count} of {total} similar hit(s); pass a larger limit or limit=0 for all)"
         ))?;
     }
     if let Some(note) = partial {
@@ -4270,6 +4292,117 @@ mod residual_tests {
         let all = files.list_limited(&[], None, 0).unwrap().value;
         assert!(!all.contains("showing first"), "{all}");
         assert_eq!(all.lines().count(), 3, "{all}");
+        let empty_mime_capped = files.list_limited(&[], Some(""), 2).unwrap().value;
+        assert!(
+            empty_mime_capped.contains("showing first 2 matching file row(s); more exist"),
+            "{empty_mime_capped}"
+        );
+        storage.close().unwrap();
+    }
+
+    #[test]
+    fn list_limited_respects_filters_and_multi_reading_rows_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("files-limit-exact.pile");
+        let key_path = dir.path().join("files.key");
+        std::fs::File::create(&pile_path).unwrap();
+        triblespace::core::signing_key_file::init_typed(
+            &key_path,
+            triblespace::core::signing::SCHEME_ML_DSA_44,
+        )
+        .unwrap();
+        let storage = Storage::shared_local(pile_path, Some(key_path));
+        let files = Files::with_storage(storage.clone());
+
+        // Populate matching and non-matching files across tags and MIMEs so
+        // non-matching entities exist after matching ones in find! order.
+        for i in 0..8 {
+            let is_wanted = i == 0 || i == 3;
+            let tags: &[String] = if is_wanted {
+                &["wanted".to_owned()]
+            } else {
+                &["other".to_owned()]
+            };
+            let mime = if is_wanted { "image/png" } else { "text/plain" };
+            files
+                .add_bytes(
+                    anybytes::Bytes::from(format!("payload-{i}").into_bytes()),
+                    &format!("f{i}.bin"),
+                    mime,
+                    tags,
+                )
+                .unwrap();
+        }
+
+        // Exact fit under tag filter: 2 matching + 6 non-matching must NOT warn.
+        let tag_exact = files
+            .list_limited(&["wanted".to_owned()], None, 2)
+            .unwrap()
+            .value;
+        assert!(!tag_exact.contains("more exist"), "{tag_exact}");
+        assert_eq!(tag_exact.lines().count(), 2, "{tag_exact}");
+
+        // Exact fit under MIME filter: 2 image/png + 6 text/plain must NOT warn.
+        let mime_exact = files.list_limited(&[], Some("image/"), 2).unwrap().value;
+        assert!(!mime_exact.contains("more exist"), "{mime_exact}");
+        assert_eq!(mime_exact.lines().count(), 2, "{mime_exact}");
+
+        // Cap below filtered match count MUST warn.
+        let mime_one = files.list_limited(&[], Some("image/"), 1).unwrap().value;
+        assert!(
+            mime_one.contains("showing first 1 matching file row(s); more exist"),
+            "{mime_one}"
+        );
+
+        // Single file with two observed names: limit=1 emits 1 row + footer,
+        // limit=2 emits both rows with no footer.
+        with_files_access(&storage, true, |writer, collection, _| {
+            let mut frag = Fragment::empty();
+            let content: FileHandle = frag.put(b"multi-reading".to_vec());
+            let name_a: TextHandle = frag.put("alpha.txt");
+            let name_b: TextHandle = frag.put("beta.txt");
+            let mt = entity! {
+                metadata::tag: &crate::schemas::files::KIND_MEDIA_TYPE,
+                metadata::name: "text/csv",
+            };
+            let mt_id = mt.root().unwrap();
+            frag += mt;
+            frag += entity! {
+                metadata::tag: &KIND_FILE,
+                file::content: content,
+                file::name: name_a,
+                file::name: name_b,
+                file::media_type: &mt_id,
+                file::tag: "multi",
+            };
+            writer.commit(collection, frag)?;
+            ensure_files_after_commit(writer, collection)
+        })
+        .unwrap();
+
+        let multi_one = files
+            .list_limited(&["multi".to_owned()], None, 1)
+            .unwrap()
+            .value;
+        assert!(
+            multi_one.contains("showing first 1 matching file row(s); more exist"),
+            "{multi_one}"
+        );
+        assert_eq!(
+            multi_one
+                .lines()
+                .filter(|line| !line.starts_with("(showing first "))
+                .count(),
+            1,
+            "{multi_one}"
+        );
+        let multi_two = files
+            .list_limited(&["multi".to_owned()], None, 2)
+            .unwrap()
+            .value;
+        assert!(!multi_two.contains("more exist"), "{multi_two}");
+        assert_eq!(multi_two.lines().count(), 2, "{multi_two}");
+
         storage.close().unwrap();
     }
 }

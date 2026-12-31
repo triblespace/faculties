@@ -3784,6 +3784,163 @@ mod tests {
         fixture.storage.close().unwrap();
     }
 
+    #[test]
+    fn files_similar_treats_zero_limit_as_unlimited_and_reports_truncation() {
+        if !isolated("files_similar_treats_zero_limit_as_unlimited_and_reports_truncation") {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+        // Add a second holder of the exact TAXES content: two file entities
+        // holding one content count as ONE hit, never two.
+        fixture
+            .files
+            .add_bytes(
+                anybytes::Bytes::from_source(TAXES.to_vec()),
+                "taxes-copy.txt",
+                "text/plain",
+                &[],
+            )
+            .unwrap();
+        let note = fixture.note();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        // Query by note.txt: excludes own content, leaving 1 distinct hit
+        // (TAXES, held by 2 files). limit=1 is an exact fit -> NO footer.
+        let id_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                text_of(|out| {
+                    fixture.files.similar(
+                        &crate::files::operations::SimilarityOptions {
+                            id: Some(&note),
+                            text: None,
+                            floor: None,
+                            limit: 1,
+                            tags: &[],
+                        },
+                        out,
+                    )
+                })
+            })
+        })
+        .unwrap();
+        assert!(id_one.contains("(+1 more holding it)"), "{id_one}");
+        assert!(
+            !id_one.contains("(showing "),
+            "two holders of one content are one hit, so limit=1 must not warn: {id_one}"
+        );
+
+        // Add a third distinct indexed content, plus one unindexed content
+        // (so scores.partial_note("Files") is active alongside truncation).
+        fixture
+            .files
+            .add_bytes(
+                anybytes::Bytes::from_source(b"extra invoice content".to_vec()),
+                "invoice.txt",
+                "text/plain",
+                &[],
+            )
+            .unwrap();
+        seed_synthetic_wemm_indexes(&fixture.storage, fixture.identity);
+        fixture
+            .files
+            .add_bytes(
+                anybytes::Bytes::from_source(b"unindexed pending content".to_vec()),
+                "pending.txt",
+                "text/plain",
+                &[],
+            )
+            .unwrap();
+
+        // Query by text: 3 distinct indexed contents (TAXES, NOTE, invoice).
+        let text_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                text_of(|out| {
+                    fixture.files.similar(
+                        &crate::files::operations::SimilarityOptions {
+                            id: None,
+                            text: Some("tax receipts"),
+                            floor: None,
+                            limit: 1,
+                            tags: &[],
+                        },
+                        out,
+                    )
+                })
+            })
+        })
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+
+        assert!(
+            text_one.contains("(showing 1 of 3 similar hit(s); pass a larger limit or limit=0 for all)"),
+            "{text_one}"
+        );
+        assert!(
+            text_one.contains("(partial: 1 Files commit(s) have no WeMM rows yet"),
+            "partial-index note must stay visible beside truncation footer: {text_one}"
+        );
+
+        // Cached query with limit=3 (exact fit) and limit=0 (unlimited): both
+        // return all 3 hits with no truncation footer.
+        for lim in [3usize, 0usize] {
+            let full = forbid_in_process_load(|| {
+                resident::with_wait(Duration::ZERO, || {
+                    text_of(|out| {
+                        fixture.files.similar(
+                            &crate::files::operations::SimilarityOptions {
+                                id: None,
+                                text: Some("tax receipts"),
+                                floor: None,
+                                limit: lim,
+                                tags: &[],
+                            },
+                            out,
+                        )
+                    })
+                })
+            })
+            .unwrap();
+            assert!(!full.contains("(showing "), "limit={lim}: {full}");
+            let hit_lines = full
+                .lines()
+                .filter(|line| line.starts_with("  "))
+                .count();
+            assert_eq!(hit_lines, 3, "limit={lim}: {full}");
+        }
+
+        // Unmatched tag filter with limit=0 still prints no-match cleanly.
+        let none = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || {
+                text_of(|out| {
+                    fixture.files.similar(
+                        &crate::files::operations::SimilarityOptions {
+                            id: None,
+                            text: Some("tax receipts"),
+                            floor: Some(1.0),
+                            limit: 0,
+                            tags: &["nonexistent-tag".to_owned()],
+                        },
+                        out,
+                    )
+                })
+            })
+        })
+        .unwrap();
+        assert!(none.contains("no files similar to"), "{none}");
+        assert!(!none.contains("(showing "), "{none}");
+        fixture.storage.close().unwrap();
+    }
+
     /// `mail similar --text` finds a mail by meaning, sharing no word with
     /// the query, through the resident maintainer and binding nothing: the
     /// stand-in embeds "where is my package" on the axis of the parcel
