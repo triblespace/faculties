@@ -3719,3 +3719,421 @@ pub mod caller;
         def2.answers
     );
 }
+
+#[test]
+fn code_navigate_algebraic_tuples_borrowed_collections_and_ref_future() {
+    let types_rs = r#"use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+#[derive(Copy, Clone)]
+pub struct Inner;
+
+#[derive(Copy, Clone)]
+pub struct Other;
+
+pub trait Do {
+    fn run(&self);
+}
+
+impl Do for Inner {
+    fn run(&self) {}
+}
+
+impl Other {
+    pub fn run(&self) {}
+}
+
+pub trait Pick {
+    fn unwrap(self) -> Other;
+}
+
+impl Pick for &Option<Inner> {
+    fn unwrap(self) -> Other {
+        Other
+    }
+}
+
+pub trait RefFutPick {
+    fn unwrap(self) -> Other;
+}
+
+impl<F: Future> RefFutPick for &F {
+    fn unwrap(self) -> Other {
+        Other
+    }
+}
+
+pub struct Slot(pub Option<Inner>, pub u8);
+
+pub struct Wrap(pub Inner, pub u8);
+
+impl Wrap {
+    pub fn make(inner: Inner) -> Self {
+        Self(inner, 1)
+    }
+}
+
+pub type OptInner = Option<Inner>;
+pub type RefOptInner<'a> = &'a OptInner;
+pub type MyInner = Inner;
+pub type MyPair = (MyInner, u8);
+
+pub struct RefFut;
+
+impl Future for &RefFut {
+    type Output = Other;
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Other> {
+        Poll::Ready(Other)
+    }
+}
+
+pub fn make_opt_pair() -> Option<(Inner, u8)> {
+    Some((Inner, 1))
+}
+
+pub fn make_pair() -> (Inner, u8) {
+    (Inner, 1)
+}
+
+pub async fn fetch_pair() -> Result<(Inner, u8), ()> {
+    Ok((Inner, 1))
+}
+
+pub async fn get_opt() -> Option<Inner> {
+    Some(Inner)
+}
+"#;
+    let caller_rs = r#"use crate::types::{
+    Do, Inner, MyPair, Other, Pick, RefFut, RefFutPick, RefOptInner, Slot, Wrap, fetch_pair,
+    get_opt, make_opt_pair, make_pair,
+};
+
+pub fn borrowed_tuple_destructure_option_unwrap(t: &(Option<Inner>, u8)) {
+    let (a, _) = t;
+    a.unwrap().run();
+}
+
+pub fn borrowed_tuple_field_option_unwrap(t: &(Option<Inner>, u8)) {
+    t.0.unwrap().run();
+}
+
+pub fn borrowed_tuple_ref_pat_option_unwrap(t: &(Option<Inner>, u8)) {
+    let &(b, _) = t;
+    b.unwrap().run();
+}
+
+pub fn borrowed_tuple_literal_destructure_option_unwrap(opt: Option<Inner>) {
+    let (a, _) = &(opt, 0u8);
+    a.unwrap().run();
+}
+
+pub fn owned_tuple_ref_binding_option_unwrap(opt: Option<Inner>) {
+    let (ref a, _) = (opt, 0u8);
+    a.unwrap().run();
+}
+
+pub fn borrowed_tuple_struct_pat_option_unwrap(w: &Slot) {
+    let Slot(a, _) = w;
+    a.unwrap().run();
+}
+
+pub fn borrowed_vec_for_option_unwrap(v: &Vec<Option<Inner>>) {
+    for a in v {
+        a.unwrap().run();
+    }
+}
+
+pub fn borrowed_vec_index_option_unwrap(v: &Vec<Option<Inner>>) {
+    v[0].unwrap().run();
+}
+
+pub fn owned_vec_ref_for_option_unwrap(v: Vec<Option<Inner>>) {
+    for a in &v {
+        a.unwrap().run();
+    }
+}
+
+pub fn borrowed_slice_for_option_unwrap(s: &[Option<Inner>]) {
+    for a in s {
+        a.unwrap().run();
+    }
+}
+
+pub fn borrowed_vec_tuple_for_option_unwrap(v: &Vec<(Option<Inner>, u8)>) {
+    for (a, _) in v {
+        a.unwrap().run();
+    }
+}
+
+pub fn nested_borrowed_option_match_unwrap(o: &Option<Option<Inner>>) {
+    if let Some(a) = o {
+        a.unwrap().run();
+    }
+}
+
+pub fn nested_owned_option_ref_match_unwrap(o: Option<Option<Inner>>) {
+    if let Some(ref a) = o {
+        a.unwrap().run();
+    }
+}
+
+pub fn ref_alias_option_unwrap(x: RefOptInner<'_>) {
+    x.unwrap().run();
+}
+
+pub async fn ref_future_await(rf: &RefFut) {
+    rf.await.run();
+}
+
+pub fn ref_async_fn_future_unwrap() {
+    let f = get_opt();
+    (&f).unwrap().run();
+}
+
+pub fn tuple_rest_leading_skip(t: (Inner, Inner, Other)) {
+    let (.., x) = t;
+    x.run();
+}
+
+pub fn tuple_rest_middle_skip(t: (Inner, Inner, Inner, Other)) {
+    let (_, .., b) = t;
+    b.run();
+}
+
+pub fn tuple_type_annotation_erasure(a: &Inner) {
+    let (x,): (&dyn Do,) = (a,);
+    x.run();
+}
+
+pub fn tuple_mixed_annotation_erased_slot(a: &Inner) {
+    let (x, _): (&dyn Do, &Inner) = (a, a);
+    x.run();
+}
+
+pub fn tuple_struct_field_access(w: &Slot) {
+    w.0.unwrap().run();
+}
+
+pub fn tuple_struct_constructor_field() {
+    let w = Wrap(Inner, 1u8);
+    w.0.run();
+}
+
+pub fn tuple_struct_self_constructor_field() {
+    let w = Wrap::make(Inner);
+    w.0.run();
+}
+
+pub fn tuple_literal_field_access() {
+    let t = (make_pair().0, 0u8);
+    t.0.run();
+}
+
+pub fn tuple_literal_destructure() {
+    let t = (Inner, 0u8);
+    let (a, _) = t;
+    a.run();
+}
+
+pub fn tuple_rest_before_dots(t: (Inner, Other, Other)) {
+    let (first, ..) = t;
+    first.run();
+}
+
+pub fn tuple_mixed_annotation_concrete_slot(a: &Inner) {
+    let (_, y): (&dyn Do, &Inner) = (a, a);
+    y.run();
+}
+
+pub fn owned_vec_option_for_unwrap(v: Vec<Option<Inner>>) {
+    for a in v {
+        a.unwrap().run();
+    }
+}
+
+pub fn borrowed_vec_option_for_match(v: &Vec<Option<Inner>>) {
+    for a in v {
+        if let Some(i) = a {
+            i.run();
+        }
+    }
+}
+
+pub fn borrowed_nested_option_double_match(o: &Option<Option<Inner>>) {
+    if let Some(Some(i)) = o {
+        i.run();
+    }
+}
+
+pub fn vec_of_tuples_for_destructure(v: Vec<(Inner, u8)>) {
+    for (i, _) in v {
+        i.run();
+    }
+}
+
+pub fn option_of_tuple_unwrap_destructure() {
+    let (i, _) = make_opt_pair().unwrap();
+    i.run();
+}
+
+pub async fn async_fn_result_of_tuple_await_unwrap() {
+    let (i, _) = fetch_pair().await.unwrap();
+    i.run();
+}
+
+pub fn chained_tuple_type_alias(p: MyPair) {
+    p.0.run();
+}
+
+pub fn tuple_param_pattern((i, _): (Inner, u8)) {
+    i.run();
+}
+"#;
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", "pub mod types;\npub mod caller;\n".to_owned()),
+        ("src/types.rs", types_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel = |fn_name: &str, needle: &str, method: &str| -> Selection {
+        let lines: Vec<&str> = caller_rs.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(&format!("fn {fn_name}(")))
+            .unwrap_or_else(|| panic!("missing fn {fn_name}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if let Some(pos) = line.find(needle) {
+                let mrel = needle
+                    .rfind(&format!(".{method}("))
+                    .map(|p| p + 1)
+                    .unwrap_or_else(|| panic!("missing .{method}( in {needle}"));
+                let line_no = start + offset + 1;
+                let col = pos + mrel + 1;
+                return select(&format!("src/caller.rs:{line_no}:{col}"));
+            }
+        }
+        panic!("missing {needle} in {fn_name}");
+    };
+    let find_site = |marker: &str, method: &str| -> String {
+        let lines: Vec<&str> = types_rs.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker {marker}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if line.contains("fn ") && line.contains(method) {
+                let line_no = start + offset + 1;
+                let col = line.find(method).unwrap() + 1;
+                return format!("src/types.rs:{line_no}:{col}-{line_no}:{}", col + method.len());
+            }
+        }
+        panic!("missing {method} after {marker}");
+    };
+    let inner_run = find_site("impl Do for Inner", "run");
+    let other_run = find_site("impl Other", "run");
+
+    // All 20 negative controls MUST stay unresolved ("method"), never falsely binding to Inner::run:
+    for (fn_name, needle) in [
+        ("borrowed_tuple_destructure_option_unwrap", "a.unwrap().run()"),
+        ("borrowed_tuple_field_option_unwrap", "t.0.unwrap().run()"),
+        ("borrowed_tuple_ref_pat_option_unwrap", "b.unwrap().run()"),
+        ("borrowed_tuple_literal_destructure_option_unwrap", "a.unwrap().run()"),
+        ("owned_tuple_ref_binding_option_unwrap", "a.unwrap().run()"),
+        ("borrowed_tuple_struct_pat_option_unwrap", "a.unwrap().run()"),
+        ("borrowed_vec_for_option_unwrap", "a.unwrap().run()"),
+        ("borrowed_vec_index_option_unwrap", "v[0].unwrap().run()"),
+        ("owned_vec_ref_for_option_unwrap", "a.unwrap().run()"),
+        ("borrowed_slice_for_option_unwrap", "a.unwrap().run()"),
+        ("borrowed_vec_tuple_for_option_unwrap", "a.unwrap().run()"),
+        ("nested_borrowed_option_match_unwrap", "a.unwrap().run()"),
+        ("nested_owned_option_ref_match_unwrap", "a.unwrap().run()"),
+        ("ref_alias_option_unwrap", "x.unwrap().run()"),
+        ("ref_future_await", "rf.await.run()"),
+        ("ref_async_fn_future_unwrap", "(&f).unwrap().run()"),
+        ("tuple_rest_leading_skip", "x.run()"),
+        ("tuple_rest_middle_skip", "b.run()"),
+        ("tuple_type_annotation_erasure", "x.run()"),
+        ("tuple_mixed_annotation_erased_slot", "x.run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // All 15 positive controls MUST bind uniquely to Inner::run:
+    for (fn_name, needle) in [
+        ("tuple_struct_field_access", "w.0.unwrap().run()"),
+        ("tuple_struct_constructor_field", "w.0.run()"),
+        ("tuple_struct_self_constructor_field", "w.0.run()"),
+        ("tuple_literal_field_access", "t.0.run()"),
+        ("tuple_literal_destructure", "a.run()"),
+        ("tuple_rest_before_dots", "first.run()"),
+        ("tuple_mixed_annotation_concrete_slot", "y.run()"),
+        ("owned_vec_option_for_unwrap", "a.unwrap().run()"),
+        ("borrowed_vec_option_for_match", "i.run()"),
+        ("borrowed_nested_option_double_match", "i.run()"),
+        ("vec_of_tuples_for_destructure", "i.run()"),
+        ("option_of_tuple_unwrap_destructure", "i.run()"),
+        ("async_fn_result_of_tuple_await_unwrap", "i.run()"),
+        ("chained_tuple_type_alias", "p.0.run()"),
+        ("tuple_param_pattern", "i.run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_run,
+            "{fn_name} ({needle}) should bind uniquely to Inner::run, got {:?}",
+            def.answers
+        );
+    }
+
+    // Incremental cross-file provenance check: changing both `Wrap(pub Inner, pub u8)` and
+    // `make_pair() -> (Inner, u8)` in `src/types.rs` to `Other` must invalidate the
+    // tuple-struct and synthetic-tuple-literal calls in untouched `src/caller.rs` and
+    // rebind them cleanly to `Other::run`.
+    let updated_types = types_rs
+        .replace("pub struct Wrap(pub Inner, pub u8);", "pub struct Wrap(pub Other, pub u8);")
+        .replace(
+            "pub fn make(inner: Inner) -> Self {
+        Self(inner, 1)
+    }",
+            "pub fn make(inner: Other) -> Self {
+        Self(inner, 1)
+    }",
+        )
+        .replace(
+            "pub fn make_pair() -> (Inner, u8) {
+    (Inner, 1)
+}",
+            "pub fn make_pair() -> (Other, u8) {
+    (Other, 1)
+}",
+        );
+    assert_ne!(updated_types, types_rs);
+    fs::write(fixture.repo.join("src/types.rs"), &updated_types).unwrap();
+    commit_tree(&fixture.repo, "change Wrap and make_pair to Other");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    for (fn_name, needle) in [
+        ("tuple_struct_constructor_field", "w.0.run()"),
+        ("tuple_literal_field_access", "t.0.run()"),
+    ] {
+        let def2 = code.definition(&call_sel(fn_name, needle, "run"), &rev2).unwrap();
+        assert_eq!(
+            bound(&def2),
+            other_run,
+            "after cross-file edit, {fn_name} ({needle}) should rebind to Other::run, got {:?}",
+            def2.answers
+        );
+    }
+}

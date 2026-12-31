@@ -7,21 +7,22 @@
 //! resolution already memoised during ingest — zero second `syn::parse_file`
 //! pass and zero bare short-name type/alias collisions across modules.
 //!
-//! Thirteen positive rules (1 stratum, `max_construct_rank = 0`, verified
+//! Fourteen positive rules (1 stratum, `max_construct_rank = 0`, verified
 //! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
 //! 1. `local_type` — local binding copy propagation (`let y = x;`),
-//! 2. `field_type` — struct field access type propagation (`base.field`),
+//! 2. `field_type` — struct, tuple-struct, and tuple field/element propagation (`base.field`, `base.0`, `let (a, b) = base;`),
 //! 3. `unwrap` — owned `Option`/`Result` inner type propagation (`?`, inherent by-value `.unwrap()`/`.expect(msg)`/`.unwrap_or_default()`/`.unwrap_unchecked()`),
 //! 4. `iter_elem` — language-level `for x in coll` / `coll[i]` element type propagation,
 //! 5. `method_resolve` — `(canonical_recv_type, call_kind:method/arity)` -> in-revision `impl` method declaration,
 //! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`),
 //! 7. `branch_both` — pure Copy-only branch intersection across non-diverging `if`/`match` arms,
 //! 8. `result_ok` — inherent by-value `Result::ok()` converts owned `@Result<T>` -> owned `@Option<T>`,
-//! 9. `ref_of` — `&expr` preserves concrete/collection types while demoting owned `@Option`/`@Result` to borrowed `@&Option`/`@&Result`,
+//! 9. `ref_of` — `&expr` demotes owned wrappers/collections/tuples structurally via `demote_borrowed` and never forwards `@Future`,
 //! 10. `match_unwrap` — `Some(x)`/`Ok(x)` pattern matching unwraps both owned and borrowed `Option`/`Result`,
 //! 11. `await_of` — `.await` unwraps `@Future<T>` produced by `async fn` / `async` impl methods, never exposing `T` before `.await` or passing through non-future `IntoFuture` types,
 //! 12. `async_body_await` — `.await` unwraps a return/macro-free `async { ... }` block's body type without collapsing nested future layers,
-//! 13. `async_body_copy` — local copy propagation of `async { ... }` block futures (`let g = f; g.await`).
+//! 13. `async_body_copy` — local copy propagation of `async { ... }` block futures (`let g = f; g.await`),
+//! 14. `synth_field_type` — populates synthetic tuple-literal slot field types from each element expression (`(a, b)`).
 //!
 //! Each derived positive candidate carries its exact causal [`Prov`] (every
 //! participating AST file plus every cross-file [`Dep`] read through
@@ -178,17 +179,114 @@ pub struct MethodResolution {
     pub firings: usize,
 }
 
-/// Canonical type reference resolved through [`Resolver`].
+/// Recursive algebraic canonical type reference resolved through [`Resolver`].
 ///
-/// Every non-wrapper type key (`head`, `inner_ok`, `inner_elem`) is a canonical
-/// in-revision target key (`"{file}::{module}::{declared}"`), never a bare
-/// short type name.
+/// Every [`TypeRef::Named`] key is a canonical in-revision target key
+/// (`"{file}::{module}::{declared}"`), never a bare short type name.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TypeRef {
-    head: String,
-    inner_ok: Option<String>,
-    inner_elem: Option<String>,
-    is_future: bool,
+pub(crate) enum TypeRef {
+    Named(String),
+    Option(Box<TypeRef>),
+    BorrowedOption(Box<TypeRef>),
+    Result(Box<TypeRef>),
+    BorrowedResult(Box<TypeRef>),
+    Collection {
+        kind: &'static str,
+        elem: Box<TypeRef>,
+    },
+    Tuple {
+        borrowed: bool,
+        elems: Vec<Option<TypeRef>>,
+    },
+    Future(Box<TypeRef>),
+}
+
+impl TypeRef {
+    fn as_named(&self) -> Option<&str> {
+        match self {
+            TypeRef::Named(key) => Some(key.as_str()),
+            _ => None,
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            TypeRef::Named(_) => 1,
+            TypeRef::Option(inner)
+            | TypeRef::BorrowedOption(inner)
+            | TypeRef::Result(inner)
+            | TypeRef::BorrowedResult(inner)
+            | TypeRef::Collection { elem: inner, .. }
+            | TypeRef::Future(inner) => 1 + inner.depth(),
+            TypeRef::Tuple { elems, .. } => {
+                1 + elems
+                    .iter()
+                    .flatten()
+                    .map(TypeRef::depth)
+                    .max()
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    fn canonical_key(&self) -> String {
+        match self {
+            TypeRef::Named(key) => key.clone(),
+            TypeRef::Option(inner) => format!("@Option<{}>", inner.canonical_key()),
+            TypeRef::BorrowedOption(inner) => format!("@&Option<{}>", inner.canonical_key()),
+            TypeRef::Result(inner) => format!("@Result<{}>", inner.canonical_key()),
+            TypeRef::BorrowedResult(inner) => format!("@&Result<{}>", inner.canonical_key()),
+            TypeRef::Collection { kind, elem } => format!("@{kind}[{}]", elem.canonical_key()),
+            TypeRef::Tuple { borrowed, elems } => {
+                let prefix = if *borrowed { "@&Tuple" } else { "@Tuple" };
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| e.as_ref().map_or_else(|| "_".to_owned(), TypeRef::canonical_key))
+                    .collect();
+                format!("{prefix}<{}>", parts.join(","))
+            }
+            TypeRef::Future(inner) => format!("@Future<{}>", inner.canonical_key()),
+        }
+    }
+
+    /// Structurally demote a type under `&T` / `ref` / borrowed iteration:
+    /// - concrete `Named` types stay transparent for `&self` method dispatch,
+    /// - `Option`/`Result` become borrowed and recursively demote their payload
+    ///   (so `&Option<Option<A>>` yields `&Option<A>` under `if let Some(y)`),
+    /// - collections demote their element type (so `&Vec<Option<A>>` and `&[Option<A>]`
+    ///   yield `&Option<A>` in `for` loops),
+    /// - tuples become borrowed and demote every element (match ergonomics on `&(Option<A>, B)`),
+    /// - `Future` returns `None` (`&F` does not implement `Future` / `IntoFuture`).
+    fn demote_borrowed(&self) -> Option<TypeRef> {
+        match self {
+            TypeRef::Named(key) => Some(TypeRef::Named(key.clone())),
+            TypeRef::Option(inner) | TypeRef::BorrowedOption(inner) => {
+                Some(TypeRef::BorrowedOption(Box::new(inner.demote_borrowed()?)))
+            }
+            TypeRef::Result(inner) | TypeRef::BorrowedResult(inner) => {
+                Some(TypeRef::BorrowedResult(Box::new(inner.demote_borrowed()?)))
+            }
+            TypeRef::Collection { kind, elem } => Some(TypeRef::Collection {
+                kind,
+                elem: Box::new(elem.demote_borrowed()?),
+            }),
+            TypeRef::Tuple { elems, .. } => {
+                let demoted: Vec<Option<TypeRef>> = elems
+                    .iter()
+                    .map(|e| e.as_ref().and_then(TypeRef::demote_borrowed))
+                    .collect();
+                if demoted.iter().any(Option::is_some) {
+                    Some(TypeRef::Tuple {
+                        borrowed: true,
+                        elems: demoted,
+                    })
+                } else {
+                    None
+                }
+            }
+            TypeRef::Future(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -230,42 +328,6 @@ fn last_segment_ident(path: &syn::Path) -> Option<String> {
     path.segments.last().map(|s| s.ident.to_string())
 }
 
-fn follow_alias_chain(
-    start_key: &str,
-    aliases: &HashMap<String, AliasEntry>,
-    prov: &mut Prov,
-) -> Option<TypeRef> {
-    let mut key = start_key.to_owned();
-    let mut followed = false;
-    let mut depth = 0usize;
-    while depth < 8 {
-        if let Some(entry) = aliases.get(&key) {
-            followed = true;
-            prov.merge(&entry.prov);
-            if entry.ty.inner_ok.is_some() || entry.ty.inner_elem.is_some() {
-                return Some(entry.ty.clone());
-            }
-            if entry.ty.head == key {
-                break;
-            }
-            key = entry.ty.head.clone();
-            depth += 1;
-        } else {
-            break;
-        }
-    }
-    if followed {
-        Some(TypeRef {
-            head: key,
-            inner_ok: None,
-            inner_elem: None,
-            is_future: false,
-        })
-    } else {
-        None
-    }
-}
-
 /// Resolve a `syn::Type` strictly within `(file, module)` via [`Resolver`],
 /// returning both the canonical [`TypeRef`] and every AST file + [`Dep`] it
 /// relied on.
@@ -275,24 +337,19 @@ fn resolve_type(
     module: &[String],
     self_ty: Option<(&str, &Prov)>,
     aliases: &HashMap<String, AliasEntry>,
-    allow_unresolved_alias_target: bool,
     resolver: &mut Resolver<'_>,
 ) -> Option<(TypeRef, Prov)> {
     match ty {
         Type::Reference(r) => {
-            let (mut tr, prov) = resolve_type(
+            let (tr, prov) = resolve_type(
                 &r.elem,
                 file,
                 module,
                 self_ty,
                 aliases,
-                allow_unresolved_alias_target,
                 resolver,
             )?;
-            if tr.inner_ok.is_some() && !tr.head.starts_with("@&") {
-                tr.head = format!("@&{}", tr.head.trim_start_matches('@'));
-            }
-            Some((tr, prov))
+            Some((tr.demote_borrowed()?, prov))
         }
         Type::Group(g) => resolve_type(
             &g.elem,
@@ -300,7 +357,6 @@ fn resolve_type(
             module,
             self_ty,
             aliases,
-            allow_unresolved_alias_target,
             resolver,
         ),
         Type::Paren(p) => resolve_type(
@@ -309,7 +365,6 @@ fn resolve_type(
             module,
             self_ty,
             aliases,
-            allow_unresolved_alias_target,
             resolver,
         ),
         Type::Ptr(p) => {
@@ -319,13 +374,12 @@ fn resolve_type(
                 module,
                 self_ty,
                 aliases,
-                allow_unresolved_alias_target,
                 resolver,
             )?;
-            if tr.inner_ok.is_some() {
-                return None;
+            match tr {
+                TypeRef::Named(_) => Some((tr, prov)),
+                _ => None,
             }
-            Some((tr, prov))
         }
         Type::Slice(s) => {
             let (elem, prov) = resolve_type(
@@ -334,15 +388,12 @@ fn resolve_type(
                 module,
                 self_ty,
                 aliases,
-                allow_unresolved_alias_target,
                 resolver,
             )?;
             Some((
-                TypeRef {
-                    head: "@Slice".to_owned(),
-                    inner_ok: None,
-                    inner_elem: Some(elem.head),
-                    is_future: false,
+                TypeRef::Collection {
+                    kind: "Slice",
+                    elem: Box::new(elem),
                 },
                 prov,
             ))
@@ -354,18 +405,48 @@ fn resolve_type(
                 module,
                 self_ty,
                 aliases,
-                allow_unresolved_alias_target,
                 resolver,
             )?;
             Some((
-                TypeRef {
-                    head: "@Array".to_owned(),
-                    inner_ok: None,
-                    inner_elem: Some(elem.head),
-                    is_future: false,
+                TypeRef::Collection {
+                    kind: "Array",
+                    elem: Box::new(elem),
                 },
                 prov,
             ))
+        }
+        Type::Tuple(tt) => {
+            if tt.elems.is_empty() {
+                return None;
+            }
+            let mut prov = Prov::default();
+            let mut elems = Vec::with_capacity(tt.elems.len());
+            for elem_ty in &tt.elems {
+                if let Some((etr, eprov)) = resolve_type(
+                    elem_ty,
+                    file,
+                    module,
+                    self_ty,
+                    aliases,
+                    resolver,
+                ) {
+                    prov.merge(&eprov);
+                    elems.push(Some(etr));
+                } else {
+                    elems.push(None);
+                }
+            }
+            if elems.iter().any(Option::is_some) {
+                Some((
+                    TypeRef::Tuple {
+                        borrowed: false,
+                        elems,
+                    },
+                    prov,
+                ))
+            } else {
+                None
+            }
         }
         Type::Path(tp) => {
             if tp.qself.is_some() {
@@ -375,15 +456,7 @@ fn resolve_type(
             let raw = seg.ident.to_string();
             if tp.path.segments.len() == 1 && tp.path.leading_colon.is_none() && raw == "Self" {
                 let (key, sprov) = self_ty?;
-                return Some((
-                    TypeRef {
-                        head: key.to_owned(),
-                        inner_ok: None,
-                        inner_elem: None,
-                        is_future: false,
-                    },
-                    sprov.clone(),
-                ));
+                return Some((TypeRef::Named(key.to_owned()), sprov.clone()));
             }
 
             // First try resolving the path through `Resolver` in `(file, module)`.
@@ -395,32 +468,14 @@ fn resolve_type(
             if let Some(target) = target_opt {
                 let key = canonical_key(&target);
                 if target.kind == "type" {
-                    if let Some(resolved) = follow_alias_chain(&key, aliases, &mut prov) {
-                        return Some((resolved, prov));
-                    }
-                    if allow_unresolved_alias_target {
-                        return Some((
-                            TypeRef {
-                                head: key,
-                                inner_ok: None,
-                                inner_elem: None,
-                                is_future: false,
-                            },
-                            prov,
-                        ));
+                    if let Some(entry) = aliases.get(&key) {
+                        prov.merge(&entry.prov);
+                        return Some((entry.ty.clone(), prov));
                     }
                     return None;
                 }
                 if matches!(target.kind, "struct" | "enum" | "union") {
-                    return Some((
-                        TypeRef {
-                            head: key,
-                            inner_ok: None,
-                            inner_elem: None,
-                            is_future: false,
-                        },
-                        prov,
-                    ));
+                    return Some((TypeRef::Named(key), prov));
                 }
                 return None;
             }
@@ -446,20 +501,17 @@ fn resolve_type(
                 if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                     for arg in &ab.args {
                         if let GenericArgument::Type(inner) = arg {
-                            if let Some((mut res, inner_prov)) = resolve_type(
+                            if let Some((res, inner_prov)) = resolve_type(
                                 inner,
                                 file,
                                 module,
                                 self_ty,
                                 aliases,
-                                allow_unresolved_alias_target,
                                 resolver,
                             ) {
-                                if res.inner_ok.is_some() && !res.head.starts_with("@&") {
-                                    res.head = format!("@&{}", res.head.trim_start_matches('@'));
-                                }
+                                let demoted = res.demote_borrowed()?;
                                 prov.merge(&inner_prov);
-                                return Some((res, prov));
+                                return Some((demoted, prov));
                             }
                         }
                     }
@@ -483,47 +535,56 @@ fn resolve_type(
                             module,
                             self_ty,
                             aliases,
-                            allow_unresolved_alias_target,
                             resolver,
                         )
                     });
-                if matches!(raw.as_str(), "Result" | "Option") {
-                    let (inner, inner_prov) = first_ty?;
-                    prov.merge(&inner_prov);
-                    return Some((
-                        TypeRef {
-                            head: format!("@{raw}"),
-                            inner_ok: Some(inner.head),
-                            inner_elem: None,
-                            is_future: false,
-                        },
-                        prov,
-                    ));
-                }
-                if matches!(
-                    raw.as_str(),
-                    "Vec"
-                        | "VecDeque"
-                        | "BTreeSet"
-                        | "HashSet"
-                        | "IndexSet"
-                        | "SmallVec"
-                        | "IntoIter"
-                        | "Iter"
-                        | "IterMut"
-                        | "Drain"
-                ) {
-                    let (elem, inner_prov) = first_ty?;
-                    prov.merge(&inner_prov);
-                    return Some((
-                        TypeRef {
-                            head: format!("@{raw}"),
-                            inner_ok: None,
-                            inner_elem: Some(elem.head),
-                            is_future: false,
-                        },
-                        prov,
-                    ));
+                match raw.as_str() {
+                    "Option" => {
+                        let (inner, inner_prov) = first_ty?;
+                        prov.merge(&inner_prov);
+                        return Some((TypeRef::Option(Box::new(inner)), prov));
+                    }
+                    "Result" => {
+                        let (inner, inner_prov) = first_ty?;
+                        prov.merge(&inner_prov);
+                        return Some((TypeRef::Result(Box::new(inner)), prov));
+                    }
+                    "Vec" | "VecDeque" | "BTreeSet" | "HashSet" | "IndexSet" | "SmallVec"
+                    | "IntoIter" | "Drain" => {
+                        let kind: &'static str = match raw.as_str() {
+                            "Vec" => "Vec",
+                            "VecDeque" => "VecDeque",
+                            "BTreeSet" => "BTreeSet",
+                            "HashSet" => "HashSet",
+                            "IndexSet" => "IndexSet",
+                            "SmallVec" => "SmallVec",
+                            "IntoIter" => "IntoIter",
+                            _ => "Drain",
+                        };
+                        let (elem, inner_prov) = first_ty?;
+                        prov.merge(&inner_prov);
+                        return Some((
+                            TypeRef::Collection {
+                                kind,
+                                elem: Box::new(elem),
+                            },
+                            prov,
+                        ));
+                    }
+                    "Iter" | "IterMut" => {
+                        let kind: &'static str = if raw == "Iter" { "Iter" } else { "IterMut" };
+                        let (elem, inner_prov) = first_ty?;
+                        let demoted = elem.demote_borrowed()?;
+                        prov.merge(&inner_prov);
+                        return Some((
+                            TypeRef::Collection {
+                                kind,
+                                elem: Box::new(demoted),
+                            },
+                            prov,
+                        ));
+                    }
+                    _ => {}
                 }
             }
             None
@@ -532,66 +593,104 @@ fn resolve_type(
     }
 }
 
-fn register_non_future_type_ref(
+fn register_type_ref(
     facts: &mut TribleSet,
     type_intern: &mut Interner,
+    name_intern: &mut Interner,
+    field_provs: &mut HashMap<(Id, Id, Id), Prov>,
     tr: &TypeRef,
-) -> (Id, String) {
-    if let Some(inner) = &tr.inner_ok {
-        let key = format!("{}<{}>", tr.head, inner);
-        let wid = type_intern.intern(&key);
-        let iid = type_intern.intern(inner);
-        insert_edge(facts, wid, ATTR_MATCH_OK_TYPE, iid);
-        if !tr.head.starts_with("@&") {
-            insert_edge(facts, wid, ATTR_INNER_OK_TYPE, iid);
-            let bwid = type_intern.intern(&format!("@&{}<{}>", tr.head.trim_start_matches('@'), inner));
-            insert_edge(facts, bwid, ATTR_MATCH_OK_TYPE, iid);
-            insert_edge(facts, wid, ATTR_BORROWED_TYPE, bwid);
-            insert_edge(facts, bwid, ATTR_BORROWED_TYPE, bwid);
-            if tr.head == "@Result" {
-                let opt_wid = type_intern.intern(&format!("@Option<{inner}>"));
-                insert_edge(facts, opt_wid, ATTR_MATCH_OK_TYPE, iid);
-                insert_edge(facts, opt_wid, ATTR_INNER_OK_TYPE, iid);
-                let b_opt_wid = type_intern.intern(&format!("@&Option<{inner}>"));
-                insert_edge(facts, b_opt_wid, ATTR_MATCH_OK_TYPE, iid);
-                insert_edge(facts, opt_wid, ATTR_BORROWED_TYPE, b_opt_wid);
-                insert_edge(facts, b_opt_wid, ATTR_BORROWED_TYPE, b_opt_wid);
-                insert_edge(facts, wid, ATTR_RESULT_TO_OPTION, opt_wid);
-            }
-        } else {
-            insert_edge(facts, wid, ATTR_BORROWED_TYPE, wid);
+) -> Id {
+    let key = tr.canonical_key();
+    let tid = type_intern.intern(&key);
+    match tr {
+        TypeRef::Named(_) => {
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
         }
-        (wid, key)
-    } else if let Some(elem) = &tr.inner_elem {
-        let key = format!("{}[{}]", tr.head, elem);
-        let wid = type_intern.intern(&key);
-        let eid = type_intern.intern(elem);
-        insert_edge(facts, wid, ATTR_INNER_ELEM_TYPE, eid);
-        (wid, key)
-    } else {
-        (type_intern.intern(&tr.head), tr.head.clone())
+        TypeRef::Option(inner) => {
+            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
+            insert_edge(facts, tid, ATTR_INNER_OK_TYPE, iid);
+            if let Some(btr) = tr.demote_borrowed() {
+                let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
+                insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+            }
+        }
+        TypeRef::BorrowedOption(inner) => {
+            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+        }
+        TypeRef::Result(inner) => {
+            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
+            insert_edge(facts, tid, ATTR_INNER_OK_TYPE, iid);
+            let opt_tid = register_type_ref(
+                facts,
+                type_intern,
+                name_intern,
+                field_provs,
+                &TypeRef::Option(inner.clone()),
+            );
+            insert_edge(facts, tid, ATTR_RESULT_TO_OPTION, opt_tid);
+            if let Some(btr) = tr.demote_borrowed() {
+                let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
+                insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+            }
+        }
+        TypeRef::BorrowedResult(inner) => {
+            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+        }
+        TypeRef::Collection { elem, .. } => {
+            let eid = register_type_ref(facts, type_intern, name_intern, field_provs, elem);
+            insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, eid);
+            if let Some(btr) = tr.demote_borrowed() {
+                if btr == *tr {
+                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+                } else {
+                    let btid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
+                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+                }
+            }
+        }
+        TypeRef::Tuple { borrowed, elems } => {
+            for (idx, elem_opt) in elems.iter().enumerate() {
+                if let Some(elem_tr) = elem_opt {
+                    let etid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, elem_tr);
+                    let fn_id = name_intern.intern(&idx.to_string());
+                    let fld_id = type_intern.intern(&format!("@tfld:{key}:{idx}"));
+                    insert_edge(facts, tid, ATTR_HAS_FIELD, fld_id);
+                    insert_edge(facts, fld_id, ATTR_FIELD_NAME, fn_id);
+                    insert_edge(facts, fld_id, ATTR_FIELD_TYPE, etid);
+                    field_provs.entry((tid, fn_id, etid)).or_default();
+                }
+            }
+            if *borrowed {
+                insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            } else if let Some(btr) = tr.demote_borrowed() {
+                let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
+                insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+            }
+        }
+        TypeRef::Future(inner) => {
+            // Keep `@Future<T>` distinct from `T` and unborrowed (`&F` does not
+            // implement `Future` / `IntoFuture`); `.await` unwraps via R11.
+            let itid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_FUTURE_OUTPUT_TYPE, itid);
+        }
     }
-}
-
-fn register_type_ref(facts: &mut TribleSet, type_intern: &mut Interner, tr: &TypeRef) -> Id {
-    let (inner_tid, inner_key) = register_non_future_type_ref(facts, type_intern, tr);
-    if tr.is_future {
-        // Keep the future wrapper distinct from its output type (and unborrowed)
-        // so methods like `.unwrap()` before `.await` never resolve to `Option`/`Result`
-        // or the inner type, while `.await` unwraps via `ATTR_FUTURE_OUTPUT_TYPE` (R11).
-        let fut_tid = type_intern.intern(&format!("@Future<{inner_key}>"));
-        insert_edge(facts, fut_tid, ATTR_FUTURE_OUTPUT_TYPE, inner_tid);
-        fut_tid
-    } else {
-        inner_tid
-    }
+    tid
 }
 
 struct AliasCollector<'a, 's> {
     path: &'a str,
     module: Vec<String>,
     resolver: &'a mut Resolver<'s>,
-    aliases: &'a mut HashMap<String, AliasEntry>,
+    prev_aliases: &'a HashMap<String, AliasEntry>,
+    next_aliases: &'a mut HashMap<String, AliasEntry>,
 }
 
 impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
@@ -607,18 +706,19 @@ impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
 
     fn visit_item_type(&mut self, node: &'ast ItemType) {
         let alias_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
-        let empty = HashMap::new();
         if let Some((rhs, mut prov)) = resolve_type(
             &node.ty,
             self.path,
             &self.module,
             None,
-            &empty,
-            true,
+            self.prev_aliases,
             self.resolver,
         ) {
-            prov.units.insert(self.path.to_owned());
-            self.aliases.insert(alias_key, AliasEntry { ty: rhs, prov });
+            if rhs.depth() <= 8 {
+                prov.units.insert(self.path.to_owned());
+                self.next_aliases
+                    .insert(alias_key, AliasEntry { ty: rhs, prov });
+            }
         }
     }
 }
@@ -631,6 +731,8 @@ struct DeclCollector<'a, 's> {
     aliases: &'a HashMap<String, AliasEntry>,
     resolver: &'a mut Resolver<'s>,
     fields: HashMap<(String, String), Vec<(TypeRef, Prov)>>,
+    tuple_structs: HashSet<String>,
+    unit_structs: HashSet<String>,
     methods: Vec<MethodDef>,
     fn_rets: HashMap<String, (TypeRef, Prov)>,
 }
@@ -650,25 +752,48 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
         let struct_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
         let mut struct_prov = Prov::default();
         struct_prov.units.insert(self.path.to_owned());
-        if let Fields::Named(named) = &node.fields {
-            for f in &named.named {
-                if let Some(ident) = &f.ident {
+        match &node.fields {
+            Fields::Named(named) => {
+                for f in &named.named {
+                    if let Some(ident) = &f.ident {
+                        if let Some((tr, mut prov)) = resolve_type(
+                            &f.ty,
+                            self.path,
+                            &self.module,
+                            Some((&struct_key, &struct_prov)),
+                            self.aliases,
+                            self.resolver,
+                        ) {
+                            prov.units.insert(self.path.to_owned());
+                            self.fields
+                                .entry((struct_key.clone(), ident.to_string()))
+                                .or_default()
+                                .push((tr, prov));
+                        }
+                    }
+                }
+            }
+            Fields::Unnamed(unnamed) => {
+                self.tuple_structs.insert(struct_key.clone());
+                for (idx, f) in unnamed.unnamed.iter().enumerate() {
                     if let Some((tr, mut prov)) = resolve_type(
                         &f.ty,
                         self.path,
                         &self.module,
                         Some((&struct_key, &struct_prov)),
                         self.aliases,
-                        false,
                         self.resolver,
                     ) {
                         prov.units.insert(self.path.to_owned());
                         self.fields
-                            .entry((struct_key.clone(), ident.to_string()))
+                            .entry((struct_key.clone(), idx.to_string()))
                             .or_default()
                             .push((tr, prov));
                     }
                 }
+            }
+            Fields::Unit => {
+                self.unit_structs.insert(struct_key);
             }
         }
     }
@@ -676,18 +801,19 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         let fn_key = canonical_local_key(self.path, &self.module, &node.sig.ident.to_string());
         if let ReturnType::Type(_, ty) = &node.sig.output {
-            if let Some((mut tr, mut prov)) = resolve_type(
+            if let Some((tr, mut prov)) = resolve_type(
                 ty,
                 self.path,
                 &self.module,
                 None,
                 self.aliases,
-                false,
                 self.resolver,
             ) {
-                if node.sig.asyncness.is_some() {
-                    tr.is_future = true;
-                }
+                let tr = if node.sig.asyncness.is_some() {
+                    TypeRef::Future(Box::new(tr))
+                } else {
+                    tr
+                };
                 prov.units.insert(self.path.to_owned());
                 self.fn_rets.insert(fn_key, (tr, prov));
             }
@@ -711,19 +837,14 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
             &self.module,
             None,
             self.aliases,
-            false,
             self.resolver,
         ) else {
             return;
         };
-        if self_tr.inner_ok.is_some()
-            || self_tr.inner_elem.is_some()
-            || self_tr.head.starts_with('@')
-        {
+        let Some(owner_key) = self_tr.as_named().map(str::to_owned) else {
             return;
-        }
+        };
         self_prov.units.insert(self.path.to_owned());
-        let owner_key = self_tr.head;
         let type_name = owner_key
             .rsplit_once("::")
             .map(|(_, t)| t)
@@ -752,13 +873,14 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                         &self.module,
                         Some((&owner_key, &self_prov)),
                         self.aliases,
-                        false,
                         self.resolver,
                     ) {
-                        Some((mut tr, mut rprov)) => {
-                            if m.sig.asyncness.is_some() {
-                                tr.is_future = true;
-                            }
+                        Some((tr, mut rprov)) => {
+                            let tr = if m.sig.asyncness.is_some() {
+                                TypeRef::Future(Box::new(tr))
+                            } else {
+                                tr
+                            };
                             rprov.units.insert(self.path.to_owned());
                             (Some(tr), rprov)
                         }
@@ -905,7 +1027,7 @@ fn record_block_item_shadows(
         syn::Item::Static(s) => {
             fn_shadows.insert(s.ident.to_string());
         }
-        syn::Item::Struct(s) if matches!(s.fields, Fields::Unnamed(_)) => {
+        syn::Item::Struct(s) if matches!(s.fields, Fields::Unnamed(_) | Fields::Unit) => {
             fn_shadows.insert(s.ident.to_string());
         }
         syn::Item::Use(iu) => {
@@ -1069,6 +1191,7 @@ struct ExprGraph {
     ref_of: HashMap<Id, Vec<Id>>,
     await_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
+    synth_field_src: HashMap<(Id, Id), Id>,
     call_recv: HashMap<Id, Id>,
 }
 
@@ -1078,9 +1201,12 @@ struct BodyExtractor<'a, 's> {
     module: Vec<String>,
     aliases: &'a HashMap<String, AliasEntry>,
     fn_rets: &'a HashMap<String, (TypeRef, Prov)>,
+    tuple_structs: &'a HashSet<String>,
+    unit_structs: &'a HashSet<String>,
     resolver: &'a mut Resolver<'s>,
     type_intern: &'a mut Interner,
     name_intern: &'a mut Interner,
+    field_provs: &'a mut HashMap<(Id, Id, Id), Prov>,
     facts: &'a mut TribleSet,
     graph: &'a mut ExprGraph,
     calls: &'a mut Vec<CallSiteRecord>,
@@ -1216,21 +1342,30 @@ impl BodyExtractor<'_, '_> {
                 let mut seeded_from_ty = false;
                 if let Some(t) = ty {
                     let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
-                    if let Some((mut tr, prov)) = resolve_type(
+                    if let Some((tr, prov)) = resolve_type(
                         t,
                         self.path,
                         &self.module,
                         self_ty,
                         self.aliases,
-                        false,
                         self.resolver,
                     ) {
-                        if is_by_ref && tr.inner_ok.is_some() && !tr.head.starts_with("@&") {
-                            tr.head = format!("@&{}", tr.head.trim_start_matches('@'));
+                        let resolved = if is_by_ref {
+                            tr.demote_borrowed()
+                        } else {
+                            Some(tr)
+                        };
+                        if let Some(tr) = resolved {
+                            let tid = register_type_ref(
+                                self.facts,
+                                self.type_intern,
+                                self.name_intern,
+                                self.field_provs,
+                                &tr,
+                            );
+                            self.seed_expr(vid, tid, prov);
+                            seeded_from_ty = true;
                         }
-                        let tid = register_type_ref(self.facts, self.type_intern, &tr);
-                        self.seed_expr(vid, tid, prov);
-                        seeded_from_ty = true;
                     }
                 }
                 // Only fall back to the initializer's type when no explicit
@@ -1273,12 +1408,54 @@ impl BodyExtractor<'_, '_> {
                     self.bind_pat_typed(elem, None, inner_src);
                 }
             }
-            // Register destructured local bindings as opaque variables so
-            // `lookup_var` sees every local shadow without copying the outer
-            // container type onto elements.
+            // Destructure tuple elements via language-level `.0`/`.1` slot
+            // access (stopping positional indexing at any `..` rest pattern).
             Pat::Tuple(pt) => {
-                for elem in &pt.elems {
-                    self.bind_pat_typed(elem, None, None);
+                let tuple_src = if let Some(t) = ty {
+                    let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
+                    if let Some((tr, prov)) = resolve_type(
+                        t,
+                        self.path,
+                        &self.module,
+                        self_ty,
+                        self.aliases,
+                        self.resolver,
+                    ) {
+                        let ann_id = *ufoid();
+                        let tid = register_type_ref(
+                            self.facts,
+                            self.type_intern,
+                            self.name_intern,
+                            self.field_provs,
+                            &tr,
+                        );
+                        self.seed_expr(ann_id, tid, prov);
+                        Some(ann_id)
+                    } else if type_is_transparent_infer(t) {
+                        src_expr
+                    } else {
+                        None
+                    }
+                } else {
+                    src_expr
+                };
+                let mut seen_rest = false;
+                for (idx, elem) in pt.elems.iter().enumerate() {
+                    if matches!(elem, Pat::Rest(_)) {
+                        seen_rest = true;
+                        continue;
+                    }
+                    let elem_src = if !seen_rest {
+                        tuple_src.map(|base| {
+                            let e = *ufoid();
+                            let fn_id = self.name_intern.intern(&idx.to_string());
+                            self.add_field(e, base, fn_id);
+                            e
+                        })
+                    } else {
+                        None
+                    };
+                    self.bind_pat_typed(elem, None, elem_src);
                 }
             }
             Pat::Struct(ps) => {
@@ -1436,10 +1613,23 @@ impl BodyExtractor<'_, '_> {
                 *ufoid()
             }
             Expr::Tuple(et) => {
-                for e in &et.elems {
-                    self.eval_expr(e);
+                let elem_ids: Vec<Id> = et.elems.iter().map(|e| self.eval_expr(e)).collect();
+                let out = *ufoid();
+                if !elem_ids.is_empty() {
+                    // Fresh synthetic tuple type whose numbered slots populate via R14;
+                    // intentionally unborrowed so `&(opt, 0)` never leaks owned `Option`.
+                    let synth_tid = *ufoid();
+                    self.seed_expr(out, synth_tid, Prov::default());
+                    for (idx, elem_id) in elem_ids.into_iter().enumerate() {
+                        let fn_id = self.name_intern.intern(&idx.to_string());
+                        let fld_id = *ufoid();
+                        insert_edge(self.facts, synth_tid, ATTR_HAS_FIELD, fld_id);
+                        insert_edge(self.facts, fld_id, ATTR_FIELD_NAME, fn_id);
+                        insert_edge(self.facts, fld_id, ATTR_ASSIGNED_FROM, elem_id);
+                        self.graph.synth_field_src.insert((synth_tid, fn_id), elem_id);
+                    }
                 }
-                *ufoid()
+                out
             }
             Expr::Array(ea) => {
                 for e in &ea.elems {
@@ -1462,7 +1652,10 @@ impl BodyExtractor<'_, '_> {
     }
 
     fn eval_path(&mut self, ep: &ExprPath) -> Id {
-        if ep.qself.is_none() && ep.path.segments.len() == 1 && ep.path.leading_colon.is_none() {
+        if ep.qself.is_some() {
+            return *ufoid();
+        }
+        if ep.path.segments.len() == 1 && ep.path.leading_colon.is_none() {
             let ident = ep.path.segments[0].ident.to_string();
             if ident == "self" {
                 if let Some(id) = self.lookup_var("self") {
@@ -1477,6 +1670,41 @@ impl BodyExtractor<'_, '_> {
             }
             if let Some(id) = self.lookup_var(&ident) {
                 return id;
+            }
+            if ident == "Self" {
+                if let Some((st, sprov)) = self.enclosing_impl.clone() {
+                    if self.unit_structs.contains(&st) {
+                        let id = *ufoid();
+                        let tid = self.type_intern.intern(&st);
+                        self.seed_expr(id, tid, sprov);
+                        return id;
+                    }
+                }
+                return *ufoid();
+            }
+            if self.local_fn_shadows.contains(&ident) {
+                return *ufoid();
+            }
+        }
+        if !self.unit_structs.is_empty() {
+            let (target_opt, deps) =
+                self.resolver
+                    .resolve_path_target_scoped(self.path, &self.module, &ep.path, Role::Path);
+            if let Some(target) = target_opt {
+                if target.kind == "struct" {
+                    let key = canonical_key(&target);
+                    if self.unit_structs.contains(&key) {
+                        let id = *ufoid();
+                        let mut prov = Prov {
+                            units: BTreeSet::new(),
+                            deps,
+                        };
+                        prov.units.insert(target.file.clone());
+                        let tid = self.type_intern.intern(&key);
+                        self.seed_expr(id, tid, prov);
+                        return id;
+                    }
+                }
             }
         }
         *ufoid()
@@ -1510,8 +1738,15 @@ impl BodyExtractor<'_, '_> {
             };
             let key = canonical_key(&target);
             if target.kind == "type" {
-                if let Some(tr) = follow_alias_chain(&key, self.aliases, &mut prov) {
-                    let tid = register_type_ref(self.facts, self.type_intern, &tr);
+                if let Some(entry) = self.aliases.get(&key) {
+                    prov.merge(&entry.prov);
+                    let tid = register_type_ref(
+                        self.facts,
+                        self.type_intern,
+                        self.name_intern,
+                        self.field_provs,
+                        &entry.ty,
+                    );
                     self.seed_expr(id, tid, prov);
                 }
             } else if matches!(target.kind, "struct" | "enum" | "union") {
@@ -1547,7 +1782,17 @@ impl BodyExtractor<'_, '_> {
             {
                 return id;
             }
-            // 1. Free-function call (`make_worker()` or `crate::worker::make_worker()`).
+            // 0. `Self(...)` tuple-struct constructor inside `impl TupleStruct`.
+            if segs.len() == 1 && !leading && segs[0] == "Self" {
+                if let Some((owner_key, owner_prov)) = self.enclosing_impl.clone() {
+                    if self.tuple_structs.contains(&owner_key) {
+                        let tid = self.type_intern.intern(&owner_key);
+                        self.seed_expr(id, tid, owner_prov);
+                    }
+                }
+                return id;
+            }
+            // 1. Free-function call (`make_worker()`) or tuple-struct constructor (`Wrap(a, 1)`).
             let (fn_target_opt, fn_deps) = self.resolver.resolve_segments_target_scoped(
                 self.path,
                 &self.module,
@@ -1563,7 +1808,26 @@ impl BodyExtractor<'_, '_> {
                             deps: fn_deps,
                         };
                         prov.merge(ret_prov);
-                        let tid = register_type_ref(self.facts, self.type_intern, tr);
+                        let tid = register_type_ref(
+                            self.facts,
+                            self.type_intern,
+                            self.name_intern,
+                            self.field_provs,
+                            tr,
+                        );
+                        self.seed_expr(id, tid, prov);
+                    }
+                    return id;
+                }
+                if target.kind == "struct" {
+                    let key = canonical_key(&target);
+                    if self.tuple_structs.contains(&key) {
+                        let mut prov = Prov {
+                            units: BTreeSet::new(),
+                            deps: fn_deps,
+                        };
+                        prov.units.insert(target.file.clone());
+                        let tid = self.type_intern.intern(&key);
                         self.seed_expr(id, tid, prov);
                     }
                     return id;
@@ -1591,8 +1855,10 @@ impl BodyExtractor<'_, '_> {
                             };
                             let key = canonical_key(&target);
                             if target.kind == "type" {
-                                follow_alias_chain(&key, self.aliases, &mut prov)
-                                    .map(|tr| (tr.head, prov))
+                                self.aliases.get(&key).and_then(|entry| {
+                                    prov.merge(&entry.prov);
+                                    entry.ty.as_named().map(|k| (k.to_owned(), prov))
+                                })
                             } else if matches!(target.kind, "struct" | "enum" | "union") {
                                 Some((key, prov))
                             } else {
@@ -1626,10 +1892,12 @@ impl BodyExtractor<'_, '_> {
     fn eval_field(&mut self, ef: &ExprField) -> Id {
         let base = self.eval_expr(&ef.base);
         let id = *ufoid();
-        if let syn::Member::Named(ident) = &ef.member {
-            let fn_id = self.name_intern.intern(&ident.to_string());
-            self.add_field(id, base, fn_id);
-        }
+        let fname = match &ef.member {
+            syn::Member::Named(ident) => ident.to_string(),
+            syn::Member::Unnamed(index) => index.index.to_string(),
+        };
+        let fn_id = self.name_intern.intern(&fname);
+        self.add_field(id, base, fn_id);
         id
     }
 
@@ -1800,13 +2068,9 @@ impl<'ast> Visit<'ast> for BodyExtractor<'_, '_> {
             &self.module,
             None,
             self.aliases,
-            false,
             self.resolver,
         )
-        .filter(|(tr, _)| {
-            tr.inner_ok.is_none() && tr.inner_elem.is_none() && !tr.head.starts_with('@')
-        })
-        .map(|(tr, prov)| (tr.head, prov));
+        .and_then(|(tr, prov)| tr.as_named().map(|k| (k.to_owned(), prov)));
         for item in &node.items {
             if let ImplItem::Fn(m) = item {
                 self.visit_fn_sig_and_body(&m.sig, &m.block);
@@ -1993,6 +2257,11 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         &["(?v @assigned_from ?e)", "(?e @async_body ?b)"],
         &["(?v @async_body ?b)"],
     );
+    // R14: synthetic tuple-literal slot field type propagation (`(a, b)`)
+    emit_rule(
+        &["(?fld @assigned_from ?e)", "(?e @expr_type ?ft)"],
+        &["(?fld @field_type ?ft)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -2074,6 +2343,16 @@ impl ProvWalkCtx<'_> {
                         if let Some(fprov) = self.field_provs.get(&(base_tid, fname_id, tid)) {
                             out.merge(fprov);
                             self.collect_expr_prov(base, base_tid, visited, out);
+                        }
+                        if let Some(&elem_expr) = self.graph.synth_field_src.get(&(base_tid, fname_id)) {
+                            if self
+                                .expr_types
+                                .get(&elem_expr)
+                                .is_some_and(|ts| ts.contains(&tid))
+                            {
+                                self.collect_expr_prov(base, base_tid, visited, out);
+                                self.collect_expr_prov(elem_expr, tid, visited, out);
+                            }
                         }
                     }
                 }
@@ -2189,7 +2468,7 @@ impl ProvWalkCtx<'_> {
     }
 }
 
-/// Run the six deterministic weakly-acyclic Avalanche method-resolution rules
+/// Run the fourteen deterministic weakly-acyclic Avalanche method-resolution rules
 /// once over a revision's already-parsed Rust ASTs, resolving every receiver,
 /// alias, field, constructor, and free-function identity through `resolver`
 /// and returning exact causal provenance for every derived candidate.
@@ -2197,20 +2476,37 @@ pub(crate) fn resolve_methods(
     parsed_files: &[(&str, &Parsed)],
     resolver: &mut Resolver<'_>,
 ) -> Result<MethodResolution> {
-    // Pass 1a: canonical type aliases scoped by `(file, module, name)`.
+    // Pass 1a: resolve non-cyclic type aliases to fixpoint (bounded depth 8) so
+    // chained and wrapped aliases (`type OptA = Option<A>; type RefOptA<'a> = &'a OptA;`,
+    // `type MyPair = (MyInner, u8);`) resolve structurally with exact `demote_borrowed()`
+    // and exact provenance without ever dropping `&` on an unresolved alias target.
     let mut aliases: HashMap<String, AliasEntry> = HashMap::new();
-    for &(path, parsed) in parsed_files {
-        let mut ac = AliasCollector {
-            path,
-            module: Vec::new(),
-            resolver,
-            aliases: &mut aliases,
-        };
-        ac.visit_file(&parsed.file);
+    for _ in 0..8 {
+        let mut next_aliases: HashMap<String, AliasEntry> = HashMap::new();
+        for &(path, parsed) in parsed_files {
+            let mut ac = AliasCollector {
+                path,
+                module: Vec::new(),
+                resolver,
+                prev_aliases: &aliases,
+                next_aliases: &mut next_aliases,
+            };
+            ac.visit_file(&parsed.file);
+        }
+        let changed = next_aliases.len() != aliases.len()
+            || next_aliases
+                .iter()
+                .any(|(k, v)| aliases.get(k).map(|old| &old.ty) != Some(&v.ty));
+        aliases = next_aliases;
+        if !changed {
+            break;
+        }
     }
 
-    // Pass 1b: declarations (struct fields, free-fn return types, impl methods).
+    // Pass 1b: declarations (struct fields, tuple-struct markers, free-fn return types, impl methods).
     let mut fields: HashMap<(String, String), Vec<(TypeRef, Prov)>> = HashMap::new();
+    let mut tuple_structs: HashSet<String> = HashSet::new();
+    let mut unit_structs: HashSet<String> = HashSet::new();
     let mut methods: Vec<MethodDef> = Vec::new();
     let mut sites = BTreeMap::new();
     let mut fn_rets: HashMap<String, (TypeRef, Prov)> = HashMap::new();
@@ -2224,6 +2520,8 @@ pub(crate) fn resolve_methods(
             aliases: &aliases,
             resolver,
             fields: HashMap::new(),
+            tuple_structs: HashSet::new(),
+            unit_structs: HashSet::new(),
             methods: Vec::new(),
             fn_rets: HashMap::new(),
         };
@@ -2231,6 +2529,8 @@ pub(crate) fn resolve_methods(
         for (k, v) in dc.fields {
             fields.entry(k).or_default().extend(v);
         }
+        tuple_structs.extend(dc.tuple_structs);
+        unit_structs.extend(dc.unit_structs);
         methods.extend(dc.methods);
         fn_rets.extend(dc.fn_rets);
     }
@@ -2257,7 +2557,13 @@ pub(crate) fn resolve_methods(
             let sid = type_intern.intern(struct_key);
             let fid = *ufoid();
             let fn_id = name_intern.intern(fname);
-            let ft_id = register_type_ref(&mut facts, &mut type_intern, uniq_types[0]);
+            let ft_id = register_type_ref(
+                &mut facts,
+                &mut type_intern,
+                &mut name_intern,
+                &mut field_provs,
+                uniq_types[0],
+            );
             insert_edge(&mut facts, sid, ATTR_HAS_FIELD, fid);
             insert_edge(&mut facts, fid, ATTR_FIELD_NAME, fn_id);
             insert_edge(&mut facts, fid, ATTR_FIELD_TYPE, ft_id);
@@ -2288,7 +2594,13 @@ pub(crate) fn resolve_methods(
         insert_edge(&mut facts, m.eval_id, ATTR_METHOD_ON, tid);
         insert_edge(&mut facts, m.eval_id, ATTR_METHOD_NAME, mn_id);
         let rtid = if let Some(tr) = &m.ret_type {
-            let rt_id = register_type_ref(&mut facts, &mut type_intern, tr);
+            let rt_id = register_type_ref(
+                &mut facts,
+                &mut type_intern,
+                &mut name_intern,
+                &mut field_provs,
+                tr,
+            );
             insert_edge(&mut facts, m.eval_id, ATTR_METHOD_RET, rt_id);
             Some(rt_id)
         } else {
@@ -2307,9 +2619,12 @@ pub(crate) fn resolve_methods(
             module: Vec::new(),
             aliases: &aliases,
             fn_rets: &fn_rets,
+            tuple_structs: &tuple_structs,
+            unit_structs: &unit_structs,
             resolver,
             type_intern: &mut type_intern,
             name_intern: &mut name_intern,
+            field_provs: &mut field_provs,
             facts: &mut facts,
             graph: &mut graph,
             calls: &mut call_records,
@@ -2321,10 +2636,13 @@ pub(crate) fn resolve_methods(
         be.visit_file(&parsed.file);
     }
 
-    // Every non-owned-Option/Result type (concrete structs/enums/unions,
-    // collections, and already-borrowed wrappers) is transparent across `&expr`.
+    // Every concrete struct/enum/union type (non-`@` interned key, including
+    // `self` / `eval_struct` seeds interned outside `register_type_ref`) is
+    // transparent across `&expr`. All `@`-prefixed wrappers (`Option`, `Result`,
+    // `Collection`, `Tuple`, `Future`) emit their exact `ATTR_BORROWED_TYPE`
+    // edges structurally inside `register_type_ref`.
     for (key, &tid) in &type_intern.by_str {
-        if !key.starts_with("@Option<") && !key.starts_with("@Result<") {
+        if !key.starts_with('@') {
             insert_edge(&mut facts, tid, ATTR_BORROWED_TYPE, tid);
         }
     }
