@@ -452,9 +452,8 @@ pub(crate) fn unix_millisecond(milliseconds: u64) -> Inline<NsTAIInterval> {
 pub struct History {
     pub channel_id: Option<String>,
     pub messages: Vec<ObservedMessage>,
-    /// What this read of the collection could not load
-    /// ([`crate::storage::unread_foundations_note`]): the messages are those
-    /// of the rest.
+    /// Scope notes for this read: unread foundations
+    /// ([`crate::storage::unread_foundations_note`]) and any limit truncation.
     pub notes: Vec<String>,
 }
 #[derive(Clone, Debug)]
@@ -3110,9 +3109,14 @@ fn read_history(view: &CollectionView, options: &ReadOptions) -> Result<History>
         .transpose()?
         .map(|fragment| fragment.root().expect("intrinsic channel has one root"));
     let mut messages = discord_model::select_messages(&view.facts, channel_filter, since)?;
-
-    if options.limit > 0 && messages.len() > options.limit {
-        messages = messages.split_off(messages.len() - options.limit);
+    let total = messages.len();
+    let mut notes = view.notes();
+    if options.limit > 0 && total > options.limit {
+        messages = messages.split_off(total - options.limit);
+        notes.push(format!(
+            "showing newest {} of {total} Discord message version(s); pass a larger limit or limit=0 for all",
+            options.limit
+        ));
     }
     if options.descending {
         messages.reverse();
@@ -3122,7 +3126,7 @@ fn read_history(view: &CollectionView, options: &ReadOptions) -> Result<History>
         return Ok(History {
             channel_id: options.channel_id.clone(),
             messages: Vec::new(),
-            notes: view.notes(),
+            notes,
         });
     }
     let channel_names = discord_model::channel_labels(&view.facts, &view.reader)?;
@@ -3155,7 +3159,7 @@ fn read_history(view: &CollectionView, options: &ReadOptions) -> Result<History>
     Ok(History {
         channel_id: options.channel_id.clone(),
         messages: rows,
-        notes: view.notes(),
+        notes,
     })
 }
 
@@ -7543,5 +7547,150 @@ mod tests {
         drop(owner);
         storage.close().unwrap();
         shared_pile.close().unwrap();
+    }
+
+    #[test]
+    fn discord_read_and_search_report_truncation_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pile_path, key) = fresh_storage(&directory);
+        let storage = crate::storage::Storage::new(pile_path.clone(), Some(key.clone()));
+        let discord = Discord::with_storage(storage.clone());
+
+        let mut seed = Fragment::empty();
+        let ch_frag = discord_model::channel_fragment("5001").unwrap();
+        let ch = ch_frag.root().unwrap();
+        seed += ch_frag;
+        let u_frag = discord_model::user_fragment("7001").unwrap();
+        let u = u_frag.root().unwrap();
+        let u_name = seed.put("Alice".to_owned());
+        seed += u_frag;
+        seed += entity! { _ @
+            metadata::tag: discord::kind_user_profile,
+            discord::user: u,
+            archive::author_name: u_name,
+        };
+
+        let t1 = parse_iso8601("2026-12-31T10:00:00Z").unwrap();
+        let t2 = parse_iso8601("2026-12-31T10:01:00Z").unwrap();
+        let t3 = parse_iso8601("2026-12-31T10:02:00Z").unwrap();
+        let t3_edit = parse_iso8601("2026-12-31T10:03:00Z").unwrap();
+
+        let m1_frag = discord_model::message_anchor_fragment("9101").unwrap();
+        let m1 = m1_frag.root().unwrap();
+        seed += m1_frag;
+        let c1 = seed.put("abcd alpha older".to_owned());
+        seed += entity! { _ @
+            metadata::tag: archive::kind_message,
+            discord::message: m1,
+            discord::channel: ch,
+            archive::author: u,
+            archive::content: c1,
+            metadata::created_at: t1,
+        };
+
+        // Real trigram false candidate for literal query "abcd": contains both "abc" and "bcd".
+        let m2_frag = discord_model::message_anchor_fragment("9102").unwrap();
+        let m2 = m2_frag.root().unwrap();
+        seed += m2_frag;
+        let c2 = seed.put("abc bcd".to_owned());
+        seed += entity! { _ @
+            metadata::tag: archive::kind_message,
+            discord::message: m2,
+            discord::channel: ch,
+            archive::author: u,
+            archive::content: c2,
+            metadata::created_at: t2,
+        };
+
+        // Newest message replying to m1 with two divergent latest versions.
+        let m3_frag = discord_model::message_anchor_fragment("9103").unwrap();
+        let m3 = m3_frag.root().unwrap();
+        seed += m3_frag;
+        for body in ["abcd newest one", "abcd newest two"] {
+            let c3 = seed.put(body.to_owned());
+            seed += entity! { _ @
+                metadata::tag: archive::kind_message,
+                discord::message: m3,
+                discord::channel: ch,
+                archive::author: u,
+                archive::content: c3,
+                metadata::created_at: t3,
+                archive::edited_at: t3_edit,
+                archive::reply_to: m1,
+            };
+        }
+
+        discord
+            .storage()
+            .with_session(|session| session.commit(seed, "seed discord scope test".to_owned()))
+            .unwrap();
+        super::super::index::index(&storage).unwrap();
+
+        // discord_read: limit counts selected message versions (4 total); parent reply snippet
+        // from m1 is resolved for selected m3 without inflating total.
+        for descending in [false, true] {
+            let capped = discord
+                .read(ReadOptions {
+                    channel_id: Some("5001".to_owned()),
+                    since: None,
+                    limit: 1,
+                    descending,
+                })
+                .unwrap();
+            assert_eq!(capped.messages.len(), 1);
+            assert_eq!(capped.messages[0].replies_to.len(), 1);
+            assert_eq!(capped.messages[0].replies_to[0].quotes.len(), 1);
+            assert_eq!(
+                capped.notes,
+                vec!["showing newest 1 of 4 Discord message version(s); pass a larger limit or limit=0 for all".to_owned()]
+            );
+        }
+        // Single external ID with two divergent versions at limit=1 after since filter -> 1 of 2 versions.
+        let since_only_divergent = discord
+            .read(ReadOptions {
+                channel_id: Some("5001".to_owned()),
+                since: Some("2026-12-31T10:02:00Z".to_owned()),
+                limit: 1,
+                descending: false,
+            })
+            .unwrap();
+        assert_eq!(since_only_divergent.messages.len(), 1);
+        assert_eq!(
+            since_only_divergent.notes,
+            vec!["showing newest 1 of 2 Discord message version(s); pass a larger limit or limit=0 for all".to_owned()]
+        );
+        for limit in [4, 0] {
+            let full = discord
+                .read(ReadOptions {
+                    channel_id: Some("5001".to_owned()),
+                    since: None,
+                    limit,
+                    descending: false,
+                })
+                .unwrap();
+            assert_eq!(full.messages.len(), 4);
+            assert!(full.notes.is_empty(), "limit={limit}: {:?}", full.notes);
+        }
+
+        // discord_search: BM25 and literal both count 3 true matching versions (excluding "abc bcd").
+        for (literal, expected_order) in [(false, "top"), (true, "newest")] {
+            let capped = discord.search(Some("5001"), "abcd", literal, 1).unwrap();
+            assert_eq!(capped.value.len(), 1);
+            assert_eq!(
+                capped.notes,
+                vec![format!(
+                    "showing {expected_order} 1 of 3 matching Discord message version(s); pass a larger limit or limit=0 for all"
+                )]
+            );
+            for limit in [3, 0] {
+                let full = discord.search(Some("5001"), "abcd", literal, limit).unwrap();
+                assert_eq!(full.value.len(), 3);
+                assert!(
+                    full.notes.is_empty(),
+                    "literal={literal} limit={limit}: {:?}",
+                    full.notes
+                );
+            }
+        }
     }
 }

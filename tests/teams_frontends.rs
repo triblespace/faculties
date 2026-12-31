@@ -231,13 +231,18 @@ fn limited_resident_reads_do_not_acquire_unselected_cold_payloads() {
         vec![head],
     );
     fixture.publish(warm);
-    assert!(call(
+    let limited = parts(
         &fixture.mcp(),
         "teams_read",
-        json!({"tenant":TENANT,"limit":1})
+        json!({"tenant":TENANT,"limit":1}),
     )
-    .unwrap()
-    .contains("resident recent body"));
+    .unwrap();
+    assert!(text(&limited).contains("resident recent body"));
+    assert!(limited.iter().any(|part| matches!(
+        part,
+        Part::Note { text }
+            if text == "showing newest 1 of 2 Teams message(s); pass a larger limit or limit=0 for all"
+    )));
     let mut output = Vec::new();
     let error = fixture
         .mcp()

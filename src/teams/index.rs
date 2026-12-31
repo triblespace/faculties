@@ -334,7 +334,7 @@ fn ranked(
     tenant: Option<&str>,
     query: &str,
     limit: usize,
-) -> Result<Vec<SearchHit>> {
+) -> Result<(Vec<SearchHit>, usize)> {
     let terms = hash_tokens(query);
     let entries = live_entries(&observation.facts, &observation.reader, tenant)?;
     let mut by_content: BTreeMap<TextHandle, Vec<usize>> = BTreeMap::new();
@@ -374,14 +374,23 @@ fn ranked(
                     .message_entity
                     .cmp(&entries[b.0].message_entity)
             })
+            .then_with(|| {
+                entries[a.0]
+                    .content_handle
+                    .cmp(&entries[b.0].content_handle)
+            })
+            .then_with(|| entries[a.0].author.cmp(&entries[b.0].author))
+            .then_with(|| entries[a.0].created_at.cmp(&entries[b.0].created_at))
     });
+    let total = ranked.len();
     if limit > 0 {
         ranked.truncate(limit);
     }
-    ranked
+    let hits = ranked
         .into_iter()
         .map(|(idx, score)| build_hit(&observation.reader, &entries[idx], Some(score)))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((hits, total))
 }
 
 fn literal(
@@ -389,7 +398,7 @@ fn literal(
     tenant: Option<&str>,
     query: &str,
     limit: usize,
-) -> Result<Vec<SearchHit>> {
+) -> Result<(Vec<SearchHit>, usize)> {
     let needle = query.to_lowercase();
     let grams = ngram_tokens(query, 3);
     let entries = live_entries(&observation.facts, &observation.reader, tenant)?;
@@ -430,15 +439,20 @@ fn literal(
             .created_at_key
             .cmp(&entries[a].created_at_key)
             .then_with(|| entries[a].message_entity.cmp(&entries[b].message_entity))
+            .then_with(|| entries[a].content_handle.cmp(&entries[b].content_handle))
+            .then_with(|| entries[a].author.cmp(&entries[b].author))
+            .then_with(|| entries[a].created_at.cmp(&entries[b].created_at))
     });
     matched.dedup();
+    let total = matched.len();
     if limit > 0 {
         matched.truncate(limit);
     }
-    matched
+    let hits = matched
         .into_iter()
         .map(|idx| build_hit(&observation.reader, &entries[idx], None))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((hits, total))
 }
 
 /// Search live Teams messages: ranked BM25 words, or with `literal_match`
@@ -459,15 +473,19 @@ pub fn search(
             Need::Word
         },
     )?;
-    let value = if literal_match {
+    let (value, total) = if literal_match {
         literal(&observation, tenant, query, limit)?
     } else {
         ranked(&observation, tenant, query, limit)?
     };
-    Ok(Noted {
-        value,
-        notes: observation.notes,
-    })
+    let mut notes = observation.notes;
+    if limit > 0 && total > limit {
+        let order = if literal_match { "newest" } else { "top" };
+        notes.push(format!(
+            "showing {order} {limit} of {total} matching Teams message version(s); pass a larger limit or limit=0 for all"
+        ));
+    }
+    Ok(Noted { value, notes })
 }
 
 /// Ranked BM25 word search as one source of universal `search`. Reports the
@@ -485,7 +503,7 @@ pub fn search_hits(
     );
     Ok(crate::search::SourceRead {
         collection: observation.collection.handle(),
-        hits: ranked(&observation, None, query, 0)?,
+        hits: ranked(&observation, None, query, 0)?.0,
     })
 }
 
@@ -560,6 +578,13 @@ pub fn similar(
                     .message_entity
                     .cmp(&entries[b.0].message_entity)
             })
+            .then_with(|| {
+                entries[a.0]
+                    .content_handle
+                    .cmp(&entries[b.0].content_handle)
+            })
+            .then_with(|| entries[a.0].author.cmp(&entries[b.0].author))
+            .then_with(|| entries[a.0].created_at.cmp(&entries[b.0].created_at))
     });
     let total = ranked.len();
     if limit > 0 {

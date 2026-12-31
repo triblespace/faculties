@@ -699,8 +699,8 @@ struct TeamsSession {
     secret_collection: secret_storage::SecretsCollection,
     secrets: SecretsSnapshot<AcquiringReader<FacultySnapshot>>,
     notices: Vec<String>,
-    /// What a session read over what is here could not load; always empty
-    /// for a session that decides on a complete read.
+    /// Scope notes for this session: unread foundations and any limit
+    /// truncation reported by a read or listing operation.
     notes: Vec<String>,
 }
 
@@ -1075,7 +1075,7 @@ fn with_teams_context<T>(
             context,
             value,
             notices: std::mem::take(&mut session.notices),
-            notes: Vec::new(),
+            notes: std::mem::take(&mut session.notes),
         })
     })
 }
@@ -3136,8 +3136,13 @@ fn read_messages(
         .filter(|(sent, _, _, _)| since_key.is_none_or(|since| *sent >= since))
         .collect::<Vec<_>>();
     messages.sort_by_key(|(sent, message_id, _, _)| (*sent, *message_id));
-    if options.limit > 0 && messages.len() > options.limit {
-        messages = messages.split_off(messages.len() - options.limit);
+    let total = messages.len();
+    if options.limit > 0 && total > options.limit {
+        messages = messages.split_off(total - options.limit);
+        session.notes.push(format!(
+            "showing newest {} of {total} Teams message(s); pass a larger limit or limit=0 for all",
+            options.limit
+        ));
     }
     if options.descending {
         messages.reverse();
@@ -3268,8 +3273,13 @@ fn list_attachments(
             .cmp(&right.created_at_key)
             .then_with(|| left.attachment_id.cmp(&right.attachment_id))
     });
-    if options.limit > 0 && rows.len() > options.limit {
-        rows = rows.split_off(rows.len() - options.limit);
+    let total = rows.len();
+    if options.limit > 0 && total > options.limit {
+        rows = rows.split_off(total - options.limit);
+        session.notes.push(format!(
+            "showing newest {} of {total} Teams attachment(s); pass a larger limit or limit=0 for all",
+            options.limit
+        ));
     }
     if options.descending {
         rows.reverse();
@@ -7483,4 +7493,228 @@ mod tests {
         assert_eq!(dual_read.chat, expected_chat_name);
     }
 
+
+    #[test]
+    fn teams_read_attachments_and_search_report_truncation_scope() {
+        let fixture = Fixture::new();
+        let base_storage = Storage::new(fixture.pile.clone(), Some(fixture.key.clone()));
+        let teams = Teams::with_storage(base_storage.clone())
+            .with_tenant(Some("tenant-scope".to_owned()));
+
+        let with_att = |mut msg: JsonValue, id: &str, name: &str| {
+            msg["attachments"] = json!([{
+                "id": id,
+                "name": name,
+                "contentType": "application/pdf",
+                "contentUrl": format!("https://files.example/{name}"),
+            }]);
+            msg
+        };
+
+        // Phase 1: one newest logical message with two unordered live versions (same modified time,
+        // distinct bodies and etags) sharing one attachment.
+        let (p1a, r1a) = page_fragment(
+            "tenant-scope",
+            vec![with_att(
+                graph_message(
+                    "chat-scope",
+                    "msg-new",
+                    "2026-12-31T10:10:00Z",
+                    "2026-12-31T10:10:00Z",
+                    "abcd newest alpha",
+                ),
+                "shared-1",
+                "shared.pdf",
+            )],
+            1,
+            [],
+            "https://graph.example/delta-1",
+        );
+        fixture.publish(p1a);
+        let (p1b, r1b) = page_fragment(
+            "tenant-scope",
+            vec![with_att(
+                graph_message(
+                    "chat-scope",
+                    "msg-new",
+                    "2026-12-31T10:10:00Z",
+                    "2026-12-31T10:10:00Z",
+                    "abcd newest beta",
+                ),
+                "shared-1",
+                "shared.pdf",
+            )],
+            2,
+            [r1a],
+            "https://graph.example/delta-2",
+        );
+        fixture.publish(p1b);
+        super::super::index::index(&base_storage).unwrap();
+
+        // Phase 1: limit=1 emits BOTH live versions with NO truncation note for teams_read and 1
+        // deduplicated row with NO truncation note for teams_attachments_list, while teams_search
+        // reports 1 of 2 matching versions.
+        let read1 = teams
+            .read(
+                ReadOptions {
+                    chat_id: None,
+                    since: None,
+                    limit: 1,
+                    descending: false,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        assert_eq!(read1.value.len(), 2);
+        assert!(read1.notes.is_empty(), "{:?}", read1.notes);
+
+        let att1 = teams
+            .attachments_list(
+                AttachmentListOptions {
+                    chat_id: None,
+                    message_id: None,
+                    limit: 1,
+                    descending: false,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        assert_eq!(att1.value.len(), 1);
+        assert!(att1.notes.is_empty(), "{:?}", att1.notes);
+
+        for (literal, order) in [(false, "top"), (true, "newest")] {
+            let capped = teams.search("abcd", literal, 1).unwrap();
+            assert_eq!(capped.value.len(), 1);
+            assert_eq!(
+                capped.notes,
+                vec![format!(
+                    "showing {order} 1 of 2 matching Teams message version(s); pass a larger limit or limit=0 for all"
+                )]
+            );
+        }
+
+        // Phase 2: add one older matching message with its own attachment, plus a real trigram
+        // false candidate ("abc bcd") for literal query "abcd".
+        let (p2, _) = page_fragment(
+            "tenant-scope",
+            vec![
+                with_att(
+                    graph_message(
+                        "chat-scope",
+                        "msg-old",
+                        "2026-12-31T10:05:00Z",
+                        "2026-12-31T10:05:00Z",
+                        "abcd older match",
+                    ),
+                    "old-2",
+                    "old.pdf",
+                ),
+                graph_message(
+                    "chat-scope",
+                    "msg-false",
+                    "2026-12-31T10:01:00Z",
+                    "2026-12-31T10:01:00Z",
+                    "abc bcd",
+                ),
+            ],
+            3,
+            [r1b],
+            "https://graph.example/delta-3",
+        );
+        fixture.publish(p2);
+        super::super::index::index(&base_storage).unwrap();
+
+        // teams_read: at since=10:05:00Z, 2 qualifying logical messages (newest has 2 versions).
+        for descending in [false, true] {
+            let capped = teams
+                .read(
+                    ReadOptions {
+                        chat_id: None,
+                        since: Some("2026-12-31T10:05:00Z".to_owned()),
+                        limit: 1,
+                        descending,
+                    },
+                    ArchiveAccess::Resident,
+                )
+                .unwrap();
+            assert_eq!(capped.value.len(), 2);
+            assert_eq!(
+                capped.notes,
+                vec!["showing newest 1 of 2 Teams message(s); pass a larger limit or limit=0 for all".to_owned()]
+            );
+        }
+        for limit in [2, 0] {
+            let exact = teams
+                .read(
+                    ReadOptions {
+                        chat_id: None,
+                        since: Some("2026-12-31T10:05:00Z".to_owned()),
+                        limit,
+                        descending: false,
+                    },
+                    ArchiveAccess::Resident,
+                )
+                .unwrap();
+            assert_eq!(exact.value.len(), 3);
+            assert!(exact.notes.is_empty(), "limit={limit}: {:?}", exact.notes);
+        }
+
+        // teams_attachments_list: 2 occurrences total (shared attachment deduplicated across msg-new's 2 versions).
+        let att_capped = teams
+            .attachments_list(
+                AttachmentListOptions {
+                    chat_id: None,
+                    message_id: None,
+                    limit: 1,
+                    descending: false,
+                },
+                ArchiveAccess::Resident,
+            )
+            .unwrap();
+        assert_eq!(att_capped.value.len(), 1);
+        assert_eq!(
+            att_capped.notes,
+            vec!["showing newest 1 of 2 Teams attachment(s); pass a larger limit or limit=0 for all".to_owned()]
+        );
+        for limit in [2, 0] {
+            let att_full = teams
+                .attachments_list(
+                    AttachmentListOptions {
+                        chat_id: None,
+                        message_id: None,
+                        limit,
+                        descending: false,
+                    },
+                    ArchiveAccess::Resident,
+                )
+                .unwrap();
+            assert_eq!(att_full.value.len(), 2);
+            assert!(
+                att_full.notes.is_empty(),
+                "limit={limit}: {:?}",
+                att_full.notes
+            );
+        }
+
+        // teams_search: 3 matching versions (2 on msg-new + 1 on msg-old); "abc bcd" false candidate excluded.
+        for (literal, order) in [(false, "top"), (true, "newest")] {
+            let capped = teams.search("abcd", literal, 1).unwrap();
+            assert_eq!(capped.value.len(), 1);
+            assert_eq!(
+                capped.notes,
+                vec![format!(
+                    "showing {order} 1 of 3 matching Teams message version(s); pass a larger limit or limit=0 for all"
+                )]
+            );
+            for limit in [3, 0] {
+                let exact = teams.search("abcd", literal, limit).unwrap();
+                assert_eq!(exact.value.len(), 3);
+                assert!(
+                    exact.notes.is_empty(),
+                    "literal={literal} limit={limit}: {:?}",
+                    exact.notes
+                );
+            }
+        }
+    }
 }

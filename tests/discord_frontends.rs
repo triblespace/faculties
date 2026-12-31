@@ -85,6 +85,27 @@ fn collect(execute: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
 fn call(faculty: &discord::mcp::Discord, tool: &str, args: Value) -> Result<String> {
     collect(|out| faculty.call(tool, Bytes::from(serde_json::to_vec(&args).unwrap()), out))
 }
+fn call_noted(
+    faculty: &discord::mcp::Discord,
+    tool: &str,
+    args: Value,
+) -> Result<(String, Vec<String>)> {
+    let mut text = String::new();
+    let mut notes = Vec::new();
+    faculty.call(
+        tool,
+        Bytes::from(serde_json::to_vec(&args).unwrap()),
+        &mut Out::new(&mut |part| {
+            match part {
+                Part::Text { text: part } => text.push_str(&part),
+                Part::Note { text: note } => notes.push(note),
+                _ => panic!("unexpected modality"),
+            }
+            Ok(())
+        }),
+    )?;
+    Ok((text, notes))
+}
 
 #[test]
 fn mcp_binds_exact_secret_without_returning_plaintext() {
@@ -208,9 +229,12 @@ fn selected_history_does_not_acquire_unselected_cold_message_body() {
             .into(),
     );
     fixture.publish(observation("100000000000000005", "warm text", 20.0, None));
-    assert!(call(&fixture.mcp(), "discord_read", json!({"limit":1}))
-        .unwrap()
-        .contains("warm text"));
+    let (shown, notes) = call_noted(&fixture.mcp(), "discord_read", json!({"limit":1})).unwrap();
+    assert!(shown.contains("warm text"));
+    assert_eq!(
+        notes,
+        vec!["showing newest 1 of 2 Discord message version(s); pass a larger limit or limit=0 for all".to_owned()]
+    );
     let mut emitted = 0;
     let error = fixture
         .mcp()
