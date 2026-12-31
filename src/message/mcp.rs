@@ -33,7 +33,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "message_list",
         description: "List recent inbox and outbox messages for a reader, latest first. Unread restricts results to unread inbox messages. Listing does not acknowledge delivery.",
-        input_schema: r#"{"type":"object","properties":{"reader":{"type":"string","minLength":1},"unread":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":0,"default":20}},"required":["reader"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"reader":{"type":"string","minLength":1},"unread":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":0,"default":20,"description":"Maximum messages to show (default 20; 0 means unlimited)."}},"required":["reader"],"additionalProperties":false}"#,
     },
     Tool {
         name: "message_ack",

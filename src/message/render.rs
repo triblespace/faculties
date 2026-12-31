@@ -118,5 +118,11 @@ pub(super) fn list(list: &MessageList, out: &mut Out<'_>) -> Result<()> {
             render_list_body(&entry.body),
         ))?;
     }
+    if list.truncated {
+        out.line(format!(
+            "(showing newest {} matching message(s); more exist — pass a larger limit or limit=0 for all)",
+            list.entries.len(),
+        ))?;
+    }
     Ok(())
 }

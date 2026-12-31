@@ -344,27 +344,52 @@ fn bulk_ack_filters_sender_and_outbox_reports_direct_receipts() {
             text: "C",
         })
         .unwrap();
-    assert_eq!(
-        messages
-            .list(&ListOptions {
-                reader: "Bob",
-                unread: false,
-                limit: 1
-            })
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-    assert!(messages
+    let capped = messages
         .list(&ListOptions {
             reader: "Bob",
             unread: false,
-            limit: 0
+            limit: 1,
         })
-        .unwrap()
-        .entries
-        .is_empty());
+        .unwrap();
+    assert_eq!(capped.entries.len(), 1);
+    assert!(capped.truncated);
+    let capped_mcp = call(
+        &fixture,
+        "message_list",
+        serde_json::json!({"reader": "Bob", "unread": false, "limit": 1}),
+    );
+    assert_eq!(capped_mcp.lines().count(), 2, "{capped_mcp}");
+    assert!(
+        capped_mcp.ends_with(
+            "(showing newest 1 matching message(s); more exist — pass a larger limit or limit=0 for all)\n"
+        ),
+        "{capped_mcp}"
+    );
+    let exact = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: false,
+            limit: 2,
+        })
+        .unwrap();
+    assert_eq!(exact.entries.len(), 2);
+    assert!(!exact.truncated);
+    let unlimited = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: false,
+            limit: 0,
+        })
+        .unwrap();
+    assert_eq!(unlimited.entries.len(), 2);
+    assert!(!unlimited.truncated);
+    let unlimited_mcp = call(
+        &fixture,
+        "message_list",
+        serde_json::json!({"reader": "Bob", "unread": false, "limit": 0}),
+    );
+    assert_eq!(unlimited_mcp.lines().count(), 2, "{unlimited_mcp}");
+    assert!(!unlimited_mcp.contains("(showing "), "{unlimited_mcp}");
     let before = fixture.message_commits();
     let acknowledged = messages
         .ack_all(&AckAllOptions {
@@ -376,6 +401,17 @@ fn bulk_ack_filters_sender_and_outbox_reports_direct_receipts() {
     assert_eq!(acknowledged.message_ids, [alice.id]);
     assert_eq!(fixture.message_commits(), before + 1);
     fixture.assert_projected_receipt(alice.id, fixture.bob);
+    // Exact fit on unread=true must not set truncated even though an older read
+    // message still sits in Bob's inbox.
+    let remaining_one = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: true,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(remaining_one.entries.len(), 1);
+    assert!(!remaining_one.truncated);
     let remaining = messages
         .list(&ListOptions {
             reader: "Bob",
@@ -580,4 +616,129 @@ fn emission_failure_does_not_retry_a_completed_send() {
         received.entries[0].body,
         MessageText::Text("one publication".to_owned())
     );
+}
+
+#[test]
+fn list_truncation_lookahead_ignores_duplicates_and_bodyless_envelopes_but_counts_unavailable_blobs(
+) {
+    use faculties::message as message_mod;
+    use triblespace::macros::entity;
+    use triblespace::prelude::blobencodings::UTF8String;
+    use triblespace::prelude::inlineencodings::Handle;
+    use triblespace::prelude::{Inline, IntoBlob, TryToInline};
+
+    let point = |secs: f64| -> message_mod::IntervalValue {
+        let epoch = hifitime::Epoch::from_unix_seconds(secs);
+        (epoch, epoch).try_to_inline().unwrap()
+    };
+
+    let fixture = Fixture::new();
+    let messages = fixture.messages();
+
+    // 1. Single direct self-mail: two raw witnesses (inbox + outbox), exact fit at limit=1.
+    let (self_frag, _) = message_mod::message_fragment(
+        fixture.bob,
+        &Recipient::Person(fixture.bob),
+        "only self-mail",
+        point(1_700_000_300.0),
+    );
+    publish_fragment(
+        &fixture.pile,
+        Some(&fixture.key),
+        DEFAULT_SCOPE_ID,
+        self_frag,
+    )
+    .unwrap();
+    let solo = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: false,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(solo.entries.len(), 1);
+    assert!(!solo.truncated);
+    assert!(!call(
+        &fixture,
+        "message_list",
+        serde_json::json!({"reader": "Bob", "unread": false, "limit": 1})
+    )
+    .contains("(showing "));
+
+    // 2. Older envelope without a typed `body` fact must leave truncated=false.
+    let bodyless_id = fucid().id;
+    let bodyless = entity! { ExclusiveId::force_ref(&bodyless_id) @
+        metadata::tag: &KIND_MESSAGE_ID,
+        local::from: fixture.alice,
+        local::to: fixture.bob,
+        metadata::created_at: point(1_700_000_250.0),
+    };
+    publish_fragment(
+        &fixture.pile,
+        Some(&fixture.key),
+        DEFAULT_SCOPE_ID,
+        bodyless,
+    )
+    .unwrap();
+    let with_bodyless = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: false,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(with_bodyless.entries.len(), 1);
+    assert!(!with_bodyless.truncated);
+
+    // 3. Older qualifying envelope whose body handle's bytes are unavailable sets truncated=true.
+    let missing_handle: Inline<Handle<UTF8String>> =
+        "never arrived".to_owned().to_blob().get_handle();
+    let missing_frag = message_mod::envelope_fragment(
+        fixture.alice,
+        fixture.bob,
+        missing_handle,
+        point(1_700_000_200.0),
+        None,
+        None,
+    );
+    let older_id = missing_frag.root().unwrap();
+    publish_fragment(
+        &fixture.pile,
+        Some(&fixture.key),
+        DEFAULT_SCOPE_ID,
+        missing_frag,
+    )
+    .unwrap();
+    for unread in [false, true] {
+        let listed = messages
+            .list(&ListOptions {
+                reader: "Bob",
+                unread,
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        assert!(listed.truncated, "unread={unread}");
+    }
+
+    // 4. Acknowledging only the older message clears truncated on unread=true, limit=1.
+    messages.ack(&format!("{older_id:x}"), "Bob").unwrap();
+    let unread_after = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: true,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(unread_after.entries.len(), 1);
+    assert!(!unread_after.truncated);
+    let all_after = messages
+        .list(&ListOptions {
+            reader: "Bob",
+            unread: false,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(all_after.entries.len(), 1);
+    assert!(all_after.truncated);
 }

@@ -150,6 +150,8 @@ pub struct MessageList {
     pub reader: Id,
     pub observed_at: IntervalValue,
     pub entries: Vec<MessageObservation>,
+    /// True when `limit > 0` stopped before at least one more matching message.
+    pub truncated: bool,
     /// What the read could not load: the list is the answer over what is
     /// here, and a message held only there is not in it.
     pub notes: Vec<String>,
@@ -872,10 +874,8 @@ async fn list(
     let observed_at = clock::point_now()?;
     let mut seen_ids = HashSet::new();
     let mut entries = Vec::new();
+    let mut truncated = false;
     for (incoming, id, created_at, delivered_through) in ranked {
-        if entries.len() >= options.limit {
-            break;
-        }
         // A direct candidate with a snapshot can only qualify through
         // the group or outbox arm. Check after ranking to bound lookups.
         if incoming && delivered_through.is_none() && delivery_snapshot(message_facts, id).is_some()
@@ -906,6 +906,10 @@ async fn list(
             seen_ids.remove(&id);
             continue;
         };
+        if options.limit > 0 && entries.len() >= options.limit {
+            truncated = true;
+            break;
+        }
         let delivered_through = if incoming {
             delivered_through
         } else {
@@ -953,6 +957,7 @@ async fn list(
         reader: reader_id,
         observed_at,
         entries,
+        truncated,
         notes: storage.notes.clone(),
     })
 }
@@ -1020,10 +1025,14 @@ async fn message_views(
         // operation that does not find what it looks for says so with it.
         let acquiring = storage::AcquiringReader::with_handle(acquiring_snapshot, runtime);
         let mut notes = Vec::new();
-        let (relations, relations_unread) = storage::acquire_facts_read(&acquiring, relations_rank9)
-            .context("read Relations Rank9 projection")?
-            .into_parts();
-        notes.extend(storage::unread_foundations_note("Relations", &relations_unread));
+        let (relations, relations_unread) =
+            storage::acquire_facts_read(&acquiring, relations_rank9)
+                .context("read Relations Rank9 projection")?
+                .into_parts();
+        notes.extend(storage::unread_foundations_note(
+            "Relations",
+            &relations_unread,
+        ));
         let messages = match read {
             MessageRead::Skip => FactArchive::new(vec![
                 triblespace::core::blob::encodings::succinctarchive::SuccinctArchive::from(
@@ -1031,7 +1040,10 @@ async fn message_views(
                 ),
             ]),
             MessageRead::Resident if message_rank9 == relations_rank9 => {
-                notes.extend(storage::unread_foundations_note("Message", &relations_unread));
+                notes.extend(storage::unread_foundations_note(
+                    "Message",
+                    &relations_unread,
+                ));
                 relations.clone()
             }
             MessageRead::Resident => {
