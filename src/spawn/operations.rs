@@ -2386,19 +2386,30 @@ fn inbox_listing(messages: &[crate::message::MessageObservation]) -> String {
 }
 
 fn stop_reason(name: &str, unread: &UnreadInbox) -> String {
-    let header = if unread.truncated {
-        format!(
+    let partial_view = !unread.notes.is_empty();
+    let header = match (unread.truncated, partial_view) {
+        (true, false) => format!(
             "Before you finish: at least {} message(s) sent to you ({name}) are unread (newest {} \
              shown). They may change your task or its boundaries.",
             unread.entries.len().saturating_add(1),
             unread.entries.len()
-        )
-    } else {
-        format!(
+        ),
+        (true, true) => format!(
+            "Before you finish: in the available records, at least {} message(s) sent to you \
+             ({name}) appear unread (newest {} shown). They may change your task or its boundaries.",
+            unread.entries.len().saturating_add(1),
+            unread.entries.len()
+        ),
+        (false, false) => format!(
             "Before you finish: {} message(s) sent to you ({name}) are unread. They may change \
              your task or its boundaries.",
             unread.entries.len()
-        )
+        ),
+        (false, true) => format!(
+            "Before you finish: in the available records, {} message(s) sent to you ({name}) \
+             appear unread. They may change your task or its boundaries.",
+            unread.entries.len()
+        ),
     };
     let partial = if unread.notes.is_empty() {
         String::new()
@@ -2437,13 +2448,24 @@ fn post_context(
         inbox_listing(new)
     );
     if truncated {
-        let _ = write!(
-            text,
-            "\nAt least {} unread message(s) for {name} exist; older unread messages beyond the \
-             newest {window} were not listed (check `message_list`, reader {name}, unread true, \
-             limit 0 or a larger limit).",
-            window.saturating_add(1)
-        );
+        if notes.is_empty() {
+            let _ = write!(
+                text,
+                "\nAt least {} unread message(s) for {name} exist in total; older unread messages \
+                 beyond the newest {window} were not listed (check `message_list`, reader {name}, \
+                 unread true, limit 0 or a larger limit).",
+                window.saturating_add(1)
+            );
+        } else {
+            let _ = write!(
+                text,
+                "\nIn the available records, at least {} unread message(s) for {name} appear \
+                 unacknowledged in total; older messages beyond the newest {window} were not \
+                 listed (check `message_list`, reader {name}, unread true, limit 0 or a larger \
+                 limit).",
+                window.saturating_add(1)
+            );
+        }
     }
     if !notes.is_empty() {
         let _ = write!(text, "\nInbox read note: {}", notes.join("; "));
@@ -7074,22 +7096,37 @@ impl Spawn {
                     .iter()
                     .map(|entry| format!("{:x} from {}", entry.id, entry.from_label))
                     .collect();
+                let partial_view = !unread.notes.is_empty();
                 let mut text = if labels.is_empty() {
                     String::new()
-                } else if unread.truncated {
-                    format!(
-                        " It left at least {} message(s) sent to it unacknowledged (newest {} \
-                         shown): {}.",
-                        labels.len().saturating_add(1),
-                        labels.len(),
-                        labels.join(", ")
-                    )
                 } else {
-                    format!(
-                        " It left {} message(s) sent to it unacknowledged: {}.",
-                        labels.len(),
-                        labels.join(", ")
-                    )
+                    match (unread.truncated, partial_view) {
+                        (true, false) => format!(
+                            " It left at least {} message(s) sent to it unacknowledged (newest {} \
+                             shown): {}.",
+                            labels.len().saturating_add(1),
+                            labels.len(),
+                            labels.join(", ")
+                        ),
+                        (true, true) => format!(
+                            " In the available records, it left at least {} message(s) sent to it \
+                             unacknowledged (newest {} shown): {}.",
+                            labels.len().saturating_add(1),
+                            labels.len(),
+                            labels.join(", ")
+                        ),
+                        (false, false) => format!(
+                            " It left {} message(s) sent to it unacknowledged: {}.",
+                            labels.len(),
+                            labels.join(", ")
+                        ),
+                        (false, true) => format!(
+                            " In the available records, it left {} message(s) sent to it \
+                             unacknowledged: {}.",
+                            labels.len(),
+                            labels.join(", ")
+                        ),
+                    }
                 };
                 if !unread.notes.is_empty() {
                     let _ = write!(
@@ -8371,15 +8408,29 @@ impl Spawn {
             let output = if unread.truncated || !unread.notes.is_empty() {
                 let mut notice = String::new();
                 if unread.truncated {
-                    let _ = write!(
-                        notice,
-                        "At least {} unread message(s) for {} remain unacknowledged beyond the \
-                         newest {window} already shown; older unseen message(s) may exist — check \
-                         `message_list` (reader {}, unread true, limit 0 or a larger limit).",
-                        window.saturating_add(1),
-                        request.name,
-                        request.name
-                    );
+                    if unread.notes.is_empty() {
+                        let _ = write!(
+                            notice,
+                            "At least {} unread message(s) for {} remain in total; the newest \
+                             {window} were already shown and at least one older message lies \
+                             outside this page — check `message_list` (reader {}, unread true, \
+                             limit 0 or a larger limit).",
+                            window.saturating_add(1),
+                            request.name,
+                            request.name
+                        );
+                    } else {
+                        let _ = write!(
+                            notice,
+                            "In the available records, at least {} unread message(s) for {} \
+                             remain in total; the newest {window} were already shown and at least \
+                             one older message lies outside this page — check `message_list` \
+                             (reader {}, unread true, limit 0 or a larger limit).",
+                            window.saturating_add(1),
+                            request.name,
+                            request.name
+                        );
+                    }
                 }
                 if !unread.notes.is_empty() {
                     if !notice.is_empty() {
@@ -13750,6 +13801,8 @@ mod tests {
             .expect("second Post call must still tell model about older unseen unread messages");
         assert!(
             post2_ctx.contains("At least 51 unread message(s)")
+                && post2_ctx.contains("remain in total; the newest 50 were already shown and at least one older message lies outside this page")
+                && !post2_ctx.contains("unacknowledged beyond")
                 && post2_ctx.contains("limit 0 or a larger limit"),
             "{post2_ctx}"
         );
@@ -13850,6 +13903,55 @@ mod tests {
             partial_prev_text.contains("Your inbox read when this context started was partial")
                 && partial_prev_text.contains(&away),
             "{partial_prev_text}"
+        );
+
+        // Part 3: partial non-empty inbox read (missing Message foundation + 1 resident unread)
+        // qualifies counts as "in the available records" because the missing foundation could
+        // hold an acknowledgement.
+        crate::message::Message::with_storage(f2.storage.clone())
+            .send(&crate::message::SendOptions {
+                from: "agent-cc",
+                to: &launched2.name,
+                text: "resident message beside missing foundation",
+            })
+            .unwrap();
+        let partial_nonempty_settle = f2.spawn.unread_note(&launched2.name);
+        assert!(
+            partial_nonempty_settle.contains(
+                "In the available records, it left 1 message(s) sent to it unacknowledged"
+            ) && partial_nonempty_settle.contains(&away),
+            "{partial_nonempty_settle}"
+        );
+        let partial_nonempty_stop = f2.spawn.inbox(&InboxRequest {
+            name: launched2.name.clone(),
+            run: launched2.run,
+            hook: InboxHook::Stop,
+            stop_hook_active: false,
+            now: 1_800_000_000,
+        });
+        let partial_nonempty_stop_reason = partial_nonempty_stop
+            .output
+            .as_ref()
+            .and_then(|v| v.get("reason"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            partial_nonempty_stop_reason
+                .contains("in the available records, 1 message(s) sent to you")
+                && partial_nonempty_stop_reason.contains(&away),
+            "{partial_nonempty_stop_reason}"
+        );
+        let partial_nonempty_prev = f2
+            .spawn
+            .previous_context(&launched2.name, launched2.run, None, None)
+            .unwrap();
+        let partial_nonempty_prev_text =
+            super::super::previous_context_text(&partial_nonempty_prev);
+        assert!(
+            partial_nonempty_prev_text.contains(
+                "In the available records, 1 message(s) sent to you appear unacknowledged"
+            ) && partial_nonempty_prev_text.contains(&away),
+            "{partial_nonempty_prev_text}"
         );
     }
 

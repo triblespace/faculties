@@ -782,17 +782,34 @@ pub fn previous_context_text(previous: &PreviousContext) -> String {
             notes,
         } if !messages.is_empty() => {
             if *truncated {
-                text.push_str(&format!(
-                    "At least {} message(s) sent to you are still unacknowledged. Your previous \
-                     context may already have read them. `message_ack` (by {name}) marks one \
-                     handled. The newest {} shown are: ",
-                    messages.len().saturating_add(1),
-                    messages.len().min(WAITING_SHOWN)
-                ));
-            } else {
+                if notes.is_empty() {
+                    text.push_str(&format!(
+                        "At least {} message(s) sent to you are still unacknowledged. Your \
+                         previous context may already have read them. `message_ack` (by {name}) \
+                         marks one handled. The newest {} shown are: ",
+                        messages.len().saturating_add(1),
+                        messages.len().min(WAITING_SHOWN)
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        "In the available records, at least {} message(s) sent to you appear \
+                         unacknowledged. Your previous context may already have read them. \
+                         `message_ack` (by {name}) marks one handled. The newest {} shown are: ",
+                        messages.len().saturating_add(1),
+                        messages.len().min(WAITING_SHOWN)
+                    ));
+                }
+            } else if notes.is_empty() {
                 text.push_str(&format!(
                     "{} message(s) sent to you are still unacknowledged. Your previous context may \
                      already have read them. `message_ack` (by {name}) marks one handled. They are: ",
+                    messages.len()
+                ));
+            } else {
+                text.push_str(&format!(
+                    "In the available records, {} message(s) sent to you appear unacknowledged. \
+                     Your previous context may already have read them. `message_ack` (by {name}) \
+                     marks one handled. They are: ",
                     messages.len()
                 ));
             }
@@ -1774,7 +1791,9 @@ mod tests {
             ..previous.clone()
         });
         assert!(
-            truncated_text.contains("At least 13 message(s) sent to you are still unacknowledged"),
+            truncated_text.contains(
+                "In the available records, at least 13 message(s) sent to you appear unacknowledged"
+            ),
             "{truncated_text}"
         );
         assert!(
