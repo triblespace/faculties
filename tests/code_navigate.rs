@@ -2410,3 +2410,334 @@ fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
     let rendered_conflict = collect(|out| navigate::render::definition(&d1_conflict, out));
     assert!(rendered_conflict.contains("CONFLICTING stored answers (2)"), "{rendered_conflict}");
 }
+
+#[test]
+fn rust_nav_v2_soundness_branch_intersection_local_fn_shadow_and_fallible_new() {
+
+    let worker_rs = r#"pub trait Runner {
+    fn run(&self) -> usize;
+}
+
+pub struct Worker;
+
+impl Worker {
+    pub fn new() -> Result<Self, ()> {
+        Ok(Worker)
+    }
+}
+
+impl Runner for Worker {
+    fn run(&self) -> usize {
+        1
+    }
+}
+
+pub struct Guard;
+
+impl Guard {
+    pub fn new() -> Worker {
+        Worker
+    }
+
+    pub fn run(&self) -> usize {
+        2
+    }
+}
+
+pub trait MakeWorker {
+    fn new() -> Worker {
+        Worker
+    }
+}
+
+pub struct TraitGuard;
+
+impl TraitGuard {
+    pub fn run(&self) -> usize {
+        3
+    }
+}
+
+impl MakeWorker for TraitGuard {}
+
+pub fn make_worker() -> Worker {
+    Worker
+}
+
+pub fn make_box_worker() -> Box<Worker> {
+    Box::new(Worker)
+}
+"#;
+
+    let caller_rs = r#"use crate::worker::{Guard, MakeWorker, Runner, TraitGuard, Worker, make_box_worker, make_worker};
+
+mod alt_macro {
+    macro_rules! other {
+        () => {
+            &0u8 as &dyn crate::worker::Runner
+        };
+    }
+    pub(crate) use other as todo;
+}
+
+impl Runner for u8 {
+    fn run(&self) -> usize {
+        0
+    }
+}
+
+pub fn mixed_match_dyn(cond: bool, w: &Worker, d: &dyn Runner) -> usize {
+    let x = match cond {
+        true => w,
+        false => d,
+    };
+    x.run()
+}
+
+pub fn uniform_match_worker(cond: bool, w1: &Worker, w2: &Worker) -> usize {
+    let x = match cond {
+        true => w1,
+        false => w2,
+    };
+    x.run()
+}
+
+pub fn sole_surviving_match_return(opt: Option<Worker>) -> usize {
+    let x = match opt {
+        Some(w) => w,
+        None => return 0,
+    };
+    x.run()
+}
+
+pub fn sole_surviving_match_todo(opt: Option<Worker>) -> usize {
+    let x = match opt {
+        Some(w) => w,
+        None => todo!(),
+    };
+    x.run()
+}
+
+pub fn shadowed_local_macro_todo(cond: bool, w: &Worker, d: &dyn Runner) -> usize {
+    macro_rules! todo {
+        () => {
+            d
+        };
+    }
+    let x = match cond {
+        true => w,
+        false => todo!(),
+    };
+    x.run()
+}
+
+pub fn root_core_todo_bypasses_shadow(cond: bool, w: &Worker, d: &dyn Runner) -> usize {
+    macro_rules! todo {
+        () => {
+            d
+        };
+    }
+    let _ = d;
+    let x = match cond {
+        true => w,
+        false => ::core::todo!(),
+    };
+    x.run()
+}
+
+pub fn use_alt_as_core_shadow(cond: bool, w: &Worker) -> usize {
+    use alt_macro as core;
+    let x = match cond {
+        true => w,
+        false => core::todo!(),
+    };
+    x.run()
+}
+
+pub fn use_alt_todo_after_match(cond: bool, w: &Worker) -> usize {
+    let x = match cond {
+        true => w,
+        false => todo!(),
+    };
+    use alt_macro::todo;
+    x.run()
+}
+
+pub fn mixed_if_else_dyn(cond: bool, w: &Worker, d: &dyn Runner) -> usize {
+    let x = if cond { w } else { d };
+    x.run()
+}
+
+pub fn uniform_if_else_worker(cond: bool, w1: &Worker, w2: &Worker) -> usize {
+    let x = if cond { w1 } else { w2 };
+    x.run()
+}
+
+pub fn local_shadows_free_fn<F: Fn() -> Box<dyn Runner>>(make_worker: F) -> usize {
+    let x = make_worker();
+    x.run()
+}
+
+pub fn explicit_dyn_erases_uniform_if(cond: bool, w1: &Worker, w2: &Worker) -> usize {
+    let x: &dyn Runner = if cond { w1 } else { w2 };
+    x.run()
+}
+
+pub fn infer_ref_preserves_worker(w: &Worker) -> usize {
+    let x: &_ = w;
+    x.run()
+}
+
+pub fn tuple_destructure_shadows_free_fn<T: Runner>(pair: (fn() -> T, u8)) -> usize {
+    let (make_worker, _) = pair;
+    make_worker().run()
+}
+
+pub fn fn_local_item_shadows_free_fn_before_and_after() -> usize {
+    let a = make_worker().run();
+    fn make_worker() -> &'static dyn Runner {
+        &Worker
+    }
+    let b = make_worker().run();
+    a + b
+}
+
+mod alt_fn {
+    pub fn make_worker() -> &'static dyn crate::worker::Runner {
+        &crate::worker::Worker
+    }
+}
+
+pub fn block_use_shadows_free_fn() -> usize {
+    let x = make_worker();
+    use alt_fn::make_worker;
+    x.run()
+}
+
+pub fn labeled_block_break_value_not_diverging(cond: bool, w: &Worker, d: &dyn Runner) -> usize {
+    let x = match cond {
+        true => w,
+        false => 'blk: {
+            break 'blk d;
+        },
+    };
+    x.run()
+}
+
+pub fn box_dyn_erases_box_worker() -> usize {
+    let b: Box<dyn Runner> = make_box_worker();
+    b.run()
+}
+
+pub fn result_dyn_ok_infer_err_does_not_leak_worker() -> usize {
+    let r: Result<&dyn Runner, _> = Worker::new();
+    r.unwrap().run()
+}
+
+pub fn result_infer_ok_preserves_worker() -> usize {
+    let r: Result<_, ()> = Worker::new();
+    r.unwrap().run()
+}
+
+pub fn sibling_outer_still_calls_free_fn() -> usize {
+    make_worker().run()
+}
+
+pub fn fallible_factory_and_trait_default_new() -> usize {
+    let a = Worker::new().unwrap().run();
+    let b = Guard::new().run();
+    let c = TraitGuard::new().run();
+    let _unwrapped_err_case = Worker::new();
+    a + b + c + _unwrapped_err_case.run()
+}
+"#;
+
+    let lib_rs = "pub mod worker;
+pub mod caller;
+";
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_rs.to_owned()),
+        ("src/worker.rs", worker_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel = |fn_name: &str, needle: &str| -> Selection {
+        let mut in_fn = false;
+        for (idx, line) in caller_rs.lines().enumerate() {
+            if line.contains(&format!("fn {fn_name}")) {
+                in_fn = true;
+            }
+            if in_fn {
+                if let Some(col) = line.find(needle) {
+                    let target_col = col + needle.rfind("run").unwrap();
+                    return select(&format!("src/caller.rs:{}:{}", idx + 1, target_col + 1));
+                }
+            }
+        }
+        panic!("missing {needle} inside {fn_name}");
+    };
+
+    // Unsound false-binding cases MUST remain unresolved ("method"), never bound to Worker::run or TraitGuard::run:
+    for (fn_name, needle) in [
+        ("mixed_match_dyn", "x.run()"),
+        ("shadowed_local_macro_todo", "x.run()"),
+        ("use_alt_as_core_shadow", "x.run()"),
+        ("use_alt_todo_after_match", "x.run()"),
+        ("mixed_if_else_dyn", "x.run()"),
+        ("local_shadows_free_fn", "x.run()"),
+        ("explicit_dyn_erases_uniform_if", "x.run()"),
+        ("tuple_destructure_shadows_free_fn", "make_worker().run()"),
+        ("fn_local_item_shadows_free_fn_before_and_after", "let a = make_worker().run();"),
+        ("fn_local_item_shadows_free_fn_before_and_after", "let b = make_worker().run();"),
+        ("fallible_factory_and_trait_default_new", "TraitGuard::new().run()"),
+        ("block_use_shadows_free_fn", "x.run()"),
+        ("labeled_block_break_value_not_diverging", "x.run()"),
+        ("box_dyn_erases_box_worker", "b.run()"),
+        ("result_dyn_ok_infer_err_does_not_leak_worker", "r.unwrap().run()"),
+        ("fallible_factory_and_trait_default_new", "_unwrapped_err_case.run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle), &rev).unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // Sound positive cases MUST bind uniquely to <Worker as Runner>::run:
+    let (worker_run_idx, worker_run_text) = worker_rs
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.trim_start().starts_with("fn run(&self) -> usize {"))
+        .unwrap();
+    let worker_run_line = worker_run_idx + 1;
+    let worker_run_col = worker_run_text.find("run").unwrap() + 1;
+    let worker_run_site = format!(
+        "src/worker.rs:{worker_run_line}:{worker_run_col}-{worker_run_line}:{}",
+        worker_run_col + 3
+    );
+    for (fn_name, needle) in [
+        ("uniform_match_worker", "x.run()"),
+        ("sole_surviving_match_return", "x.run()"),
+        ("sole_surviving_match_todo", "x.run()"),
+        ("root_core_todo_bypasses_shadow", "x.run()"),
+        ("uniform_if_else_worker", "x.run()"),
+        ("infer_ref_preserves_worker", "x.run()"),
+        ("result_infer_ok_preserves_worker", "r.unwrap().run()"),
+        ("sibling_outer_still_calls_free_fn", "make_worker().run()"),
+        ("fallible_factory_and_trait_default_new", "Worker::new().unwrap().run()"),
+        ("fallible_factory_and_trait_default_new", "Guard::new().run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle), &rev).unwrap();
+        assert_eq!(
+            bound(&def),
+            worker_run_site,
+            "{fn_name} ({needle}) should bind uniquely to Worker::run"
+        );
+    }
+}

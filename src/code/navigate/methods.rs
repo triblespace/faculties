@@ -1,4 +1,4 @@
-//! Syntactic Rust method-call resolution via six weakly-acyclic positive
+//! Syntactic Rust method-call resolution via seven weakly-acyclic positive
 //! Avalanche rules (`triblespace::core::reactive`) over already-parsed
 //! `syn::File` ASTs (`RESOLVER_RUST_NAV_V2`).
 //!
@@ -7,14 +7,15 @@
 //! resolution already memoised during ingest — zero second `syn::parse_file`
 //! pass and zero bare short-name type/alias collisions across modules.
 //!
-//! Six positive rules (1 stratum, `max_construct_rank = 0`, verified
+//! Seven positive rules (1 stratum, `max_construct_rank = 0`, verified
 //! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
 //! 1. `local_type` — local binding copy propagation (`let y = x;`),
 //! 2. `field_type` — struct field access type propagation (`base.field`),
 //! 3. `unwrap` — `Option`/`Result` inner type propagation (`?`, `.unwrap()`, `.expect()`, `.context()`, `if let Some/Ok`),
 //! 4. `iter_elem` — iterator element type propagation (`for x in coll`, `.iter()`, `.into_iter()`),
 //! 5. `method_resolve` — `(canonical_recv_type, call_kind:method/arity)` -> in-revision `impl` method declaration,
-//! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`).
+//! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`),
+//! 7. `branch_both` — pure Copy-only branch intersection across non-diverging `if`/`match` arms.
 //!
 //! Each derived positive candidate carries its exact causal [`Prov`] (every
 //! participating AST file plus every cross-file [`Dep`] read through
@@ -61,6 +62,10 @@ const ATTR_METHOD_ON: Id = id_hex!("26A2BCE695255E74ED5B9A8679082A98");
 const ATTR_METHOD_NAME: Id = id_hex!("9930FC47B9347B9621D308F03838FE97");
 const ATTR_METHOD_RET: Id = id_hex!("9FBD3E044CCE5237D99F820E46640D90");
 const ATTR_RESOLVES_TO: Id = id_hex!("38BF990A00AC3851DDAEC09C15B39D61");
+/// Ephemeral Avalanche attribute IDs for pure Copy-only branch intersection (`R7`),
+/// minted with `trible genid` on 2026-12-31.
+const ATTR_BRANCH_BOTH_A: Id = id_hex!("A38BFE5491AFC2068C3B096716448F43");
+const ATTR_BRANCH_BOTH_B: Id = id_hex!("C1A2E6F0B17259791D7FF77D897CDDBB");
 
 /// Causal provenance of one positive `rust-nav-v2` derivation.
 ///
@@ -704,10 +709,245 @@ struct CallSiteRecord {
     site: Site,
 }
 
+fn collect_use_macro_shadows(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut HashSet<String>) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use_macro_shadows(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_macro_shadows(item, prefix, out);
+            }
+        }
+        syn::UseTree::Name(n) => {
+            let alias = n.ident.to_string();
+            let root = prefix.first().map(String::as_str);
+            if matches!(alias.as_str(), "core" | "std")
+                || (matches!(
+                    alias.as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                ) && !matches!(root, Some("core" | "std")))
+            {
+                out.insert(alias);
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let alias = r.rename.to_string();
+            let root = prefix.first().map(String::as_str);
+            if matches!(alias.as_str(), "core" | "std")
+                || (matches!(
+                    alias.as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                ) && !matches!(root, Some("core" | "std")))
+            {
+                out.insert(alias);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+fn record_item_macro_shadow(item: &syn::Item, out: &mut HashSet<String>) {
+    match item {
+        syn::Item::Macro(im) => {
+            if let Some(ref id) = im.ident {
+                let name = id.to_string();
+                if matches!(
+                    name.as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                ) {
+                    out.insert(name);
+                }
+            }
+        }
+        syn::Item::Use(iu) => {
+            let mut prefix = Vec::new();
+            collect_use_macro_shadows(&iu.tree, &mut prefix, out);
+        }
+        syn::Item::Mod(im) => {
+            let name = im.ident.to_string();
+            if matches!(name.as_str(), "core" | "std") {
+                out.insert(name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_use_value_shadows(tree: &syn::UseTree, out: &mut HashSet<String>) {
+    match tree {
+        syn::UseTree::Path(p) => collect_use_value_shadows(&p.tree, out),
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_value_shadows(item, out);
+            }
+        }
+        syn::UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            if name != "self" {
+                out.insert(name);
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let alias = r.rename.to_string();
+            if alias != "_" {
+                out.insert(alias);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+fn record_block_item_shadows(
+    item: &syn::Item,
+    macro_shadows: &mut HashSet<String>,
+    fn_shadows: &mut HashSet<String>,
+) {
+    record_item_macro_shadow(item, macro_shadows);
+    match item {
+        syn::Item::Fn(f) => {
+            fn_shadows.insert(f.sig.ident.to_string());
+        }
+        syn::Item::Const(c) => {
+            fn_shadows.insert(c.ident.to_string());
+        }
+        syn::Item::Static(s) => {
+            fn_shadows.insert(s.ident.to_string());
+        }
+        syn::Item::Struct(s) if matches!(s.fields, Fields::Unnamed(_)) => {
+            fn_shadows.insert(s.ident.to_string());
+        }
+        syn::Item::Use(iu) => {
+            collect_use_value_shadows(&iu.tree, fn_shadows);
+        }
+        _ => {}
+    }
+}
+
+/// True only when `ty` leaves the binding's primary payload type inferred
+/// (`_`, `&_`, `&mut _`, or a standard transparent/wrapper container whose
+/// first type argument is itself inferred, such as `Option<_>` or
+/// `Result<_, E>`). Erasing annotations like `&dyn Runner`, `Box<dyn Runner>`,
+/// or `Result<&dyn Runner, _>` return `false`.
+fn type_is_transparent_infer(ty: &Type) -> bool {
+    match ty {
+        Type::Infer(_) => true,
+        Type::Reference(r) => type_is_transparent_infer(&r.elem),
+        Type::Group(g) => type_is_transparent_infer(&g.elem),
+        Type::Paren(p) => type_is_transparent_infer(&p.elem),
+        Type::Path(tp) => {
+            if tp.qself.is_some() {
+                return false;
+            }
+            let Some(seg) = tp.path.segments.last() else {
+                return false;
+            };
+            let raw = seg.ident.to_string();
+            if !matches!(
+                raw.as_str(),
+                "Box"
+                    | "Arc"
+                    | "Rc"
+                    | "Pin"
+                    | "Ref"
+                    | "RefMut"
+                    | "MutexGuard"
+                    | "RwLockReadGuard"
+                    | "RwLockWriteGuard"
+                    | "Cow"
+                    | "ManuallyDrop"
+                    | "Option"
+                    | "Result"
+                    | "Vec"
+                    | "VecDeque"
+                    | "BTreeSet"
+                    | "HashSet"
+                    | "IndexSet"
+                    | "SmallVec"
+                    | "IntoIter"
+                    | "Iter"
+                    | "IterMut"
+            ) {
+                return false;
+            }
+            let PathArguments::AngleBracketed(ab) = &seg.arguments else {
+                return false;
+            };
+            ab.args
+                .iter()
+                .find_map(|arg| match arg {
+                    GenericArgument::Type(inner) => Some(inner),
+                    _ => None,
+                })
+                .is_some_and(type_is_transparent_infer)
+        }
+        _ => false,
+    }
+}
+
+fn macro_is_diverging(mac: &syn::Macro, shadowed: &HashSet<String>) -> bool {
+    let segs: Vec<String> = mac.path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if !matches!(
+        last.as_str(),
+        "panic" | "unreachable" | "todo" | "unimplemented"
+    ) {
+        return false;
+    }
+    match segs.len() {
+        1 => mac.path.leading_colon.is_none() && !shadowed.contains(last),
+        2 => {
+            let root = segs[0].as_str();
+            if !matches!(root, "core" | "std") {
+                return false;
+            }
+            mac.path.leading_colon.is_some() || !shadowed.contains(root)
+        }
+        _ => false,
+    }
+}
+
+fn block_diverges(block: &syn::Block, shadowed: &HashSet<String>) -> bool {
+    let mut local = shadowed.clone();
+    for stmt in &block.stmts {
+        if let Stmt::Item(item) = stmt {
+            record_item_macro_shadow(item, &mut local);
+        }
+    }
+    block.stmts.last().is_some_and(|st| match st {
+        Stmt::Expr(inner, _) => expr_diverges(inner, &local),
+        Stmt::Macro(m) => macro_is_diverging(&m.mac, &local),
+        _ => false,
+    })
+}
+
+fn expr_diverges(e: &Expr, shadowed: &HashSet<String>) -> bool {
+    match e {
+        Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
+        Expr::Macro(m) => macro_is_diverging(&m.mac, shadowed),
+        Expr::Block(b) => b.label.is_none() && block_diverges(&b.block, shadowed),
+        Expr::Group(g) => expr_diverges(&g.expr, shadowed),
+        Expr::Paren(p) => expr_diverges(&p.expr, shadowed),
+        Expr::If(ei) => {
+            if let Some((_, else_expr)) = &ei.else_branch {
+                block_diverges(&ei.then_branch, shadowed) && expr_diverges(else_expr, shadowed)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct ExprGraph {
     seeds: HashMap<Id, Vec<(Id, Prov)>>,
     assigned_from: HashMap<Id, Vec<Id>>,
+    branch_both: HashMap<Id, Vec<(Id, Id)>>,
     unwrap_of: HashMap<Id, Vec<Id>>,
     iter_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
@@ -728,6 +968,8 @@ struct BodyExtractor<'a, 's> {
     calls: &'a mut Vec<CallSiteRecord>,
     scopes: Vec<HashMap<String, Id>>,
     enclosing_impl: Option<(String, Prov)>,
+    shadowed_macros: HashSet<String>,
+    local_fn_shadows: HashSet<String>,
 }
 
 impl BodyExtractor<'_, '_> {
@@ -768,6 +1010,41 @@ impl BodyExtractor<'_, '_> {
         self.graph.assigned_from.entry(dst).or_default().push(src);
     }
 
+    fn add_branch_both(&mut self, dst: Id, left: Id, right: Id) {
+        insert_edge(self.facts, dst, ATTR_BRANCH_BOTH_A, left);
+        insert_edge(self.facts, dst, ATTR_BRANCH_BOTH_B, right);
+        self.graph
+            .branch_both
+            .entry(dst)
+            .or_default()
+            .push((left, right));
+    }
+
+    /// Combine non-diverging branch result IDs with pure Copy-only intersection:
+    /// - 0 surviving arms -> diverging, unbound ID;
+    /// - 1 surviving arm -> direct copy (`ATTR_ASSIGNED_FROM`);
+    /// - >= 2 surviving arms -> pairwise `ATTR_BRANCH_BOTH_A`/`B` so mixed
+    ///   coercions (`&Worker` vs `&dyn Runner`) never falsely seed `Worker`.
+    fn combine_branches(&mut self, surviving: Vec<Id>) -> Id {
+        match surviving.len() {
+            0 => *ufoid(),
+            1 => {
+                let out = *ufoid();
+                self.add_assigned(out, surviving[0]);
+                out
+            }
+            _ => {
+                let mut acc = surviving[0];
+                for &next in &surviving[1..] {
+                    let step = *ufoid();
+                    self.add_branch_both(step, acc, next);
+                    acc = step;
+                }
+                acc
+            }
+        }
+    }
+
     fn add_unwrap(&mut self, dst: Id, src: Id) {
         insert_edge(self.facts, dst, ATTR_UNWRAP_OF, src);
         self.graph.unwrap_of.entry(dst).or_default().push(src);
@@ -793,6 +1070,7 @@ impl BodyExtractor<'_, '_> {
             Pat::Ident(pi) => {
                 let vid = *ufoid();
                 let name = pi.ident.to_string();
+                let mut seeded_from_ty = false;
                 if let Some(t) = ty {
                     let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
                     if let Some((tr, prov)) = resolve_type(
@@ -806,18 +1084,32 @@ impl BodyExtractor<'_, '_> {
                     ) {
                         let tid = register_type_ref(self.facts, self.type_intern, &tr);
                         self.seed_expr(vid, tid, prov);
+                        seeded_from_ty = true;
                     }
                 }
-                if let Some(src) = src_expr {
-                    self.add_assigned(vid, src);
+                // Only fall back to the initializer's type when no explicit
+                // non-infer type annotation was given; an erasing annotation
+                // such as `&dyn Runner` must not inherit the RHS concrete type.
+                let allow_init = match ty {
+                    None => true,
+                    Some(t) => !seeded_from_ty && type_is_transparent_infer(t),
+                };
+                if allow_init {
+                    if let Some(src) = src_expr {
+                        self.add_assigned(vid, src);
+                    }
                 }
                 self.bind_var(&name, vid);
+                if let Some((_, subpat)) = &pi.subpat {
+                    self.bind_pat_typed(subpat, None, None);
+                }
             }
             Pat::Type(pt) => self.bind_pat_typed(&pt.pat, Some(&pt.ty), src_expr),
             Pat::Reference(pr) => self.bind_pat_typed(&pr.pat, ty, src_expr),
+            Pat::Paren(pp) => self.bind_pat_typed(&pp.pat, ty, src_expr),
             Pat::TupleStruct(pts) => {
                 let last = last_segment_ident(&pts.path);
-                let is_wrap = matches!(last.as_deref(), Some("Some" | "Ok"));
+                let is_wrap = matches!(last.as_deref(), Some("Some" | "Ok")) && pts.elems.len() == 1;
                 let inner_src = if is_wrap {
                     src_expr.map(|s| {
                         let u = *ufoid();
@@ -831,8 +1123,52 @@ impl BodyExtractor<'_, '_> {
                     self.bind_pat_typed(elem, None, inner_src);
                 }
             }
+            // Register destructured local bindings as opaque variables so
+            // `lookup_var` sees every local shadow without copying the outer
+            // container type onto elements.
+            Pat::Tuple(pt) => {
+                for elem in &pt.elems {
+                    self.bind_pat_typed(elem, None, None);
+                }
+            }
+            Pat::Struct(ps) => {
+                for field in &ps.fields {
+                    self.bind_pat_typed(&field.pat, None, None);
+                }
+            }
+            Pat::Slice(ps) => {
+                for elem in &ps.elems {
+                    self.bind_pat_typed(elem, None, None);
+                }
+            }
+            Pat::Or(po) => {
+                for case in &po.cases {
+                    self.bind_pat_typed(case, ty, src_expr);
+                }
+            }
             _ => {}
         }
+    }
+
+    fn eval_block_stmts(&mut self, block: &syn::Block) -> Option<Id> {
+        let mut next_macros = self.shadowed_macros.clone();
+        let mut next_fns = self.local_fn_shadows.clone();
+        for stmt in &block.stmts {
+            if let Stmt::Item(item) = stmt {
+                record_block_item_shadows(item, &mut next_macros, &mut next_fns);
+            }
+        }
+        let prev_macros = std::mem::replace(&mut self.shadowed_macros, next_macros);
+        let prev_fns = std::mem::replace(&mut self.local_fn_shadows, next_fns);
+        self.push_scope();
+        let mut last = None;
+        for stmt in &block.stmts {
+            last = self.eval_stmt(stmt);
+        }
+        self.pop_scope();
+        self.shadowed_macros = prev_macros;
+        self.local_fn_shadows = prev_fns;
+        last
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> Id {
@@ -848,17 +1184,7 @@ impl BodyExtractor<'_, '_> {
             Expr::Field(ef) => self.eval_field(ef),
             Expr::Try(et) => self.eval_try(et),
             Expr::MethodCall(mc) => self.eval_method_call(mc),
-            Expr::Block(eb) => {
-                self.push_scope();
-                let mut last = *ufoid();
-                for stmt in &eb.block.stmts {
-                    if let Some(id) = self.eval_stmt(stmt) {
-                        last = id;
-                    }
-                }
-                self.pop_scope();
-                last
-            }
+            Expr::Block(eb) => self.eval_block_stmts(&eb.block).unwrap_or_else(|| *ufoid()),
             Expr::If(ei) => self.eval_if(ei),
             Expr::Let(el) => self.eval_let(el),
             Expr::ForLoop(fl) => {
@@ -867,32 +1193,24 @@ impl BodyExtractor<'_, '_> {
                 self.add_iter(elem_id, iter_id);
                 self.push_scope();
                 self.bind_pat_typed(&fl.pat, None, Some(elem_id));
-                for stmt in &fl.body.stmts {
-                    self.eval_stmt(stmt);
-                }
+                let _ = self.eval_block_stmts(&fl.body);
                 self.pop_scope();
                 *ufoid()
             }
             Expr::While(wl) => {
                 self.push_scope();
                 self.eval_expr(&wl.cond);
-                for stmt in &wl.body.stmts {
-                    self.eval_stmt(stmt);
-                }
+                let _ = self.eval_block_stmts(&wl.body);
                 self.pop_scope();
                 *ufoid()
             }
             Expr::Loop(lp) => {
-                self.push_scope();
-                for stmt in &lp.body.stmts {
-                    self.eval_stmt(stmt);
-                }
-                self.pop_scope();
+                let _ = self.eval_block_stmts(&lp.body);
                 *ufoid()
             }
             Expr::Match(em) => {
                 let scrut = self.eval_expr(&em.expr);
-                let out = *ufoid();
+                let mut surviving = Vec::new();
                 for arm in &em.arms {
                     self.push_scope();
                     self.bind_pat_typed(&arm.pat, None, Some(scrut));
@@ -900,10 +1218,12 @@ impl BodyExtractor<'_, '_> {
                         self.eval_expr(guard);
                     }
                     let body_id = self.eval_expr(&arm.body);
-                    self.add_assigned(out, body_id);
+                    if !expr_diverges(&arm.body, &self.shadowed_macros) {
+                        surviving.push(body_id);
+                    }
                     self.pop_scope();
                 }
-                out
+                self.combine_branches(surviving)
             }
             Expr::Closure(cl) => {
                 self.push_scope();
@@ -1033,6 +1353,15 @@ impl BodyExtractor<'_, '_> {
                 .map(|s| s.ident.to_string())
                 .collect();
             let leading = ep.path.leading_colon.is_some();
+            // A local value binding or block-scoped fn/const/static item always
+            // shadows any module-level free function of the same bare name.
+            if segs.len() == 1
+                && !leading
+                && (self.lookup_var(&segs[0]).is_some()
+                    || self.local_fn_shadows.contains(&segs[0]))
+            {
+                return id;
+            }
             // 1. Free-function call (`make_worker()` or `crate::worker::make_worker()`).
             let (fn_target_opt, fn_deps) = self.resolver.resolve_segments_target_scoped(
                 self.path,
@@ -1088,17 +1417,19 @@ impl BodyExtractor<'_, '_> {
                     };
                 if let Some((owner_key, owner_prov)) = owner_resolved {
                     let tid = self.type_intern.intern(&owner_key);
-                    let mn_id = self
-                        .name_intern
-                        .intern(&format!("assoc:{fn_seg}/{}", ec.args.len()));
+                    let assoc_sig = format!("assoc:{fn_seg}/{}", ec.args.len());
+                    let mn_id = self.name_intern.intern(&assoc_sig);
                     let fake_recv = *ufoid();
                     self.seed_expr(fake_recv, tid, owner_prov.clone());
                     insert_edge(self.facts, id, ATTR_CALL_RECV, fake_recv);
                     insert_edge(self.facts, id, ATTR_CALL_METHOD, mn_id);
                     self.graph.call_recv.insert(id, fake_recv);
-                    if matches!(fn_seg.as_str(), "new" | "default" | "empty") {
-                        self.seed_expr(id, tid, owner_prov);
-                    }
+                    // Do not heuristically assume `new`/`default`/`empty` returns
+                    // `Self`: an unmodeled trait default method (e.g.
+                    // `trait Make { fn new() -> Worker }` implemented with an
+                    // empty block) or fallible constructor can return another type.
+                    // In-revision associated methods propagate their declared
+                    // return type via R5 + R6.
                 }
             }
         } else {
@@ -1167,20 +1498,22 @@ impl BodyExtractor<'_, '_> {
     fn eval_if(&mut self, ei: &ExprIf) -> Id {
         self.push_scope();
         self.eval_expr(&ei.cond);
-        let out = *ufoid();
-        let mut last = None;
-        for stmt in &ei.then_branch.stmts {
-            last = self.eval_stmt(stmt);
-        }
-        if let Some(l) = last {
-            self.add_assigned(out, l);
-        }
+        let last = self.eval_block_stmts(&ei.then_branch);
         self.pop_scope();
-        if let Some((_, else_expr)) = &ei.else_branch {
-            let e_id = self.eval_expr(else_expr);
-            self.add_assigned(out, e_id);
+        let Some((_, else_expr)) = &ei.else_branch else {
+            return *ufoid();
+        };
+        let else_id = self.eval_expr(else_expr);
+        let then_div = block_diverges(&ei.then_branch, &self.shadowed_macros);
+        let else_div = expr_diverges(else_expr, &self.shadowed_macros);
+        let mut surviving = Vec::new();
+        if !then_div {
+            surviving.push(last.unwrap_or_else(|| *ufoid()));
         }
-        out
+        if !else_div {
+            surviving.push(else_id);
+        }
+        self.combine_branches(surviving)
     }
 
     fn eval_let(&mut self, el: &ExprLet) -> Id {
@@ -1235,21 +1568,37 @@ impl BodyExtractor<'_, '_> {
                 }
             }
         }
-        for stmt in &block.stmts {
-            self.eval_stmt(stmt);
-        }
+        let _ = self.eval_block_stmts(block);
         self.pop_scope();
     }
 }
 
 impl<'ast> Visit<'ast> for BodyExtractor<'_, '_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        let mut next = self.shadowed_macros.clone();
+        for item in &file.items {
+            record_item_macro_shadow(item, &mut next);
+        }
+        let prev = std::mem::replace(&mut self.shadowed_macros, next);
+        for item in &file.items {
+            self.visit_item(item);
+        }
+        self.shadowed_macros = prev;
+    }
+
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
         if let Some((_, items)) = &node.content {
+            let mut next = self.shadowed_macros.clone();
+            for item in items {
+                record_item_macro_shadow(item, &mut next);
+            }
+            let prev = std::mem::replace(&mut self.shadowed_macros, next);
             self.module.push(node.ident.to_string());
             for item in items {
                 self.visit_item(item);
             }
             self.module.pop();
+            self.shadowed_macros = prev;
         }
     }
 
@@ -1306,10 +1655,12 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ("method_name", ATTR_METHOD_NAME),
         ("method_ret", ATTR_METHOD_RET),
         ("resolves_to", ATTR_RESOLVES_TO),
+        ("branch_both_a", ATTR_BRANCH_BOTH_A),
+        ("branch_both_b", ATTR_BRANCH_BOTH_B),
     ];
     for var in [
         "v", "e", "t", "fe", "base", "fn_nm", "fld", "ft", "u", "wt", "it", "call", "recv", "m",
-        "im", "rt",
+        "im", "rt", "a", "b",
     ] {
         aliases.push((var, *ufoid()));
     }
@@ -1383,6 +1734,16 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         &["(?call @resolves_to ?im)", "(?im @method_ret ?rt)"],
         &["(?call @expr_type ?rt)"],
     );
+    // R7: Pure Copy-only branch intersection across non-diverging if/match arms
+    emit_rule(
+        &[
+            "(?v @branch_both_a ?a)",
+            "(?v @branch_both_b ?b)",
+            "(?a @expr_type ?t)",
+            "(?b @expr_type ?t)",
+        ],
+        &["(?v @expr_type ?t)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -1433,6 +1794,22 @@ impl ProvWalkCtx<'_> {
                     .is_some_and(|ts| ts.contains(&tid))
                 {
                     self.collect_expr_prov(src, tid, visited, out);
+                }
+            }
+        }
+        if let Some(pairs) = self.graph.branch_both.get(&expr_id) {
+            for &(left, right) in pairs {
+                let left_has = self
+                    .expr_types
+                    .get(&left)
+                    .is_some_and(|ts| ts.contains(&tid));
+                let right_has = self
+                    .expr_types
+                    .get(&right)
+                    .is_some_and(|ts| ts.contains(&tid));
+                if left_has && right_has {
+                    self.collect_expr_prov(left, tid, visited, out);
+                    self.collect_expr_prov(right, tid, visited, out);
                 }
             }
         }
@@ -1619,6 +1996,8 @@ pub(crate) fn resolve_methods(
             calls: &mut call_records,
             scopes: vec![HashMap::new()],
             enclosing_impl: None,
+            shadowed_macros: HashSet::new(),
+            local_fn_shadows: HashSet::new(),
         };
         be.visit_file(&parsed.file);
     }
