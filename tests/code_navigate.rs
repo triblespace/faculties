@@ -5166,3 +5166,496 @@ pub fn use_unused_imports(h: &Holder, p: (Inner, u8), b: &Boxed) {
         );
     }
 }
+
+#[test]
+fn code_navigate_struct_tuple_struct_slice_and_at_patterns() {
+    let types_rs = r#"pub trait Do {
+    fn run(&self);
+}
+
+#[derive(Copy, Clone)]
+pub struct Inner;
+impl Do for Inner {
+    fn run(&self) {}
+}
+
+#[derive(Copy, Clone)]
+pub struct Other;
+impl Other {
+    pub fn run(&self) {}
+}
+
+pub trait Take {
+    fn unwrap(self) -> Other;
+}
+impl Take for &Option<Inner> {
+    fn unwrap(self) -> Other {
+        Other
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Holder {
+    pub item: Inner,
+    pub opt: Option<Inner>,
+}
+impl Holder {
+    pub fn ping(&self) {}
+}
+
+pub type HolderAlias = Holder;
+
+pub struct GenHolder<T> {
+    pub item: Inner,
+    pub extra: T,
+}
+
+#[derive(Copy, Clone)]
+pub struct Wrap(pub Inner, pub Option<Inner>, pub Other);
+
+pub type WrapAlias = Wrap;
+
+pub struct Some(pub Other);
+
+pub enum FakeEnum {
+    Holder { item: Other },
+    Wrap(Other, Other, Other),
+    Some(Other),
+}
+
+pub fn make_holder() -> Holder {
+    Holder {
+        item: Inner,
+        opt: Some(Inner).0.into_inner_unused(),
+    }
+}
+"#;
+    // Note: keep types_rs 100% clean rustc 1.97.1 -D warnings (use Option::Some inside make_holder).
+    let types_rs = types_rs.replace(
+        "opt: Some(Inner).0.into_inner_unused(),",
+        "opt: std::option::Option::Some(Inner),",
+    );
+
+    let caller_rs = r#"use crate::types::{
+    Do, FakeEnum, GenHolder, Holder, HolderAlias, Inner, Other, Take, Wrap, WrapAlias,
+};
+
+// --- NEGATIVE CONTROLS (all must abstain; never falsely bind to Inner::run) ---
+
+// 1. Astra 6f562b64 / borrowed match ergonomics: `let Holder { opt, .. } = h` on `&Holder` -> `&Option<Inner>` -> Take::unwrap -> Other.
+pub fn neg_borrowed_struct_pat_option_unwrap(h: &Holder) {
+    let Holder { opt, .. } = h;
+    opt.unwrap().run();
+}
+
+// 2. Astra 6f562b64: `let whole @ Holder { ref opt, .. } = h` on owned `Holder` -> `&Option<Inner>` -> Other.
+pub fn neg_at_pat_ref_field_option_unwrap(h: Holder) {
+    let whole @ Holder { ref opt, .. } = h;
+    whole.ping();
+    opt.unwrap().run();
+}
+
+// 3. Astra 6f562b64: `let whole @ Holder { opt, .. } = h` on `&Holder` -> `&Option<Inner>` -> Other.
+pub fn neg_at_pat_borrowed_struct_option_unwrap(h: &Holder) {
+    let whole @ Holder { opt, .. } = h;
+    whole.ping();
+    opt.unwrap().run();
+}
+
+// 4. Borrowed tuple-struct pattern `let Wrap(_, opt, _) = w` on `&Wrap` -> `&Option<Inner>` -> Other.
+pub fn neg_borrowed_tuple_struct_pat_option_unwrap(w: &Wrap) {
+    let Wrap(_, opt, _) = w;
+    opt.unwrap().run();
+}
+
+// 5. Tuple-struct pattern post-rest `Wrap(.., last)` must leave `last` opaque (never bind index 0 = Inner!).
+pub fn neg_tuple_struct_pat_post_rest(w: Wrap) {
+    let Wrap(.., last) = w;
+    last.run();
+}
+
+// 6. Slice pattern `rest @ ..` binds a subslice `[Inner]`, NOT an element `Inner`!
+pub trait SliceRun {
+    fn run(&self);
+}
+impl SliceRun for [Inner] {
+    fn run(&self) {}
+}
+pub fn neg_slice_pat_rest_binding(arr: [Inner; 3]) {
+    let [_first, rest @ ..] = arr;
+    rest.run();
+}
+
+// 7. Borrowed slice pattern `&[Option<Inner>]` -> `&Option<Inner>` -> Take::unwrap -> Other.
+pub fn neg_borrowed_slice_pat_option_unwrap(xs: &[Option<Inner>]) {
+    if let [first, ..] = xs {
+        first.unwrap().run();
+    }
+}
+
+// 8. Enum struct variant with same short name `FakeEnum::Holder` must NOT inherit `struct Holder` fields!
+pub fn neg_enum_struct_variant_no_bleed(e: FakeEnum) {
+    if let FakeEnum::Holder { item } = e {
+        item.run();
+    }
+}
+
+// 9. Enum tuple variant `FakeEnum::Wrap` must NOT inherit `struct Wrap` fields!
+pub fn neg_enum_tuple_variant_no_bleed(e: FakeEnum) {
+    if let FakeEnum::Wrap(a, _, _) = e {
+        a.run();
+    }
+}
+
+// 10. Local shadowed `struct Some(Other)` / `FakeEnum::Some` must NOT be treated as `Option::Some`!
+pub fn neg_local_enum_some_not_option(e: FakeEnum) {
+    use FakeEnum::Some;
+    if let Some(x) = e {
+        x.run();
+    }
+}
+
+// 11. Block-local `struct Holder { item: Other }` shadows outer `types::Holder` in pattern!
+pub fn neg_block_shadow_struct_pat() {
+    struct Holder {
+        item: Other,
+    }
+    let h = Holder { item: Other };
+    let Holder { item } = h;
+    item.run();
+}
+
+// 12. Generic struct field `extra: T` stays opaque in struct pattern while `item: Inner` resolves.
+pub fn neg_generic_struct_pat_opaque_field<T: Do>(g: GenHolder<T>) {
+    let GenHolder { item: _, extra } = g;
+    extra.run();
+}
+
+// 13. Erasing annotation on `@`-subpattern must NOT forward concrete scrutinee into subpattern.
+pub fn neg_erasing_ty_blocks_at_subpattern(a: &Inner) {
+    let (x,): (&dyn Do,) = (a,);
+    let _w @ y = x;
+    y.run();
+}
+
+
+// 14. Pisib 2e48bc8a: type alias `Slot = Real` lives only in type namespace, NOT value namespace `Slot(x)`.
+pub mod pisib_slot_ns {
+    use crate::types::{Do, Inner, Other};
+    pub struct Real(pub Inner);
+    pub type Slot = Real;
+    pub enum E {
+        Slot(Other),
+    }
+    use E::*;
+    pub fn neg_pisib_slot_param(Slot(x): E) {
+        x.run();
+    }
+    pub fn neg_pisib_slot_let(e: E) {
+        let Slot(x) = e;
+        x.run();
+    }
+    pub fn pos_pisib_slot_braced(r: Real) {
+        let Slot { 0: x } = r;
+        x.run();
+    }
+}
+
+// 15. Pisib 934ab08b: type alias `type Some = Real` does NOT shadow prelude `Option::Some(x)`!
+pub mod pisib_some_alias {
+    use crate::types::{Do, Inner, Other};
+    pub struct Real(pub Inner);
+    pub type Some = Real;
+    pub fn pos_pisib_some_prelude_unwrap(v: Option<Other>) {
+        if let Some(x) = v {
+            x.run();
+        }
+    }
+    pub fn pos_pisib_some_braced_alias(v: Real) {
+        let Some { 0: x } = v;
+        x.run();
+    }
+}
+
+// --- POSITIVE CONTROLS ---
+
+// 1. Struct pattern destructuring on owned & borrowed `Holder` (concrete `item: Inner`).
+pub fn pos_struct_pat_owned(h: Holder) {
+    let Holder { item, .. } = h;
+    item.run();
+}
+pub fn pos_struct_pat_borrowed(h: &Holder) {
+    let Holder { item, .. } = h;
+    item.run();
+}
+
+// 2. Struct pattern with field rename (`item: renamed`) and nested `Option::Some(i)` match.
+pub fn pos_struct_pat_rename_and_nested_some(h: &Holder) {
+    if let Holder {
+        item: renamed,
+        opt: Some(i),
+    } = h
+    {
+        renamed.run();
+        i.run();
+    }
+}
+
+// 3. Struct pattern on type alias `HolderAlias` and in `for` / `if let Some(...)` nesting.
+pub fn pos_struct_pat_alias_and_nested_for(xs: Vec<Option<Holder>>) {
+    for entry in xs {
+        if let Some(HolderAlias { item, .. }) = entry {
+            item.run();
+        }
+    }
+}
+
+// 4. Function parameter struct pattern `fn f(Holder { item, .. }: Holder)` and braced tuple-struct `Wrap { 0: a, .. }`.
+pub fn pos_fn_param_struct_pat(Holder { item, .. }: Holder, Wrap { 0: a, .. }: Wrap) {
+    item.run();
+    a.run();
+}
+
+// 5. Tuple-struct pattern `Wrap(a, _, _)` and alias `WrapAlias(a, ..)` (before `..`).
+pub fn pos_tuple_struct_pat_and_alias(w: &Wrap, wa: WrapAlias) {
+    let Wrap(a, Some(b), _) = w else {
+        return;
+    };
+    let WrapAlias { 0: c, .. } = wa;
+    a.run();
+    b.run();
+    c.run();
+}
+
+// 6. In-revision `struct Some(pub Other)` in `Pat::TupleStruct` resolves as tuple struct -> `Other::run`!
+pub fn pos_in_revision_struct_some(s: crate::types::Some) {
+    let crate::types::Some(o) = s;
+    o.run();
+}
+
+// 7. Slice & array pattern destructuring (leading and trailing elements around `..`, plus nested `Some(i)`).
+pub fn pos_slice_pat_elements(arr: [Inner; 3], xs: &[Option<Inner>]) {
+    let [first, .., last] = arr;
+    first.run();
+    last.run();
+    if let [Some(i), ..] = xs {
+        i.run();
+    }
+}
+
+// 8. `@`-subpattern forwarding: `whole @ Holder { item, .. }` (both `whole.ping()` and `item.run()`),
+//    plus Astra 6f562b64 un-demoted `ref whole @ (opt, _)` on owned tuple -> `opt.unwrap().run()` -> `Inner::run`!
+pub fn pos_at_pat_struct_and_ref_tuple(h: Holder, opt: Option<Inner>) {
+    let whole @ Holder { item, .. } = h;
+    whole.ping();
+    item.run();
+    let ref whole_tup @ (inner_opt, _) = (opt, 0u8);
+    let _ = whole_tup;
+    inner_opt.unwrap().run();
+}
+
+// 9. Generic struct concrete field `item: Inner` in struct pattern.
+pub fn pos_generic_struct_pat_concrete_field<T>(g: GenHolder<T>) {
+    let GenHolder { item, .. } = g;
+    item.run();
+}
+
+// 10. Opaque scrutinee typed solely by the struct pattern path (cross-file incremental provenance target).
+pub fn pos_opaque_scrutinee_struct_pat() {
+    let Holder { item, .. } = crate::types::make_holder();
+    item.run();
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", "pub mod types;\npub mod caller;\n".to_owned()),
+        ("src/types.rs", types_rs.clone()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel = |fn_name: &str, needle: &str, method: &str| -> Selection {
+        let lines: Vec<&str> = caller_rs.lines().collect();
+        let fn_pat = format!("fn {fn_name}");
+        let start = lines
+            .iter()
+            .position(|l| l.contains(&fn_pat))
+            .unwrap_or_else(|| panic!("missing {fn_pat}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if let Some(pos) = line.find(needle) {
+                let method_off = needle
+                    .rfind(&format!(".{method}("))
+                    .map(|p| p + 1)
+                    .unwrap_or_else(|| panic!("missing .{method}( in {needle}"));
+                let line_no = start + offset + 1;
+                let col = pos + method_off + 1;
+                return select(&format!("src/caller.rs:{line_no}:{col}"));
+            }
+        }
+        panic!("missing {needle} in {fn_name}");
+    };
+    let find_site = |marker: &str, method: &str| -> String {
+        let lines: Vec<&str> = types_rs.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker {marker}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if line.contains("fn ") && line.contains(method) {
+                let line_no = start + offset + 1;
+                let col = line.find(method).unwrap() + 1;
+                return format!(
+                    "src/types.rs:{line_no}:{col}-{line_no}:{}",
+                    col + method.len()
+                );
+            }
+        }
+        panic!("missing {method} after {marker}");
+    };
+    let inner_run = find_site("impl Do for Inner", "run");
+    let other_run = find_site("impl Other", "run");
+    let holder_ping = find_site("impl Holder", "ping");
+
+    // All 15 negative controls MUST stay unresolved ("method"):
+    for (fn_name, needle) in [
+        (
+            "neg_borrowed_struct_pat_option_unwrap",
+            "opt.unwrap().run()",
+        ),
+        ("neg_at_pat_ref_field_option_unwrap", "opt.unwrap().run()"),
+        (
+            "neg_at_pat_borrowed_struct_option_unwrap",
+            "opt.unwrap().run()",
+        ),
+        (
+            "neg_borrowed_tuple_struct_pat_option_unwrap",
+            "opt.unwrap().run()",
+        ),
+        ("neg_tuple_struct_pat_post_rest", "last.run()"),
+        ("neg_slice_pat_rest_binding", "rest.run()"),
+        (
+            "neg_borrowed_slice_pat_option_unwrap",
+            "first.unwrap().run()",
+        ),
+        ("neg_enum_struct_variant_no_bleed", "item.run()"),
+        ("neg_enum_tuple_variant_no_bleed", "a.run()"),
+        ("neg_local_enum_some_not_option", "x.run()"),
+        ("neg_block_shadow_struct_pat", "item.run()"),
+        ("neg_generic_struct_pat_opaque_field", "extra.run()"),
+        ("neg_erasing_ty_blocks_at_subpattern", "y.run()"),
+        ("neg_pisib_slot_param", "x.run()"),
+        ("neg_pisib_slot_let", "x.run()"),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // All 19 positive `Inner::run` sites:
+    for (fn_name, needle) in [
+        ("pos_struct_pat_owned", "item.run()"),
+        ("pos_struct_pat_borrowed", "item.run()"),
+        ("pos_struct_pat_rename_and_nested_some", "renamed.run()"),
+        ("pos_struct_pat_rename_and_nested_some", "i.run()"),
+        ("pos_struct_pat_alias_and_nested_for", "item.run()"),
+        ("pos_fn_param_struct_pat", "item.run()"),
+        ("pos_fn_param_struct_pat", "a.run()"),
+        ("pos_tuple_struct_pat_and_alias", "a.run()"),
+        ("pos_tuple_struct_pat_and_alias", "b.run()"),
+        ("pos_tuple_struct_pat_and_alias", "c.run()"),
+        ("pos_slice_pat_elements", "first.run()"),
+        ("pos_slice_pat_elements", "last.run()"),
+        ("pos_slice_pat_elements", "i.run()"),
+        ("pos_at_pat_struct_and_ref_tuple", "item.run()"),
+        (
+            "pos_at_pat_struct_and_ref_tuple",
+            "inner_opt.unwrap().run()",
+        ),
+        ("pos_generic_struct_pat_concrete_field", "item.run()"),
+        ("pos_opaque_scrutinee_struct_pat", "item.run()"),
+        ("pos_pisib_slot_braced", "x.run()"),
+        ("pos_pisib_some_braced_alias", "x.run()"),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_run,
+            "{fn_name} ({needle}) should bind uniquely to Inner::run, got {:?}",
+            def.answers
+        );
+    }
+
+    // Positive controls for `Other::run` (in-revision `struct Some`) and `Holder::ping` (`whole @ Holder`):
+    for (fn_name, needle) in [
+        ("pos_in_revision_struct_some", "o.run()"),
+        ("pos_pisib_some_prelude_unwrap", "x.run()"),
+    ] {
+        let def_other = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def_other),
+            other_run,
+            "{fn_name} ({needle}) should bind uniquely to Other::run, got {:?}",
+            def_other.answers
+        );
+    }
+
+    for fn_name in [
+        "neg_at_pat_ref_field_option_unwrap",
+        "neg_at_pat_borrowed_struct_option_unwrap",
+        "pos_at_pat_struct_and_ref_tuple",
+    ] {
+        let def_ping = code
+            .definition(&call_sel(fn_name, "whole.ping()", "ping"), &rev)
+            .unwrap();
+        assert_eq!(bound(&def_ping), holder_ping);
+    }
+
+    // Cross-file incremental provenance check: changing `Holder::item` and `Wrap.0` in
+    // `src/types.rs` from `Inner` to `Other` must invalidate untouched `src/caller.rs`
+    // and rebind `pos_struct_pat_owned`, `pos_tuple_struct_pat_and_alias`, and
+    // `pos_opaque_scrutinee_struct_pat` cleanly to `Other::run`.
+    let updated_types = types_rs
+        .replace(
+            "pub item: Inner,\n    pub opt: Option<Inner>,",
+            "pub item: Other,\n    pub opt: Option<Inner>,",
+        )
+        .replace("item: Inner,\n        opt:", "item: Other,\n        opt:")
+        .replace(
+            "pub struct Wrap(pub Inner, pub Option<Inner>, pub Other);",
+            "pub struct Wrap(pub Other, pub Option<Inner>, pub Other);",
+        );
+    assert_ne!(updated_types, types_rs);
+    fs::write(fixture.repo.join("src/types.rs"), &updated_types).unwrap();
+    commit_tree(&fixture.repo, "rebind Holder::item and Wrap.0 to Other");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    for (fn_name, needle) in [
+        ("pos_struct_pat_owned", "item.run()"),
+        ("pos_tuple_struct_pat_and_alias", "a.run()"),
+        ("pos_opaque_scrutinee_struct_pat", "item.run()"),
+    ] {
+        let def2 = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev2)
+            .unwrap();
+        assert_eq!(
+            bound(&def2),
+            other_run,
+            "after cross-file edit, {fn_name} ({needle}) should rebind to Other::run, got {:?}",
+            def2.answers
+        );
+    }
+}

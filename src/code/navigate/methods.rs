@@ -10,7 +10,7 @@
 //! Fourteen positive rules (1 stratum, `max_construct_rank = 0`, verified
 //! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
 //! 1. `local_type` — local binding copy propagation (`let y = x;`),
-//! 2. `field_type` — struct, tuple-struct, and tuple field/element propagation (`base.field`, `base.0`, `let (a, b) = base;`),
+//! 2. `field_type` — struct, tuple-struct, and tuple field/element propagation (`base.field`, `base.0`, `let (a, b) = base;`, `let S { f, .. } = s;`, `let W(a, _) = w;`),
 //! 3. `unwrap` — owned `Option`/`Result` inner type propagation (`?`, inherent by-value `.unwrap()`/`.expect(msg)`/`.unwrap_or_default()`/`.unwrap_unchecked()`),
 //! 4. `iter_elem` — language-level `for x in coll` / `coll[i]` element type propagation,
 //! 5. `method_resolve` — `(canonical_recv_type, call_kind:method/arity)` -> in-revision `impl` method declaration,
@@ -1585,6 +1585,20 @@ fn record_block_item_shadows(
 /// first type argument is itself inferred, such as `Option<_>` or
 /// `Result<_, E>`). Erasing annotations like `&dyn Runner`, `Box<dyn Runner>`,
 /// or `Result<&dyn Runner, _>` return `false`.
+fn pat_is_rest_binding(pat: &Pat) -> bool {
+    match pat {
+        Pat::Rest(_) => true,
+        Pat::Paren(p) => pat_is_rest_binding(&p.pat),
+        Pat::Reference(r) => pat_is_rest_binding(&r.pat),
+        Pat::Type(t) => pat_is_rest_binding(&t.pat),
+        Pat::Ident(pi) => pi
+            .subpat
+            .as_ref()
+            .is_some_and(|(_, sub)| pat_is_rest_binding(sub)),
+        _ => false,
+    }
+}
+
 fn type_is_transparent_infer(ty: &Type, scope: &TypeScope) -> bool {
     match ty {
         Type::Infer(_) => true,
@@ -1888,6 +1902,156 @@ impl BodyExtractor<'_, '_> {
             .push((base, fn_id));
     }
 
+    fn resolve_pat_struct_target(
+        &mut self,
+        path: &syn::Path,
+        allow_alias: bool,
+    ) -> Option<(String, Prov)> {
+        let first = path.segments.first()?.ident.to_string();
+        let leading = path.leading_colon.is_some();
+        if path.segments.len() == 1 && !leading && first == "Self" {
+            return self.type_scope.self_ty.clone();
+        }
+        if !leading
+            && (self.type_scope.is_shadowed_type(&first)
+                || (!allow_alias && self.local_fn_shadows.contains(&first)))
+        {
+            return None;
+        }
+        let (target_opt, deps) =
+            self.resolver
+                .resolve_path_target_scoped(self.path, &self.module, path, Role::Type);
+        let target = target_opt?;
+        let mut prov = Prov {
+            units: BTreeSet::new(),
+            deps,
+        };
+        let key = canonical_key(&target);
+        if target.kind == "struct" {
+            prov.units.insert(target.file.clone());
+            Some((key, prov))
+        } else if allow_alias && target.kind == "type" {
+            // Rust type aliases exist only in the type namespace (valid in braced
+            // `Pat::Struct` such as `Slot { 0: x }`, never in value-namespace
+            // `Pat::TupleStruct` such as `Slot(x)`).
+            self.aliases.get(&key).and_then(|entry| {
+                prov.merge(&entry.prov);
+                entry.ty.as_named().map(|k| (k.to_owned(), prov))
+            })
+        } else {
+            None
+        }
+    }
+
+    fn is_std_option_or_result_pat(&mut self, path: &syn::Path) -> bool {
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let leading = path.leading_colon.is_some();
+        let Some(first) = segs.first() else {
+            return false;
+        };
+        match segs.len() {
+            1 if !leading && matches!(segs[0].as_str(), "Some" | "Ok") => {
+                // Value-namespace resolution: a type alias (`type Some = Real;`)
+                // never shadows prelude `Option::Some(x)`, whereas a block-local
+                // value import/tuple-struct or in-revision tuple-struct/variant does.
+                if self.local_fn_shadows.contains(first) {
+                    return false;
+                }
+                let (t_pat, _) = self.resolver.resolve_path_target_scoped(
+                    self.path,
+                    &self.module,
+                    path,
+                    Role::Pattern,
+                );
+                if t_pat.as_ref().is_some_and(|t| t.kind != "type") {
+                    return false;
+                }
+                let (t_ty, _) = self.resolver.resolve_path_target_scoped(
+                    self.path,
+                    &self.module,
+                    path,
+                    Role::Type,
+                );
+                if let Some(t) = t_ty {
+                    if t.kind == "struct" && self.tuple_structs.contains(&canonical_key(&t)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ if !leading && self.type_scope.is_shadowed_type(first) => false,
+            2 if !leading
+                && matches!(
+                    (segs[0].as_str(), segs[1].as_str()),
+                    ("Option", "Some") | ("Result", "Ok")
+                ) =>
+            {
+                let (t_opt, _) = self.resolver.resolve_segments_target_scoped(
+                    self.path,
+                    &self.module,
+                    &segs[..1],
+                    false,
+                    Role::Type,
+                );
+                t_opt.is_none()
+            }
+            4 if matches!(
+                (
+                    segs[0].as_str(),
+                    segs[1].as_str(),
+                    segs[2].as_str(),
+                    segs[3].as_str()
+                ),
+                ("std" | "core", "option", "Option", "Some")
+                    | ("std" | "core", "result", "Result", "Ok")
+            ) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn pat_base_from_struct(
+        &mut self,
+        path: &syn::Path,
+        require_tuple_struct: bool,
+        ty: Option<&Type>,
+    ) -> Option<Id> {
+        let allow_alias = !require_tuple_struct;
+        let (struct_key, struct_prov) = self.resolve_pat_struct_target(path, allow_alias)?;
+        if require_tuple_struct && !self.tuple_structs.contains(&struct_key) {
+            return None;
+        }
+        if let Some(t) = ty {
+            if let Some((tr, prov)) = resolve_type(
+                t,
+                self.path,
+                &self.module,
+                &self.type_scope,
+                self.aliases,
+                self.resolver,
+            ) {
+                let ann_id = *ufoid();
+                let tid = register_type_ref(
+                    self.facts,
+                    self.type_intern,
+                    self.name_intern,
+                    self.field_provs,
+                    &tr,
+                );
+                self.seed_expr(ann_id, tid, prov);
+                return Some(ann_id);
+            } else if !type_is_transparent_infer(t, &self.type_scope) {
+                return None;
+            }
+        }
+        let base = *ufoid();
+        let tid = self.type_intern.intern(&struct_key);
+        self.seed_expr(base, tid, struct_prov);
+        Some(base)
+    }
+
     fn bind_pat_typed(&mut self, pat: &Pat, ty: Option<&Type>, src_expr: Option<Id>) {
         match pat {
             Pat::Ident(pi) => {
@@ -1895,6 +2059,7 @@ impl BodyExtractor<'_, '_> {
                 let name = pi.ident.to_string();
                 let is_by_ref = pi.by_ref.is_some();
                 let mut seeded_from_ty = false;
+                let mut sub_ty_src: Option<Id> = None;
                 if let Some(t) = ty {
                     if let Some((tr, prov)) = resolve_type(
                         t,
@@ -1904,6 +2069,18 @@ impl BodyExtractor<'_, '_> {
                         self.aliases,
                         self.resolver,
                     ) {
+                        if pi.subpat.is_some() {
+                            let sub_id = *ufoid();
+                            let sub_tid = register_type_ref(
+                                self.facts,
+                                self.type_intern,
+                                self.name_intern,
+                                self.field_provs,
+                                &tr,
+                            );
+                            self.seed_expr(sub_id, sub_tid, prov.clone());
+                            sub_ty_src = Some(sub_id);
+                        }
                         let resolved = if is_by_ref {
                             tr.demote_borrowed()
                         } else {
@@ -1940,27 +2117,58 @@ impl BodyExtractor<'_, '_> {
                 }
                 self.bind_var(&name, vid);
                 if let Some((_, subpat)) = &pi.subpat {
-                    self.bind_pat_typed(subpat, None, None);
+                    // Forward the original scrutinee (or un-demoted `ty`) independently
+                    // of binding-local `ref` on `pi`, while never bypassing an erasing `ty`.
+                    let sub_src = if pat_is_rest_binding(subpat) {
+                        None
+                    } else if sub_ty_src.is_some() {
+                        sub_ty_src
+                    } else if allow_init {
+                        src_expr
+                    } else {
+                        None
+                    };
+                    self.bind_pat_typed(subpat, None, sub_src);
                 }
             }
             Pat::Type(pt) => self.bind_pat_typed(&pt.pat, Some(&pt.ty), src_expr),
             Pat::Reference(pr) => self.bind_pat_typed(&pr.pat, ty, src_expr),
             Pat::Paren(pp) => self.bind_pat_typed(&pp.pat, ty, src_expr),
             Pat::TupleStruct(pts) => {
-                let last = last_segment_ident(&pts.path);
-                let is_wrap =
-                    matches!(last.as_deref(), Some("Some" | "Ok")) && pts.elems.len() == 1;
-                let inner_src = if is_wrap {
-                    src_expr.map(|s| {
+                if pts.elems.len() == 1
+                    && !pat_is_rest_binding(&pts.elems[0])
+                    && self.is_std_option_or_result_pat(&pts.path)
+                {
+                    let inner_src = src_expr.map(|s| {
                         let u = *ufoid();
                         self.add_match_unwrap(u, s);
                         u
-                    })
+                    });
+                    self.bind_pat_typed(&pts.elems[0], None, inner_src);
                 } else {
-                    None
-                };
-                for elem in &pts.elems {
-                    self.bind_pat_typed(elem, None, inner_src);
+                    let struct_base = self.pat_base_from_struct(&pts.path, true, ty);
+                    let mut seen_rest = false;
+                    for (idx, elem) in pts.elems.iter().enumerate() {
+                        if matches!(elem, Pat::Rest(_)) {
+                            seen_rest = true;
+                            continue;
+                        }
+                        let elem_src = if !seen_rest && !pat_is_rest_binding(elem) {
+                            struct_base.map(|base| {
+                                let f = *ufoid();
+                                let fn_id = self.name_intern.intern(&idx.to_string());
+                                self.add_field(f, base, fn_id);
+                                // Demote via R9 so borrowed match ergonomics (`let Slot(a) = &w`)
+                                // never exposes owned Option/Result `.unwrap()` or `Future::await`.
+                                let d = *ufoid();
+                                self.add_ref(d, f);
+                                d
+                            })
+                        } else {
+                            None
+                        };
+                        self.bind_pat_typed(elem, None, elem_src);
+                    }
                 }
             }
             // Destructure tuple elements via language-level `.0`/`.1` slot
@@ -2013,13 +2221,70 @@ impl BodyExtractor<'_, '_> {
                 }
             }
             Pat::Struct(ps) => {
+                let struct_base = self.pat_base_from_struct(&ps.path, false, ty);
                 for field in &ps.fields {
-                    self.bind_pat_typed(&field.pat, None, None);
+                    let elem_src = struct_base.map(|base| {
+                        let fname = match &field.member {
+                            syn::Member::Named(ident) => ident.to_string(),
+                            syn::Member::Unnamed(index) => index.index.to_string(),
+                        };
+                        let f = *ufoid();
+                        let fn_id = self.name_intern.intern(&fname);
+                        self.add_field(f, base, fn_id);
+                        // Demote via R9 so borrowed match ergonomics (`let Holder { opt } = &h`)
+                        // never exposes owned Option/Result `.unwrap()` or `Future::await`.
+                        let d = *ufoid();
+                        self.add_ref(d, f);
+                        d
+                    });
+                    self.bind_pat_typed(&field.pat, None, elem_src);
                 }
             }
             Pat::Slice(ps) => {
+                let slice_src = if let Some(t) = ty {
+                    if let Some((tr, prov)) = resolve_type(
+                        t,
+                        self.path,
+                        &self.module,
+                        &self.type_scope,
+                        self.aliases,
+                        self.resolver,
+                    ) {
+                        let ann_id = *ufoid();
+                        let tid = register_type_ref(
+                            self.facts,
+                            self.type_intern,
+                            self.name_intern,
+                            self.field_provs,
+                            &tr,
+                        );
+                        self.seed_expr(ann_id, tid, prov);
+                        Some(ann_id)
+                    } else if type_is_transparent_infer(t, &self.type_scope) {
+                        src_expr
+                    } else {
+                        None
+                    }
+                } else {
+                    src_expr
+                };
                 for elem in &ps.elems {
-                    self.bind_pat_typed(elem, None, None);
+                    if matches!(elem, Pat::Rest(_)) {
+                        continue;
+                    }
+                    let elem_src = if pat_is_rest_binding(elem) {
+                        // `rest @ ..` binds a subslice `[T]` / `&[T]`, NOT a single element `T`.
+                        None
+                    } else {
+                        slice_src.map(|base| {
+                            let e = *ufoid();
+                            self.add_iter(e, base);
+                            let d = *ufoid();
+                            self.add_ref(d, e);
+                            d
+                        })
+                    };
+                    self.bind_pat_typed(elem, None, elem_src);
                 }
             }
             Pat::Or(po) => {
