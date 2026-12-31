@@ -3178,7 +3178,7 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
     let inner_run = find_site("fn run(&self) -> usize {", "run");
     let store_step = find_site("pub fn step(&self) -> usize {", "step");
 
-    // All 17 negative controls MUST stay unresolved ("method"), never falsely binding:
+    // All 21 negative controls MUST stay unresolved ("method"), never falsely binding:
     for (fn_name, needle) in [
         ("wrapper_iter_no_false_wrapper_run", "w.iter().run()"),
         ("erase_wrap_as_ref", "e.as_ref().run()"),
@@ -3211,7 +3211,7 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
         );
     }
 
-    // All 13 positive controls MUST bind uniquely to <Inner as Runner>::run or StoreIter::step:
+    // All 14 positive controls MUST bind uniquely to <Inner as Runner>::run or StoreIter::step:
     assert_eq!(
         bound(&code.definition(&call_sel("wrapper_iter_step", "w.iter().step()", "step"), &rev).unwrap()),
         store_step
@@ -3239,4 +3239,483 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
             def.answers
         );
     }
+}
+
+#[test]
+fn async_future_labeled_block_and_unary_controls_are_sound() {
+    let types_rs = r#"use std::future::{Future, IntoFuture, Ready, ready};
+use std::ops::{Deref, Neg, Not};
+
+pub trait Runner {
+    fn run(&self) -> usize;
+}
+
+#[derive(Clone, Copy)]
+pub struct Inner;
+
+impl Runner for Inner {
+    fn run(&self) -> usize {
+        1
+    }
+}
+
+pub struct Alt;
+
+impl Runner for Alt {
+    fn run(&self) -> usize {
+        2
+    }
+}
+
+impl Alt {
+    pub fn run(&self) -> usize {
+        2
+    }
+}
+
+pub struct Other;
+
+impl Other {
+    pub fn run(&self) -> usize {
+        3
+    }
+}
+
+pub struct Source;
+
+impl Source {
+    pub async fn read_opt(&self) -> Option<Inner> {
+        Some(Inner)
+    }
+
+    pub async fn open_opt() -> Option<Inner> {
+        Some(Inner)
+    }
+}
+
+pub async fn get_opt() -> Option<Inner> {
+    Some(Inner)
+}
+
+pub async fn get_inner() -> Inner {
+    Inner
+}
+
+pub async fn get_ref_opt(opt: &Option<Inner>) -> &Option<Inner> {
+    opt
+}
+
+pub async fn get_vec() -> Vec<Inner> {
+    vec![Inner]
+}
+
+pub fn make_opt() -> Option<Inner> {
+    Some(Inner)
+}
+
+pub struct IntoFut;
+
+impl IntoFut {
+    pub fn run(&self) -> usize {
+        10
+    }
+}
+
+impl IntoFuture for IntoFut {
+    type Output = Alt;
+    type IntoFuture = Ready<Alt>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        ready(Alt)
+    }
+}
+
+pub fn make_into_future() -> IntoFut {
+    IntoFut
+}
+
+pub struct DerefWrap(pub Alt);
+
+impl DerefWrap {
+    pub fn run(&self) -> usize {
+        11
+    }
+}
+
+impl Deref for DerefWrap {
+    type Target = Alt;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct NotWrap;
+
+impl NotWrap {
+    pub fn run(&self) -> usize {
+        12
+    }
+
+    pub fn prep(&self) -> bool {
+        true
+    }
+}
+
+impl Not for NotWrap {
+    type Output = Alt;
+
+    fn not(self) -> Self::Output {
+        Alt
+    }
+}
+
+pub struct NegWrap;
+
+impl NegWrap {
+    pub fn run(&self) -> usize {
+        13
+    }
+}
+
+impl Neg for NegWrap {
+    type Output = Alt;
+
+    fn neg(self) -> Self::Output {
+        Alt
+    }
+}
+
+pub trait FutureTake {
+    fn unwrap(self) -> Alt;
+}
+
+impl<F: Future<Output = Option<Inner>>> FutureTake for F {
+    fn unwrap(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait FutureRun {
+    fn run(self) -> usize;
+}
+
+impl<F: Future> FutureRun for F {
+    fn run(self) -> usize {
+        99
+    }
+}
+
+pub trait BorrowedTake {
+    fn unwrap(self) -> Alt;
+}
+
+impl BorrowedTake for &Option<Inner> {
+    fn unwrap(self) -> Alt {
+        Alt
+    }
+}
+"#;
+    let caller_rs = r#"use crate::types::{
+    Alt, BorrowedTake, DerefWrap, FutureRun, FutureTake, Inner, NegWrap, NotWrap, Runner, Source,
+    get_inner, get_opt, get_ref_opt, get_vec, make_into_future, make_opt,
+};
+
+macro_rules! early {
+    ($d:expr) => {
+        return $d;
+    };
+}
+
+// 16 negative controls (each genuinely dispatches to Alt, FutureRun, or &dyn Runner in rustc 1.97.1):
+
+pub fn async_fn_option_unwrap_before_await() -> usize {
+    get_opt().unwrap().run()
+}
+
+pub fn async_method_option_unwrap_before_await(s: &Source) -> usize {
+    s.read_opt().unwrap().run()
+}
+
+pub fn async_assoc_option_unwrap_before_await() -> usize {
+    Source::open_opt().unwrap().run()
+}
+
+pub fn async_fn_concrete_before_await() -> usize {
+    get_inner().run()
+}
+
+pub async fn async_fn_borrowed_option_after_await_unwrap(opt: &Option<Inner>) -> usize {
+    get_ref_opt(opt).await.unwrap().run()
+}
+
+pub fn async_block_unwrap_before_await() -> usize {
+    let f = async { make_opt() };
+    f.unwrap().run()
+}
+
+pub async fn async_block_labeled_break_coercion(flag: bool, inner: &Inner, alt: &Alt) -> usize {
+    let f = async {
+        'out: {
+            if flag {
+                break 'out alt as &dyn Runner;
+            }
+            inner
+        }
+    };
+    f.await.run()
+}
+
+pub fn sync_labeled_break_coercion(flag: bool, inner: &Inner, alt: &Alt) -> usize {
+    let x = 'out: {
+        if flag {
+            break 'out alt as &dyn Runner;
+        }
+        inner
+    };
+    x.run()
+}
+
+pub async fn async_block_macro_hidden_return(flag: bool, inner: &Inner, alt: &Alt) -> usize {
+    let d: &dyn Runner = alt;
+    let f = async {
+        if flag {
+            early!(d);
+        }
+        inner
+    };
+    f.await.run()
+}
+
+pub async fn async_block_explicit_return_coercion(flag: bool, inner: &Inner, alt: &Alt) -> usize {
+    let d: &dyn Runner = alt;
+    let f = async {
+        if flag {
+            return d;
+        }
+        inner
+    };
+    f.await.run()
+}
+
+pub async fn async_block_nested_async_fn_single_await() -> usize {
+    (async { get_inner() }).await.run()
+}
+
+pub async fn async_block_nested_async_block_single_await(inner: Inner) -> usize {
+    (async { async { inner } }).await.run()
+}
+
+pub async fn into_future_concrete_await() -> usize {
+    make_into_future().await.run()
+}
+
+pub fn unary_deref_custom_target(dw: &DerefWrap) -> usize {
+    (*dw).run()
+}
+
+pub fn unary_not_custom_output(nw: NotWrap) -> usize {
+    (!nw).run()
+}
+
+pub fn unary_neg_custom_output(gw: NegWrap) -> usize {
+    (-gw).run()
+}
+
+// 12 positive controls (each genuinely dispatches to <Inner as Runner>::run or NotWrap::prep):
+
+pub async fn async_fn_option_unwrap_after_await() -> usize {
+    get_opt().await.unwrap().run()
+}
+
+pub async fn async_method_option_unwrap_after_await(s: &Source) -> usize {
+    s.read_opt().await.unwrap().run()
+}
+
+pub async fn async_assoc_option_unwrap_after_await() -> usize {
+    Source::open_opt().await.unwrap().run()
+}
+
+pub async fn async_fn_concrete_after_await() -> usize {
+    get_inner().await.run()
+}
+
+pub async fn async_fn_borrowed_option_if_let_after_await(opt: &Option<Inner>) -> usize {
+    if let Some(i) = get_ref_opt(opt).await {
+        return i.run();
+    }
+    0
+}
+
+pub async fn async_fn_vec_for_loop_after_await() -> usize {
+    let mut sum = 0;
+    for item in get_vec().await {
+        sum += item.run();
+    }
+    sum
+}
+
+pub async fn async_block_plain_await() -> usize {
+    (async { make_opt() }).await.unwrap().run()
+}
+
+pub async fn async_block_copied_var_await() -> usize {
+    let f = async { make_opt() };
+    let g = f;
+    g.await.unwrap().run()
+}
+
+pub async fn async_block_nested_async_fn_double_await() -> usize {
+    (async { get_inner() }).await.await.run()
+}
+
+pub async fn async_block_inner_call_resolved(inner: &Inner) -> usize {
+    let f = async { inner.run() };
+    f.await
+}
+
+pub fn labeled_block_inner_call_resolved(flag: bool, inner: &Inner) -> usize {
+    'out: {
+        if flag {
+            break 'out 0;
+        }
+        inner.run()
+    }
+}
+
+pub fn unary_operand_inner_call_resolved(nw: &NotWrap) -> bool {
+    !nw.prep()
+}
+"#;
+    let lib_rs = "pub mod types;
+pub mod caller;
+";
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_rs.to_owned()),
+        ("src/types.rs", types_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel = |fn_name: &str, needle: &str, method: &str| -> Selection {
+        let mut in_fn = false;
+        for (idx, line) in caller_rs.lines().enumerate() {
+            if line.contains(&format!("fn {fn_name}")) {
+                in_fn = true;
+            }
+            if in_fn {
+                if let Some(col) = line.find(needle) {
+                    let target_col = col + needle.rfind(method).unwrap();
+                    return select(&format!("src/caller.rs:{}:{}", idx + 1, target_col + 1));
+                }
+            }
+        }
+        panic!("missing {needle} inside {fn_name}");
+    };
+
+    let find_site = |marker: &str, method: &str| -> String {
+        let lines: Vec<&str> = types_rs.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker {marker}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if line.contains("fn ") && line.contains(method) {
+                let line_no = start + offset + 1;
+                let col = line.find(method).unwrap() + 1;
+                return format!("src/types.rs:{line_no}:{col}-{line_no}:{}", col + method.len());
+            }
+        }
+        panic!("missing {method} after {marker}");
+    };
+    let inner_run = find_site("impl Runner for Inner", "run");
+    let other_run = find_site("impl Other", "run");
+    let not_wrap_prep = find_site("pub fn prep(&self) -> bool", "prep");
+
+    // All 16 negative controls MUST stay unresolved ("method"), never falsely binding to Inner::run:
+    for (fn_name, needle) in [
+        ("async_fn_option_unwrap_before_await", "get_opt().unwrap().run()"),
+        ("async_method_option_unwrap_before_await", "s.read_opt().unwrap().run()"),
+        ("async_assoc_option_unwrap_before_await", "Source::open_opt().unwrap().run()"),
+        ("async_fn_concrete_before_await", "get_inner().run()"),
+        ("async_fn_borrowed_option_after_await_unwrap", "get_ref_opt(opt).await.unwrap().run()"),
+        ("async_block_unwrap_before_await", "f.unwrap().run()"),
+        ("async_block_labeled_break_coercion", "f.await.run()"),
+        ("sync_labeled_break_coercion", "x.run()"),
+        ("async_block_macro_hidden_return", "f.await.run()"),
+        ("async_block_explicit_return_coercion", "f.await.run()"),
+        ("async_block_nested_async_fn_single_await", "(async { get_inner() }).await.run()"),
+        ("async_block_nested_async_block_single_await", "(async { async { inner } }).await.run()"),
+        ("into_future_concrete_await", "make_into_future().await.run()"),
+        ("unary_deref_custom_target", "(*dw).run()"),
+        ("unary_not_custom_output", "(!nw).run()"),
+        ("unary_neg_custom_output", "(-gw).run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // All 12 positive controls MUST bind uniquely to <Inner as Runner>::run or NotWrap::prep:
+    assert_eq!(
+        bound(&code.definition(&call_sel("unary_operand_inner_call_resolved", "!nw.prep()", "prep"), &rev).unwrap()),
+        not_wrap_prep
+    );
+    for (fn_name, needle) in [
+        ("async_fn_option_unwrap_after_await", "get_opt().await.unwrap().run()"),
+        ("async_method_option_unwrap_after_await", "s.read_opt().await.unwrap().run()"),
+        ("async_assoc_option_unwrap_after_await", "Source::open_opt().await.unwrap().run()"),
+        ("async_fn_concrete_after_await", "get_inner().await.run()"),
+        ("async_fn_borrowed_option_if_let_after_await", "i.run()"),
+        ("async_fn_vec_for_loop_after_await", "item.run()"),
+        ("async_block_plain_await", "(async { make_opt() }).await.unwrap().run()"),
+        ("async_block_copied_var_await", "g.await.unwrap().run()"),
+        ("async_block_nested_async_fn_double_await", "(async { get_inner() }).await.await.run()"),
+        ("async_block_inner_call_resolved", "inner.run()"),
+        ("labeled_block_inner_call_resolved", "inner.run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_run,
+            "{fn_name} ({needle}) should bind uniquely to <Inner as Runner>::run, got {:?}",
+            def.answers
+        );
+    }
+
+    // Incremental cross-file provenance check: changing `get_opt` in `src/types.rs` from
+    // `Option<Inner>` to `Option<Other>` must invalidate `async_fn_option_unwrap_after_await`
+    // in untouched `src/caller.rs` on incremental re-ingest and rebind cleanly to `Other::run`.
+    let updated_types = types_rs.replace(
+        "pub async fn get_opt() -> Option<Inner> {
+    Some(Inner)
+}",
+        "pub async fn get_opt() -> Option<Other> {
+    Some(Other)
+}",
+    );
+    assert_ne!(updated_types, types_rs);
+    fs::write(fixture.repo.join("src/types.rs"), &updated_types).unwrap();
+    commit_tree(&fixture.repo, "change get_opt return type to Option<Other>");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    let def2 = code
+        .definition(
+            &call_sel("async_fn_option_unwrap_after_await", "get_opt().await.unwrap().run()", "run"),
+            &rev2,
+        )
+        .unwrap();
+    assert_eq!(
+        bound(&def2),
+        other_run,
+        "after cross-file async fn edit, get_opt().await.unwrap().run() should rebind to Other::run, got {:?}",
+        def2.answers
+    );
 }

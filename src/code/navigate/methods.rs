@@ -7,7 +7,7 @@
 //! resolution already memoised during ingest — zero second `syn::parse_file`
 //! pass and zero bare short-name type/alias collisions across modules.
 //!
-//! Ten positive rules (1 stratum, `max_construct_rank = 0`, verified
+//! Thirteen positive rules (1 stratum, `max_construct_rank = 0`, verified
 //! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
 //! 1. `local_type` — local binding copy propagation (`let y = x;`),
 //! 2. `field_type` — struct field access type propagation (`base.field`),
@@ -18,7 +18,10 @@
 //! 7. `branch_both` — pure Copy-only branch intersection across non-diverging `if`/`match` arms,
 //! 8. `result_ok` — inherent by-value `Result::ok()` converts owned `@Result<T>` -> owned `@Option<T>`,
 //! 9. `ref_of` — `&expr` preserves concrete/collection types while demoting owned `@Option`/`@Result` to borrowed `@&Option`/`@&Result`,
-//! 10. `match_unwrap` — `Some(x)`/`Ok(x)` pattern matching unwraps both owned and borrowed `Option`/`Result`.
+//! 10. `match_unwrap` — `Some(x)`/`Ok(x)` pattern matching unwraps both owned and borrowed `Option`/`Result`,
+//! 11. `await_of` — `.await` unwraps `@Future<T>` produced by `async fn` / `async` impl methods, never exposing `T` before `.await` or passing through non-future `IntoFuture` types,
+//! 12. `async_body_await` — `.await` unwraps a return/macro-free `async { ... }` block's body type without collapsing nested future layers,
+//! 13. `async_body_copy` — local copy propagation of `async { ... }` block futures (`let g = f; g.await`).
 //!
 //! Each derived positive candidate carries its exact causal [`Prov`] (every
 //! participating AST file plus every cross-file [`Dep`] read through
@@ -78,6 +81,11 @@ const ATTR_RESULT_OK_OF: Id = id_hex!("D5DE32C29081D06BEF9D159F0353E6D5");
 const ATTR_MATCH_UNWRAP_OF: Id = id_hex!("58FCB3632D3534CE11A6E586FCE129DC");
 const ATTR_REF_OF: Id = id_hex!("BCC43112410634C1A46098B772AE316F");
 const ATTR_BORROWED_TYPE: Id = id_hex!("1ACAC242BB791208336AC58F97F39677");
+/// Ephemeral Avalanche attribute IDs for `async`/`.await` future wrapping
+/// (`R11`/`R12`/`R13`), minted with `trible genid` on 2026-12-31.
+const ATTR_AWAIT_OF: Id = id_hex!("A4DEE81D81AF007C548629F242C244FE");
+const ATTR_FUTURE_OUTPUT_TYPE: Id = id_hex!("CF5E63D4C6E541B1ACC78F0CD8707FDF");
+const ATTR_ASYNC_BODY: Id = id_hex!("83DEA19FAE0B38C7F06ED2DA418262AE");
 
 /// Causal provenance of one positive `rust-nav-v2` derivation.
 ///
@@ -180,6 +188,7 @@ pub(crate) struct TypeRef {
     head: String,
     inner_ok: Option<String>,
     inner_elem: Option<String>,
+    is_future: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +259,7 @@ fn follow_alias_chain(
             head: key,
             inner_ok: None,
             inner_elem: None,
+            is_future: false,
         })
     } else {
         None
@@ -332,6 +342,7 @@ fn resolve_type(
                     head: "@Slice".to_owned(),
                     inner_ok: None,
                     inner_elem: Some(elem.head),
+                    is_future: false,
                 },
                 prov,
             ))
@@ -351,6 +362,7 @@ fn resolve_type(
                     head: "@Array".to_owned(),
                     inner_ok: None,
                     inner_elem: Some(elem.head),
+                    is_future: false,
                 },
                 prov,
             ))
@@ -368,6 +380,7 @@ fn resolve_type(
                         head: key.to_owned(),
                         inner_ok: None,
                         inner_elem: None,
+                        is_future: false,
                     },
                     sprov.clone(),
                 ));
@@ -391,6 +404,7 @@ fn resolve_type(
                                 head: key,
                                 inner_ok: None,
                                 inner_elem: None,
+                                is_future: false,
                             },
                             prov,
                         ));
@@ -403,6 +417,7 @@ fn resolve_type(
                             head: key,
                             inner_ok: None,
                             inner_elem: None,
+                            is_future: false,
                         },
                         prov,
                     ));
@@ -480,6 +495,7 @@ fn resolve_type(
                             head: format!("@{raw}"),
                             inner_ok: Some(inner.head),
                             inner_elem: None,
+                            is_future: false,
                         },
                         prov,
                     ));
@@ -504,6 +520,7 @@ fn resolve_type(
                             head: format!("@{raw}"),
                             inner_ok: None,
                             inner_elem: Some(elem.head),
+                            is_future: false,
                         },
                         prov,
                     ));
@@ -515,9 +532,14 @@ fn resolve_type(
     }
 }
 
-fn register_type_ref(facts: &mut TribleSet, type_intern: &mut Interner, tr: &TypeRef) -> Id {
+fn register_non_future_type_ref(
+    facts: &mut TribleSet,
+    type_intern: &mut Interner,
+    tr: &TypeRef,
+) -> (Id, String) {
     if let Some(inner) = &tr.inner_ok {
-        let wid = type_intern.intern(&format!("{}<{}>", tr.head, inner));
+        let key = format!("{}<{}>", tr.head, inner);
+        let wid = type_intern.intern(&key);
         let iid = type_intern.intern(inner);
         insert_edge(facts, wid, ATTR_MATCH_OK_TYPE, iid);
         if !tr.head.starts_with("@&") {
@@ -539,14 +561,29 @@ fn register_type_ref(facts: &mut TribleSet, type_intern: &mut Interner, tr: &Typ
         } else {
             insert_edge(facts, wid, ATTR_BORROWED_TYPE, wid);
         }
-        wid
+        (wid, key)
     } else if let Some(elem) = &tr.inner_elem {
-        let wid = type_intern.intern(&format!("{}[{}]", tr.head, elem));
+        let key = format!("{}[{}]", tr.head, elem);
+        let wid = type_intern.intern(&key);
         let eid = type_intern.intern(elem);
         insert_edge(facts, wid, ATTR_INNER_ELEM_TYPE, eid);
-        wid
+        (wid, key)
     } else {
-        type_intern.intern(&tr.head)
+        (type_intern.intern(&tr.head), tr.head.clone())
+    }
+}
+
+fn register_type_ref(facts: &mut TribleSet, type_intern: &mut Interner, tr: &TypeRef) -> Id {
+    let (inner_tid, inner_key) = register_non_future_type_ref(facts, type_intern, tr);
+    if tr.is_future {
+        // Keep the future wrapper distinct from its output type (and unborrowed)
+        // so methods like `.unwrap()` before `.await` never resolve to `Option`/`Result`
+        // or the inner type, while `.await` unwraps via `ATTR_FUTURE_OUTPUT_TYPE` (R11).
+        let fut_tid = type_intern.intern(&format!("@Future<{inner_key}>"));
+        insert_edge(facts, fut_tid, ATTR_FUTURE_OUTPUT_TYPE, inner_tid);
+        fut_tid
+    } else {
+        inner_tid
     }
 }
 
@@ -639,7 +676,7 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         let fn_key = canonical_local_key(self.path, &self.module, &node.sig.ident.to_string());
         if let ReturnType::Type(_, ty) = &node.sig.output {
-            if let Some((tr, mut prov)) = resolve_type(
+            if let Some((mut tr, mut prov)) = resolve_type(
                 ty,
                 self.path,
                 &self.module,
@@ -648,6 +685,9 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                 false,
                 self.resolver,
             ) {
+                if node.sig.asyncness.is_some() {
+                    tr.is_future = true;
+                }
                 prov.units.insert(self.path.to_owned());
                 self.fn_rets.insert(fn_key, (tr, prov));
             }
@@ -715,7 +755,10 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                         false,
                         self.resolver,
                     ) {
-                        Some((tr, mut rprov)) => {
+                        Some((mut tr, mut rprov)) => {
+                            if m.sig.asyncness.is_some() {
+                                tr.is_future = true;
+                            }
                             rprov.units.insert(self.path.to_owned());
                             (Some(tr), rprov)
                         }
@@ -989,6 +1032,31 @@ fn expr_diverges(e: &Expr, shadowed: &HashSet<String>) -> bool {
     }
 }
 
+/// True if `block` contains a `return` or unexpanded macro invocation targeting
+/// `block` itself (ignoring nested functions, closures, and inner `async` blocks
+/// whose control flow targets themselves). An unexpanded macro invocation can
+/// expand to a coercing `return`, so async blocks containing either stay opaque.
+fn block_has_return_or_macro(block: &syn::Block) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item_fn(&mut self, _: &'ast ItemFn) {}
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+            self.0 = true;
+        }
+        fn visit_expr_macro(&mut self, _: &'ast syn::ExprMacro) {
+            self.0 = true;
+        }
+        fn visit_stmt_macro(&mut self, _: &'ast syn::StmtMacro) {
+            self.0 = true;
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_block(block);
+    finder.0
+}
+
 #[derive(Default)]
 struct ExprGraph {
     seeds: HashMap<Id, Vec<(Id, Prov)>>,
@@ -999,6 +1067,7 @@ struct ExprGraph {
     iter_of: HashMap<Id, Vec<Id>>,
     result_ok_of: HashMap<Id, Vec<Id>>,
     ref_of: HashMap<Id, Vec<Id>>,
+    await_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
     call_recv: HashMap<Id, Id>,
 }
@@ -1117,6 +1186,15 @@ impl BodyExtractor<'_, '_> {
     fn add_ref(&mut self, dst: Id, src: Id) {
         insert_edge(self.facts, dst, ATTR_REF_OF, src);
         self.graph.ref_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_await(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_AWAIT_OF, src);
+        self.graph.await_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_async_body(&mut self, dst: Id, body: Id) {
+        insert_edge(self.facts, dst, ATTR_ASYNC_BODY, body);
     }
 
     fn add_field(&mut self, dst: Id, base: Id, fn_id: Id) {
@@ -1253,15 +1331,45 @@ impl BodyExtractor<'_, '_> {
             }
             Expr::Paren(p) => self.eval_expr(&p.expr),
             Expr::Group(g) => self.eval_expr(&g.expr),
-            Expr::Unary(u) => self.eval_expr(&u.expr),
-            Expr::Await(a) => self.eval_expr(&a.base),
+            // Unary `*`, `!`, `-` can invoke user `Deref`, `Not`, or `Neg` returning
+            // another type; evaluate the operand for nested calls but stay opaque.
+            Expr::Unary(u) => {
+                self.eval_expr(&u.expr);
+                *ufoid()
+            }
+            Expr::Await(a) => {
+                let base = self.eval_expr(&a.base);
+                let out = *ufoid();
+                self.add_await(out, base);
+                out
+            }
+            Expr::Async(ea) => {
+                let body_id = self.eval_block_stmts(&ea.block);
+                let out = *ufoid();
+                if !block_has_return_or_macro(&ea.block) {
+                    if let Some(body) = body_id {
+                        self.add_async_body(out, body);
+                    }
+                }
+                out
+            }
             Expr::Path(ep) => self.eval_path(ep),
             Expr::Struct(es) => self.eval_struct(es),
             Expr::Call(ec) => self.eval_call(ec),
             Expr::Field(ef) => self.eval_field(ef),
             Expr::Try(et) => self.eval_try(et),
             Expr::MethodCall(mc) => self.eval_method_call(mc),
-            Expr::Block(eb) => self.eval_block_stmts(&eb.block).unwrap_or_else(|| *ufoid()),
+            // A labeled block can coerce its result via `break 'lbl other` without
+            // returning from the enclosing function; evaluate its statements for nested
+            // call sites while keeping the block expression itself opaque.
+            Expr::Block(eb) => {
+                let tail = self.eval_block_stmts(&eb.block);
+                if eb.label.is_some() {
+                    *ufoid()
+                } else {
+                    tail.unwrap_or_else(|| *ufoid())
+                }
+            }
             Expr::If(ei) => self.eval_if(ei),
             Expr::Let(el) => self.eval_let(el),
             Expr::ForLoop(fl) => {
@@ -1745,10 +1853,13 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ("match_unwrap_of", ATTR_MATCH_UNWRAP_OF),
         ("ref_of", ATTR_REF_OF),
         ("borrowed_type", ATTR_BORROWED_TYPE),
+        ("await_of", ATTR_AWAIT_OF),
+        ("future_output_type", ATTR_FUTURE_OUTPUT_TYPE),
+        ("async_body", ATTR_ASYNC_BODY),
     ];
     for var in [
         "v", "e", "t", "fe", "base", "fn_nm", "fld", "ft", "u", "wt", "it", "call", "recv", "m",
-        "im", "rt", "a", "b", "ot", "bt",
+        "im", "rt", "a", "b", "ot", "bt", "fut",
     ] {
         aliases.push((var, *ufoid()));
     }
@@ -1859,6 +1970,29 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ],
         &["(?u @expr_type ?it)"],
     );
+    // R11: `.await` unwraps `@Future<T>` from `async fn` / `async` impl methods
+    emit_rule(
+        &[
+            "(?u @await_of ?e)",
+            "(?e @expr_type ?fut)",
+            "(?fut @future_output_type ?ot)",
+        ],
+        &["(?u @expr_type ?ot)"],
+    );
+    // R12: `.await` unwraps a return/macro-free `async { ... }` block's body type
+    emit_rule(
+        &[
+            "(?u @await_of ?e)",
+            "(?e @async_body ?b)",
+            "(?b @expr_type ?t)",
+        ],
+        &["(?u @expr_type ?t)"],
+    );
+    // R13: local copy propagation of `async { ... }` block futures (`let g = f; g.await`)
+    emit_rule(
+        &["(?v @assigned_from ?e)", "(?e @async_body ?b)"],
+        &["(?v @async_body ?b)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -1879,6 +2013,8 @@ struct ProvWalkCtx<'a> {
     inner_elem_rev: &'a HashMap<Id, Vec<Id>>,
     result_to_option_rev: &'a HashMap<Id, Vec<Id>>,
     borrowed_rev: &'a HashMap<Id, Vec<Id>>,
+    future_output_rev: &'a HashMap<Id, Vec<Id>>,
+    async_bodies: &'a HashMap<Id, HashSet<Id>>,
     field_provs: &'a HashMap<(Id, Id, Id), Prov>,
     call_resolves: &'a BTreeMap<Id, BTreeSet<usize>>,
     methods: &'a [MethodDef],
@@ -2003,6 +2139,32 @@ impl ProvWalkCtx<'_> {
                             if src_tids.contains(&st) {
                                 self.collect_expr_prov(src, st, visited, out);
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.await_of.get(&expr_id) {
+            if let Some(futures) = self.future_output_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &ft in futures {
+                            if src_tids.contains(&ft) {
+                                self.collect_expr_prov(src, ft, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+            for &src in srcs {
+                if let Some(bodies) = self.async_bodies.get(&src) {
+                    for &body in bodies {
+                        if self
+                            .expr_types
+                            .get(&body)
+                            .is_some_and(|ts| ts.contains(&tid))
+                        {
+                            self.collect_expr_prov(body, tid, visited, out);
                         }
                     }
                 }
@@ -2204,6 +2366,8 @@ pub(crate) fn resolve_methods(
     let mut inner_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut result_to_option_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut borrowed_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut future_output_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut async_bodies: HashMap<Id, HashSet<Id>> = HashMap::new();
     for trible in derived.iter() {
         let a = *trible.a();
         let Ok(obj) = trible.v::<inlineencodings::GenId>().try_from_inline::<Id>() else {
@@ -2225,6 +2389,10 @@ pub(crate) fn resolve_methods(
             result_to_option_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_BORROWED_TYPE {
             borrowed_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_FUTURE_OUTPUT_TYPE {
+            future_output_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_ASYNC_BODY {
+            async_bodies.entry(*trible.e()).or_default().insert(obj);
         }
     }
 
@@ -2236,6 +2404,8 @@ pub(crate) fn resolve_methods(
         inner_elem_rev: &inner_elem_rev,
         result_to_option_rev: &result_to_option_rev,
         borrowed_rev: &borrowed_rev,
+        future_output_rev: &future_output_rev,
+        async_bodies: &async_bodies,
         field_provs: &field_provs,
         call_resolves: &resolved_map,
         methods: &methods,
