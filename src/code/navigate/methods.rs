@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use syn::punctuated::Punctuated;
 use syn::token::Plus;
 use syn::visit::{self, Visit};
@@ -43,15 +43,15 @@ use syn::{
     ItemStruct, ItemTrait, ItemType, Local, Pat, PathArguments, ReturnType, Stmt, TraitBound,
     TraitBoundModifier, Type, TypeParamBound, WherePredicate,
 };
-use triblespace::core::id::{ufoid, Id};
-use triblespace::core::reactive::analysis::{analyze, TerminationVerdict};
+use triblespace::core::id::{Id, ufoid};
+use triblespace::core::reactive::analysis::{TerminationVerdict, analyze};
 use triblespace::core::reactive::schema as r;
-use triblespace::core::reactive::{text, Environment, Progress};
+use triblespace::core::reactive::{Environment, Progress, text};
 use triblespace::core::trible::{Trible, TribleSet};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use super::resolve::{site_of, Dep, Parsed, Resolver, Role, Site, Target};
+use super::resolve::{Dep, Parsed, Resolver, Role, Site, Target, site_of};
 
 /// Ephemeral Avalanche attribute IDs for intra-ingest method-call resolution.
 /// All 17 minted with `trible genid` on 2026-12-15.
@@ -90,6 +90,24 @@ const ATTR_BORROWED_TYPE: Id = id_hex!("1ACAC242BB791208336AC58F97F39677");
 const ATTR_AWAIT_OF: Id = id_hex!("A4DEE81D81AF007C548629F242C244FE");
 const ATTR_FUTURE_OUTPUT_TYPE: Id = id_hex!("CF5E63D4C6E541B1ACC78F0CD8707FDF");
 const ATTR_ASYNC_BODY: Id = id_hex!("83DEA19FAE0B38C7F06ED2DA418262AE");
+/// Ephemeral Avalanche attribute IDs for owned `Option`/`Result` inherent
+/// combinators (`R15`–`R18`), minted with `trible genid` on 2026-12-31.
+const ATTR_IS_OWNED_OPTION: Id = id_hex!("AC4A392EFE4E9CDFD36E2DF4708AC0F9");
+const ATTR_IS_OWNED_RESULT: Id = id_hex!("45961CD541E4BDAB109EBA12C5F28DCB");
+const ATTR_OPTION_TO_RESULT: Id = id_hex!("DFC68D7A3534F48617FB446CB793F5D4");
+const ATTR_OPTION_OK_OR_OF: Id = id_hex!("7B3CABE5C48134366F91649CFA2A61EC");
+const ATTR_OK_PRESERVE_OF: Id = id_hex!("B3D86A446BE486E953CD17D8065BEC08");
+const ATTR_OPT_PRESERVE_OF: Id = id_hex!("6BD6FC5F5DAFC517FCF7C67B7A829F86");
+const ATTR_RES_PRESERVE_OF: Id = id_hex!("EC56171FC15B8851A64060BFD83B1F9C");
+const ATTR_OPT_UNWRAP_OF: Id = id_hex!("C400B2BC40F0A364974C43CC538BF24C");
+const ATTR_MAP_OPT_RECV: Id = id_hex!("5E80B4EBA9A157EA06889238D26FD5D4");
+const ATTR_MAP_OPT_SYNTH: Id = id_hex!("5706BC25C117DEE6A8345641C5E322F1");
+const ATTR_MAP_RES_RECV: Id = id_hex!("36CD2A0AE0D5E6774B36F1FEA1F1D05F");
+const ATTR_MAP_RES_SYNTH: Id = id_hex!("35490AB302F1A9B54D2A4ACE531DAF89");
+const ATTR_SYNTH_OK_FROM: Id = id_hex!("446CA72DDDDDE0EB089AD165ED325E09");
+const ATTR_AND_THEN_RECV: Id = id_hex!("A51CB63B778BB5B97AC0544728B740BF");
+const ATTR_AND_THEN_BODY: Id = id_hex!("D54AA3BFCF350D977018A4676C7AE858");
+const OWNED_MARKER_ID: Id = id_hex!("57652087756865DAC9928B9AF534926A");
 
 /// Causal provenance of one positive `rust-nav-v2` derivation.
 ///
@@ -304,6 +322,7 @@ struct AliasEntry {
 #[derive(Default)]
 struct Interner {
     by_str: HashMap<String, Id>,
+    registered: HashSet<Id>,
 }
 
 impl Interner {
@@ -1084,14 +1103,26 @@ fn register_type_ref(
 ) -> Id {
     let key = tr.canonical_key();
     let tid = type_intern.intern(&key);
+    if !type_intern.registered.insert(tid) {
+        return tid;
+    }
     match tr {
         TypeRef::Named(_) => {
             insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
         }
         TypeRef::Option(inner) => {
             let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_IS_OWNED_OPTION, OWNED_MARKER_ID);
             insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
             insert_edge(facts, tid, ATTR_INNER_OK_TYPE, iid);
+            let res_tid = register_type_ref(
+                facts,
+                type_intern,
+                name_intern,
+                field_provs,
+                &TypeRef::Result(inner.clone()),
+            );
+            insert_edge(facts, tid, ATTR_OPTION_TO_RESULT, res_tid);
             if let Some(btr) = tr.demote_borrowed() {
                 let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
                 insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
@@ -1104,6 +1135,7 @@ fn register_type_ref(
         }
         TypeRef::Result(inner) => {
             let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_IS_OWNED_RESULT, OWNED_MARKER_ID);
             insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
             insert_edge(facts, tid, ATTR_INNER_OK_TYPE, iid);
             let opt_tid = register_type_ref(
@@ -1748,6 +1780,30 @@ fn block_has_return_or_macro(block: &syn::Block) -> bool {
     finder.0
 }
 
+/// True if `expr` (such as a closure body) contains a `return` or unexpanded
+/// macro invocation targeting that closure itself (ignoring nested functions,
+/// inner closures, and inner `async` blocks).
+fn expr_has_return_or_macro(expr: &Expr) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item_fn(&mut self, _: &'ast ItemFn) {}
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+            self.0 = true;
+        }
+        fn visit_expr_macro(&mut self, _: &'ast syn::ExprMacro) {
+            self.0 = true;
+        }
+        fn visit_stmt_macro(&mut self, _: &'ast syn::StmtMacro) {
+            self.0 = true;
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_expr(expr);
+    finder.0
+}
+
 #[derive(Default)]
 struct ExprGraph {
     seeds: HashMap<Id, Vec<(Id, Prov)>>,
@@ -1757,6 +1813,14 @@ struct ExprGraph {
     match_unwrap_of: HashMap<Id, Vec<Id>>,
     iter_of: HashMap<Id, Vec<Id>>,
     result_ok_of: HashMap<Id, Vec<Id>>,
+    option_ok_or_of: HashMap<Id, Vec<Id>>,
+    ok_preserve_of: HashMap<Id, Vec<Id>>,
+    opt_preserve_of: HashMap<Id, Vec<Id>>,
+    res_preserve_of: HashMap<Id, Vec<Id>>,
+    opt_unwrap_of: HashMap<Id, Vec<Id>>,
+    map_synth: HashMap<Id, Vec<(Id, Id, bool)>>,
+    synth_ok_from: HashMap<Id, Id>,
+    and_then: HashMap<Id, Vec<(Id, Id)>>,
     ref_of: HashMap<Id, Vec<Id>>,
     await_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
@@ -1876,6 +1940,84 @@ impl BodyExtractor<'_, '_> {
     fn add_result_ok(&mut self, dst: Id, src: Id) {
         insert_edge(self.facts, dst, ATTR_RESULT_OK_OF, src);
         self.graph.result_ok_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_option_ok_or(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_OPTION_OK_OR_OF, src);
+        self.graph.option_ok_or_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_ok_preserve(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_OK_PRESERVE_OF, src);
+        self.graph.ok_preserve_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_opt_preserve(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_OPT_PRESERVE_OF, src);
+        self.graph.opt_preserve_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_res_preserve(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_RES_PRESERVE_OF, src);
+        self.graph.res_preserve_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_opt_unwrap(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_OPT_UNWRAP_OF, src);
+        self.graph.opt_unwrap_of.entry(dst).or_default().push(src);
+    }
+
+    /// Evaluate a 1-arg combinator closure with `param_src` bound to its sole
+    /// input pattern, returning an expression ID for its output value only when
+    /// `allow_output` is true (no method-level turbofish that could erase the
+    /// return type, Astra 46711e14 / Pisib 12c23fd1), the closure is non-async,
+    /// any explicit `-> RetTy` resolves (abstaining on unresolvable `-> &dyn`),
+    /// and unannotated bodies contain no `return` or unexpanded macro.
+    fn eval_combinator_closure(
+        &mut self,
+        cl: &syn::ExprClosure,
+        param_src: Id,
+        allow_output: bool,
+    ) -> Option<Id> {
+        self.push_scope();
+        self.bind_pat_typed(&cl.inputs[0], None, Some(param_src));
+        let body_id = self.eval_expr(&cl.body);
+        self.pop_scope();
+        if !allow_output || cl.asyncness.is_some() {
+            return None;
+        }
+        match &cl.output {
+            ReturnType::Type(_, ret_ty) => {
+                if let Some((tr, prov)) = resolve_type(
+                    ret_ty,
+                    self.path,
+                    &self.module,
+                    &self.type_scope,
+                    self.aliases,
+                    self.resolver,
+                ) {
+                    let out = *ufoid();
+                    let tid = register_type_ref(
+                        self.facts,
+                        self.type_intern,
+                        self.name_intern,
+                        self.field_provs,
+                        &tr,
+                    );
+                    self.seed_expr(out, tid, prov);
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            ReturnType::Default => {
+                if expr_has_return_or_macro(&cl.body) {
+                    None
+                } else {
+                    Some(body_id)
+                }
+            }
+        }
     }
 
     fn add_ref(&mut self, dst: Id, src: Id) {
@@ -2770,9 +2912,6 @@ impl BodyExtractor<'_, '_> {
 
     fn eval_method_call(&mut self, mc: &ExprMethodCall) -> Id {
         let recv_id = self.eval_expr(&mc.receiver);
-        for arg in &mc.args {
-            self.eval_expr(arg);
-        }
         let call_id = *ufoid();
         let method_name = mc.method.to_string();
         let mn_id = self
@@ -2785,20 +2924,141 @@ impl BodyExtractor<'_, '_> {
         // Only propagate stdlib methods that are genuinely inherent by-value
         // `self` methods on owned `Option`/`Result` at exact arity (so no trait
         // impl, by-value receiver ordering, or autoderef step can shadow them):
-        // - owned `Option`/`Result` inherent unwrapping (`R3`),
-        // - owned `Result` inherent `ok(self) -> Option<T>` (`R8`, emitting `@Option<T>`).
+        // - owned `Option`/`Result` inherent unwrapping (`R3`): `unwrap`,
+        //   `unwrap_or_default`, `unwrap_unchecked`, `expect`, `unwrap_or`,
+        //   `unwrap_or_else`;
+        // - owned `Result::ok(self) -> Option<T>` (`R8`) & `Option::ok_or`/
+        //   `ok_or_else` -> `Result<T, E>` (`R16`);
+        // - owned wrapper-preserving `inspect`, `or`, `or_else` (`R15a`),
+        //   owned-`Option` `filter` (`R15b`/`R15d`), owned-`Result` `map_err` (`R15c`);
+        // - owned `Option`/`Result` closure-transforming `map` (`R17`) and
+        //   `and_then` (`R18`), with output propagation gated on `mc.turbofish.is_none()`
+        //   so method turbofish erasure (`o.map::<&dyn Do, _>(|x| x)`) abstains on output
+        //   while still binding the closure parameter (Astra 46711e14 / Pisib 12c23fd1).
         // `&self`/`&mut self` inherent methods (`as_ref`/`as_mut`) and trait or
         // autoderef methods (`clone`, `deref`, `borrow`, `to_owned`, `context`,
         // `iter`, `first`, `next`, `pop`, `get`, ...) resolve only through
         // explicit in-revision `impl` methods (`R5` + `R6`).
+        let mut args_evaluated = false;
         match (method_name.as_str(), mc.args.len()) {
-            ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect", 1) => {
+            ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0)
+            | ("expect" | "unwrap_or" | "unwrap_or_else", 1) => {
                 self.add_unwrap(call_id, recv_id);
             }
             ("ok", 0) => {
                 self.add_result_ok(call_id, recv_id);
             }
+            ("ok_or" | "ok_or_else", 1) => {
+                self.add_option_ok_or(call_id, recv_id);
+            }
+            ("or" | "or_else", 1) => {
+                self.add_ok_preserve(call_id, recv_id);
+            }
+            ("map_err", 1) => {
+                self.add_res_preserve(call_id, recv_id);
+            }
+            ("inspect", 1) => {
+                if let Expr::Closure(cl) = &mc.args[0] {
+                    if cl.inputs.len() == 1 {
+                        args_evaluated = true;
+                        let owned_tmp = *ufoid();
+                        self.add_unwrap(owned_tmp, recv_id);
+                        let ref_param = *ufoid();
+                        self.add_ref(ref_param, owned_tmp);
+                        let _ = self.eval_combinator_closure(cl, ref_param, false);
+                    }
+                }
+                self.add_ok_preserve(call_id, recv_id);
+            }
+            ("filter", 1) => {
+                if let Expr::Closure(cl) = &mc.args[0] {
+                    if cl.inputs.len() == 1 {
+                        args_evaluated = true;
+                        let owned_tmp = *ufoid();
+                        self.add_opt_unwrap(owned_tmp, recv_id);
+                        let ref_param = *ufoid();
+                        self.add_ref(ref_param, owned_tmp);
+                        let _ = self.eval_combinator_closure(cl, ref_param, false);
+                    }
+                }
+                self.add_opt_preserve(call_id, recv_id);
+            }
+            ("map", 1) => {
+                if let Expr::Closure(cl) = &mc.args[0] {
+                    if cl.inputs.len() == 1 {
+                        args_evaluated = true;
+                        let param_id = *ufoid();
+                        self.add_unwrap(param_id, recv_id);
+                        let allow_output = mc.turbofish.is_none();
+                        if let Some(ret_id) =
+                            self.eval_combinator_closure(cl, param_id, allow_output)
+                        {
+                            let synth_opt = *ufoid();
+                            let synth_res = *ufoid();
+                            insert_edge(
+                                self.facts,
+                                synth_opt,
+                                ATTR_IS_OWNED_OPTION,
+                                OWNED_MARKER_ID,
+                            );
+                            insert_edge(
+                                self.facts,
+                                synth_res,
+                                ATTR_IS_OWNED_RESULT,
+                                OWNED_MARKER_ID,
+                            );
+                            insert_edge(self.facts, synth_opt, ATTR_OPTION_TO_RESULT, synth_res);
+                            insert_edge(self.facts, synth_res, ATTR_RESULT_TO_OPTION, synth_opt);
+                            insert_edge(self.facts, synth_opt, ATTR_SYNTH_OK_FROM, ret_id);
+                            insert_edge(self.facts, synth_res, ATTR_SYNTH_OK_FROM, ret_id);
+                            self.graph.synth_ok_from.insert(synth_opt, ret_id);
+                            self.graph.synth_ok_from.insert(synth_res, ret_id);
+
+                            insert_edge(self.facts, call_id, ATTR_MAP_OPT_RECV, recv_id);
+                            insert_edge(self.facts, call_id, ATTR_MAP_OPT_SYNTH, synth_opt);
+                            insert_edge(self.facts, call_id, ATTR_MAP_RES_RECV, recv_id);
+                            insert_edge(self.facts, call_id, ATTR_MAP_RES_SYNTH, synth_res);
+                            self.graph
+                                .map_synth
+                                .entry(call_id)
+                                .or_default()
+                                .push((recv_id, synth_opt, true));
+                            self.graph
+                                .map_synth
+                                .entry(call_id)
+                                .or_default()
+                                .push((recv_id, synth_res, false));
+                        }
+                    }
+                }
+            }
+            ("and_then", 1) => {
+                if let Expr::Closure(cl) = &mc.args[0] {
+                    if cl.inputs.len() == 1 {
+                        args_evaluated = true;
+                        let param_id = *ufoid();
+                        self.add_unwrap(param_id, recv_id);
+                        let allow_output = mc.turbofish.is_none();
+                        if let Some(ret_id) =
+                            self.eval_combinator_closure(cl, param_id, allow_output)
+                        {
+                            insert_edge(self.facts, call_id, ATTR_AND_THEN_RECV, recv_id);
+                            insert_edge(self.facts, call_id, ATTR_AND_THEN_BODY, ret_id);
+                            self.graph
+                                .and_then
+                                .entry(call_id)
+                                .or_default()
+                                .push((recv_id, ret_id));
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+        if !args_evaluated {
+            for arg in &mc.args {
+                self.eval_expr(arg);
+            }
         }
 
         // This occurrence also belongs to the source file. A missing
@@ -2855,11 +3115,7 @@ impl BodyExtractor<'_, '_> {
             }
             Stmt::Expr(e, semi) => {
                 let id = self.eval_expr(e);
-                if semi.is_none() {
-                    Some(id)
-                } else {
-                    None
-                }
+                if semi.is_none() { Some(id) } else { None }
             }
             Stmt::Item(item) => {
                 self.visit_item(item);
@@ -3022,10 +3278,25 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ("await_of", ATTR_AWAIT_OF),
         ("future_output_type", ATTR_FUTURE_OUTPUT_TYPE),
         ("async_body", ATTR_ASYNC_BODY),
+        ("is_owned_option", ATTR_IS_OWNED_OPTION),
+        ("is_owned_result", ATTR_IS_OWNED_RESULT),
+        ("option_to_result", ATTR_OPTION_TO_RESULT),
+        ("option_ok_or_of", ATTR_OPTION_OK_OR_OF),
+        ("ok_preserve_of", ATTR_OK_PRESERVE_OF),
+        ("opt_preserve_of", ATTR_OPT_PRESERVE_OF),
+        ("res_preserve_of", ATTR_RES_PRESERVE_OF),
+        ("opt_unwrap_of", ATTR_OPT_UNWRAP_OF),
+        ("map_opt_recv", ATTR_MAP_OPT_RECV),
+        ("map_opt_synth", ATTR_MAP_OPT_SYNTH),
+        ("map_res_recv", ATTR_MAP_RES_RECV),
+        ("map_res_synth", ATTR_MAP_RES_SYNTH),
+        ("synth_ok_from", ATTR_SYNTH_OK_FROM),
+        ("and_then_recv", ATTR_AND_THEN_RECV),
+        ("and_then_body", ATTR_AND_THEN_BODY),
     ];
     for var in [
         "v", "e", "t", "fe", "base", "fn_nm", "fld", "ft", "u", "wt", "it", "call", "recv", "m",
-        "im", "rt", "a", "b", "ot", "bt", "fut",
+        "im", "rt", "a", "b", "ot", "bt", "fut", "yes", "yes2",
     ] {
         aliases.push((var, *ufoid()));
     }
@@ -3164,6 +3435,102 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         &["(?fld @assigned_from ?e)", "(?e @expr_type ?ft)"],
         &["(?fld @field_type ?ft)"],
     );
+    // R15a: Owned Option/Result wrapper-preserving combinators (`inspect`, `or`, `or_else`)
+    emit_rule(
+        &[
+            "(?v @ok_preserve_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @inner_ok_type ?it)",
+        ],
+        &["(?v @expr_type ?wt)"],
+    );
+    // R15b: Owned Option-only wrapper-preserving combinator (`Option::filter`)
+    emit_rule(
+        &[
+            "(?v @opt_preserve_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @is_owned_option ?yes)",
+        ],
+        &["(?v @expr_type ?wt)"],
+    );
+    // R15c: Owned Result-only wrapper-preserving combinator (`Result::map_err`)
+    emit_rule(
+        &[
+            "(?v @res_preserve_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @is_owned_result ?yes)",
+        ],
+        &["(?v @expr_type ?wt)"],
+    );
+    // R15d: Owned Option-only unwrap for `Option::filter`'s closure parameter
+    emit_rule(
+        &[
+            "(?u @opt_unwrap_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @is_owned_option ?yes)",
+            "(?wt @inner_ok_type ?it)",
+        ],
+        &["(?u @expr_type ?it)"],
+    );
+    // R16: Owned Option::ok_or / ok_or_else -> owned @Result<T>
+    emit_rule(
+        &[
+            "(?v @option_ok_or_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @option_to_result ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    // R17a/b/c: Owned Option::map / Result::map synthetic wrapper types
+    emit_rule(
+        &[
+            "(?call @map_opt_recv ?recv)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @is_owned_option ?yes)",
+            "(?call @map_opt_synth ?rt)",
+        ],
+        &["(?call @expr_type ?rt)"],
+    );
+    emit_rule(
+        &[
+            "(?call @map_res_recv ?recv)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @is_owned_result ?yes)",
+            "(?call @map_res_synth ?rt)",
+        ],
+        &["(?call @expr_type ?rt)"],
+    );
+    emit_rule(
+        &["(?wt @synth_ok_from ?b)", "(?b @expr_type ?it)"],
+        &["(?wt @inner_ok_type ?it)"],
+    );
+    emit_rule(
+        &["(?wt @synth_ok_from ?b)", "(?b @expr_type ?it)"],
+        &["(?wt @match_ok_type ?it)"],
+    );
+    // R18a/b: Owned Option::and_then / Result::and_then (double-gated on owned wrapper kind)
+    emit_rule(
+        &[
+            "(?call @and_then_recv ?recv)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @is_owned_option ?yes)",
+            "(?call @and_then_body ?b)",
+            "(?b @expr_type ?rt)",
+            "(?rt @is_owned_option ?yes2)",
+        ],
+        &["(?call @expr_type ?rt)"],
+    );
+    emit_rule(
+        &[
+            "(?call @and_then_recv ?recv)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @is_owned_result ?yes)",
+            "(?call @and_then_body ?b)",
+            "(?b @expr_type ?rt)",
+            "(?rt @is_owned_result ?yes2)",
+        ],
+        &["(?call @expr_type ?rt)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -3183,6 +3550,9 @@ struct ProvWalkCtx<'a> {
     match_ok_rev: &'a HashMap<Id, Vec<Id>>,
     inner_elem_rev: &'a HashMap<Id, Vec<Id>>,
     result_to_option_rev: &'a HashMap<Id, Vec<Id>>,
+    option_to_result_rev: &'a HashMap<Id, Vec<Id>>,
+    owned_options: &'a HashSet<Id>,
+    owned_results: &'a HashSet<Id>,
     borrowed_rev: &'a HashMap<Id, Vec<Id>>,
     future_output_rev: &'a HashMap<Id, Vec<Id>>,
     async_bodies: &'a HashMap<Id, HashSet<Id>>,
@@ -3269,6 +3639,25 @@ impl ProvWalkCtx<'_> {
                         for &wt in wrappers {
                             if src_tids.contains(&wt) {
                                 self.collect_expr_prov(src, wt, visited, out);
+                                if let Some(&body_expr) = self.graph.synth_ok_from.get(&wt) {
+                                    self.collect_expr_prov(body_expr, tid, visited, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.opt_unwrap_of.get(&expr_id) {
+            if let Some(wrappers) = self.inner_ok_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if self.owned_options.contains(&wt) && src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                                if let Some(&body_expr) = self.graph.synth_ok_from.get(&wt) {
+                                    self.collect_expr_prov(body_expr, tid, visited, out);
+                                }
                             }
                         }
                     }
@@ -3282,6 +3671,9 @@ impl ProvWalkCtx<'_> {
                         for &wt in wrappers {
                             if src_tids.contains(&wt) {
                                 self.collect_expr_prov(src, wt, visited, out);
+                                if let Some(&body_expr) = self.graph.synth_ok_from.get(&wt) {
+                                    self.collect_expr_prov(body_expr, tid, visited, out);
+                                }
                             }
                         }
                     }
@@ -3308,6 +3700,104 @@ impl ProvWalkCtx<'_> {
                         for &rwt in res_wrappers {
                             if src_tids.contains(&rwt) {
                                 self.collect_expr_prov(src, rwt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.option_ok_or_of.get(&expr_id) {
+            if let Some(opt_wrappers) = self.option_to_result_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &owt in opt_wrappers {
+                            if src_tids.contains(&owt) {
+                                self.collect_expr_prov(src, owt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.ok_preserve_of.get(&expr_id) {
+            if self.owned_options.contains(&tid) || self.owned_results.contains(&tid) {
+                for &src in srcs {
+                    if self
+                        .expr_types
+                        .get(&src)
+                        .is_some_and(|ts| ts.contains(&tid))
+                    {
+                        self.collect_expr_prov(src, tid, visited, out);
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.opt_preserve_of.get(&expr_id) {
+            if self.owned_options.contains(&tid) {
+                for &src in srcs {
+                    if self
+                        .expr_types
+                        .get(&src)
+                        .is_some_and(|ts| ts.contains(&tid))
+                    {
+                        self.collect_expr_prov(src, tid, visited, out);
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.res_preserve_of.get(&expr_id) {
+            if self.owned_results.contains(&tid) {
+                for &src in srcs {
+                    if self
+                        .expr_types
+                        .get(&src)
+                        .is_some_and(|ts| ts.contains(&tid))
+                    {
+                        self.collect_expr_prov(src, tid, visited, out);
+                    }
+                }
+            }
+        }
+        if let Some(entries) = self.graph.map_synth.get(&expr_id) {
+            for &(recv_id, synth_tid, is_opt) in entries {
+                if synth_tid == tid {
+                    if let Some(recv_tids) = self.expr_types.get(&recv_id) {
+                        for &rwt in recv_tids {
+                            let ok = if is_opt {
+                                self.owned_options.contains(&rwt)
+                            } else {
+                                self.owned_results.contains(&rwt)
+                            };
+                            if ok {
+                                self.collect_expr_prov(recv_id, rwt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = self.graph.and_then.get(&expr_id) {
+            let is_opt = self.owned_options.contains(&tid);
+            let is_res = self.owned_results.contains(&tid);
+            if is_opt || is_res {
+                for &(recv_id, body_id) in pairs {
+                    if self
+                        .expr_types
+                        .get(&body_id)
+                        .is_some_and(|ts| ts.contains(&tid))
+                    {
+                        if let Some(recv_tids) = self.expr_types.get(&recv_id) {
+                            let mut recv_matched = false;
+                            for &rwt in recv_tids {
+                                if (is_opt && self.owned_options.contains(&rwt))
+                                    || (is_res && self.owned_results.contains(&rwt))
+                                {
+                                    recv_matched = true;
+                                    self.collect_expr_prov(recv_id, rwt, visited, out);
+                                }
+                            }
+                            if recv_matched {
+                                self.collect_expr_prov(body_id, tid, visited, out);
                             }
                         }
                     }
@@ -3587,6 +4077,9 @@ pub(crate) fn resolve_methods(
     let mut match_ok_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut inner_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut result_to_option_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut option_to_result_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut owned_options: HashSet<Id> = HashSet::new();
+    let mut owned_results: HashSet<Id> = HashSet::new();
     let mut borrowed_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut future_output_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut async_bodies: HashMap<Id, HashSet<Id>> = HashMap::new();
@@ -3612,6 +4105,15 @@ pub(crate) fn resolve_methods(
                 .entry(obj)
                 .or_default()
                 .push(*trible.e());
+        } else if a == ATTR_OPTION_TO_RESULT {
+            option_to_result_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_IS_OWNED_OPTION {
+            owned_options.insert(*trible.e());
+        } else if a == ATTR_IS_OWNED_RESULT {
+            owned_results.insert(*trible.e());
         } else if a == ATTR_BORROWED_TYPE {
             borrowed_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_FUTURE_OUTPUT_TYPE {
@@ -3628,6 +4130,9 @@ pub(crate) fn resolve_methods(
         match_ok_rev: &match_ok_rev,
         inner_elem_rev: &inner_elem_rev,
         result_to_option_rev: &result_to_option_rev,
+        option_to_result_rev: &option_to_result_rev,
+        owned_options: &owned_options,
+        owned_results: &owned_results,
         borrowed_rev: &borrowed_rev,
         future_output_rev: &future_output_rev,
         async_bodies: &async_bodies,

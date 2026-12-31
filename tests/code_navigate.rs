@@ -275,13 +275,12 @@ fn references_invert_the_stored_relation_and_count_what_did_not_bind() {
     );
     assert_eq!(alpha.references[3].within.as_deref(), Some("fn run"));
     // delta.rs's identical `helper(x)` is beta's: listed as bound elsewhere.
-    assert!(alpha
-        .elsewhere
-        .iter()
-        .any(
+    assert!(
+        alpha.elsewhere.iter().any(
             |(site, declaration)| site.label() == "src/delta.rs:4:5-4:11"
                 && declaration == "fn helper src/beta.rs:2:8-2:14"
-        ));
+        )
+    );
     let unbound: std::collections::BTreeMap<_, _> = alpha
         .unbound
         .iter()
@@ -392,12 +391,16 @@ fn a_binding_changed_only_by_another_file_does_not_leak_across_revisions() {
         after.spot.as_ref().unwrap().id
     );
     assert_ne!(before.answers[0].binding, after.answers[0].binding);
-    assert!(before.answers[0]
-        .reads
-        .contains(&"src/middle.rs helper = use:crate::alpha::helper".to_owned()));
-    assert!(after.answers[0]
-        .reads
-        .contains(&"src/middle.rs helper = use:crate::beta::helper".to_owned()));
+    assert!(
+        before.answers[0]
+            .reads
+            .contains(&"src/middle.rs helper = use:crate::alpha::helper".to_owned())
+    );
+    assert!(
+        after.answers[0]
+            .reads
+            .contains(&"src/middle.rs helper = use:crate::beta::helper".to_owned())
+    );
 
     let called = |filter: &Filter, position: &str| -> Vec<String> {
         code.references(&select(position), filter)
@@ -728,7 +731,7 @@ fn real_tree_cost_and_two_real_callers() {
 #[ignore = "real-tree attribution; reads the package's own sources"]
 fn attribute_growth_by_record_type() {
     use faculties::code::{self as catalogue, extract, ingest::CodeImportWriter};
-    use faculties::schemas::code::{attrs, Language};
+    use faculties::schemas::code::{Language, attrs};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use triblespace::core::metadata;
     use triblespace::prelude::blobencodings::UTF8String;
@@ -1201,7 +1204,7 @@ fn rust_nav_v2_scan_isolation_byte_identical_caller_across_v1_unique_ambiguous_a
     use faculties::code::extract;
     use faculties::code::ingest::CodeImportWriter;
     use faculties::schemas::code::{
-        attrs, Language, KIND_OCCURRENCE, KIND_RESOLUTION, RESOLVER_RUST_NAV_V1,
+        KIND_OCCURRENCE, KIND_RESOLUTION, Language, RESOLVER_RUST_NAV_V1, attrs,
     };
     use std::collections::HashMap;
     use triblespace::core::metadata;
@@ -5647,6 +5650,553 @@ pub fn pos_opaque_scrutinee_struct_pat() {
         ("pos_struct_pat_owned", "item.run()"),
         ("pos_tuple_struct_pat_and_alias", "a.run()"),
         ("pos_opaque_scrutinee_struct_pat", "item.run()"),
+    ] {
+        let def2 = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev2)
+            .unwrap();
+        assert_eq!(
+            bound(&def2),
+            other_run,
+            "after cross-file edit, {fn_name} ({needle}) should rebind to Other::run, got {:?}",
+            def2.answers
+        );
+    }
+}
+
+#[test]
+fn code_navigate_owned_option_result_combinators_and_closures() {
+    let types_rs = r#"pub trait Do {
+    fn run(&self) -> usize;
+}
+
+pub struct Inner;
+impl Inner {
+    pub fn to_mid(&self) -> Mid {
+        Mid
+    }
+    pub fn try_mid(&self) -> Option<Mid> {
+        Some(Mid)
+    }
+    pub fn try_res_mid(&self) -> Result<Mid, ()> {
+        Ok(Mid)
+    }
+    pub fn check(&self) -> bool {
+        true
+    }
+    pub fn try_self_ref(&self) -> Option<&Inner> {
+        Some(self)
+    }
+    pub fn try_res_self_ref(&self) -> Result<&Inner, ()> {
+        Ok(self)
+    }
+}
+impl Do for Inner {
+    fn run(&self) -> usize {
+        11
+    }
+}
+
+pub struct Mid;
+impl Mid {
+    pub fn run(&self) -> usize {
+        2
+    }
+    pub fn to_final(&self) -> Final {
+        Final
+    }
+    pub fn check(&self) -> bool {
+        true
+    }
+}
+
+pub struct Final;
+impl Final {
+    pub fn run(&self) -> usize {
+        3
+    }
+}
+
+pub struct Other;
+impl Other {
+    pub fn run(&self) -> usize {
+        4
+    }
+}
+
+pub struct PairBox {
+    pub left: Inner,
+    pub right: Mid,
+}
+
+pub struct Fake;
+impl Fake {
+    pub fn map<F>(&self, _f: F) -> Option<Other> {
+        Some(Other)
+    }
+    pub fn and_then<F>(&self, _f: F) -> Option<Other> {
+        Some(Other)
+    }
+    pub fn inspect<F>(&self, _f: F) -> Option<Other> {
+        Some(Other)
+    }
+}
+
+pub fn make_opt_inner() -> Option<Inner> {
+    Some(Inner)
+}
+
+pub fn make_res_inner() -> Result<Inner, ()> {
+    Ok(Inner)
+}
+"#
+    .to_owned();
+    let caller_rs = r#"use crate::types::{
+    Do, Fake, Inner, Mid, Other, PairBox, make_opt_inner, make_res_inner,
+};
+
+pub fn pos_opt_map_chain_and_destructure(
+    o: Option<Inner>,
+    p: Option<PairBox>,
+    t: Option<(Inner, Mid)>,
+) -> usize {
+    let a = o.map(|x| x.to_mid()).map(|m| m.to_final()).unwrap().run();
+    let b = p
+        .map(|PairBox { left, right }| {
+            let _ = left.run();
+            right
+        })
+        .unwrap()
+        .run();
+    let c = t
+        .map(|(l, r)| {
+            let _ = l.run();
+            r
+        })
+        .unwrap()
+        .run();
+    a + b + c
+}
+
+pub fn pos_opt_res_full_pipeline(o: Option<Inner>, r: Result<Inner, ()>) -> usize {
+    let a = o
+        .filter(|x| x.check())
+        .inspect(|x| {
+            let _ = x.run();
+        })
+        .ok_or(())
+        .map_err(|_| 0u8)
+        .ok()
+        .or_else(|| Some(Inner))
+        .unwrap_or(Inner)
+        .run();
+    let b = r
+        .inspect(|x| {
+            let _ = x.run();
+        })
+        .map_err(|_| 0u8)
+        .map(|x| x.to_mid())
+        .ok()
+        .unwrap_or_else(|| Mid)
+        .run();
+    let c = make_opt_inner().and_then(|x| x.try_mid()).unwrap().run();
+    let d = make_res_inner().and_then(|x| x.try_res_mid()).unwrap().run();
+    let mut e = 0;
+    if let Some(m) = make_opt_inner().map(|x| x.to_mid()) {
+        e = m.run();
+    }
+    a + b + c + d + e
+}
+
+pub fn pos_explicit_closure_ret_and_param(o: Option<Inner>) -> usize {
+    let a = o.map(|_x| -> Mid { Mid }).unwrap().run();
+    let b = make_opt_inner().map(|x: Inner| x).unwrap().run();
+    a + b
+}
+
+// Positive control paired with Astra 46711e14 / Pisib 12c23fd1 turbofish erasure:
+pub fn pos_ref_map_and_then_no_turbofish(o: Option<&Inner>, r: Result<&Inner, ()>) -> usize {
+    let a = o.map(|x| x).unwrap().run();
+    let b = o.and_then(|x| x.try_self_ref()).unwrap().run();
+    let c = r.map(|x| x).unwrap().run();
+    let d = r.and_then(|x| x.try_res_self_ref()).unwrap().run();
+    a + b + c + d
+}
+
+// Negative controls (Astra 46711e14 / Pisib 12c23fd1): method turbofish erases output to `&dyn Do`,
+// while closure parameter `x` STILL resolves to `&Inner` inside the closure!
+pub fn neg_method_turbofish_erasure(o: Option<&Inner>, r: Result<&Inner, ()>) -> usize {
+    let a = o.map::<&dyn Do, _>(|x| { let _ = x.check(); x }).unwrap().run();
+    let b = o.and_then::<&dyn Do, _>(|x| { let _ = x.check(); Some(x) }).unwrap().run();
+    let c = r.map::<&dyn Do, _>(|x| { let _ = x.check(); x }).unwrap().run();
+    let d = r.and_then::<&dyn Do, _>(|x| { let _ = x.check(); Ok(x) }).unwrap().run();
+    let e = o.and_then::<&dyn Do, _>(|x| x.try_self_ref().map(|y| y as &dyn Do)).unwrap().run();
+    a + b + c + d + e
+}
+
+// Negative controls: explicit `-> &dyn Do`, early `return`, unexpanded macro, `async ||`,
+// `&Option` / `Result::filter` / `Option::map_err` trait shadowing, and `Fake::map`.
+pub fn neg_closure_coercion_and_async(o: Option<&Inner>, flag: bool) -> usize {
+    macro_rules! passthru {
+        ($v:expr) => { $v };
+    }
+    let a = o.map(|x| -> &dyn Do { x }).unwrap().run();
+    let b = o
+        .map(|x| {
+            if flag {
+                return x as &dyn Do;
+            }
+            x
+        })
+        .unwrap()
+        .run();
+    let c = o.map(|x| passthru!(x as &dyn Do)).unwrap().run();
+    let _f = o.map(async |x| {
+        let _ = x.check();
+        x
+    });
+    a + b + c
+}
+
+pub fn neg_borrowed_and_wrong_wrapper_shadowing(
+    bo: &Option<Inner>,
+    o: Option<Inner>,
+    r: Result<Inner, ()>,
+    nested: Option<Option<Inner>>,
+    fake: Fake,
+) -> usize {
+    trait BorrowOptShadow {
+        fn map<F>(self, f: F) -> Option<Other>;
+    }
+    impl BorrowOptShadow for &Option<Inner> {
+        fn map<F>(self, _f: F) -> Option<Other> {
+            Some(Other)
+        }
+    }
+    trait ResultFilterShadow {
+        fn filter<F>(self, f: F) -> Option<Other>;
+    }
+    impl ResultFilterShadow for Result<Inner, ()> {
+        fn filter<F>(self, _f: F) -> Option<Other> {
+            Some(Other)
+        }
+    }
+    trait OptMapErrShadow {
+        fn map_err<F>(self, f: F) -> Option<Other>;
+    }
+    impl OptMapErrShadow for Option<Inner> {
+        fn map_err<F>(self, _f: F) -> Option<Other> {
+            Some(Other)
+        }
+    }
+    trait BorrowNestedShadow {
+        fn unwrap(self) -> Other;
+    }
+    impl BorrowNestedShadow for &Option<Inner> {
+        fn unwrap(self) -> Other {
+            Other
+        }
+    }
+    let a = bo.map(|_x: Inner| Inner).unwrap().run();
+    let b = r.filter(|_x: &Inner| true).unwrap().run();
+    let c = o.map_err(|_e: ()| ()).unwrap().run();
+    let mut d = 0;
+    let _ = nested.inspect(|inner_ref| {
+        d = inner_ref.unwrap().run();
+    });
+    let e = fake.map(|_x: Inner| Inner).unwrap().run();
+    a + b + c + d + e
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", "pub mod types;\npub mod caller;\n".to_owned()),
+        ("src/types.rs", types_rs.clone()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel = |fn_name: &str, needle: &str, method: &str| -> Selection {
+        let fn_pat = format!("fn {fn_name}");
+        let fn_off = caller_rs
+            .find(&fn_pat)
+            .unwrap_or_else(|| panic!("missing {fn_pat}"));
+        let rel = caller_rs[fn_off..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in {fn_name}"));
+        let m_rel = needle
+            .rfind(&format!(".{method}("))
+            .map(|p| p + 1)
+            .unwrap_or_else(|| panic!("missing .{method}( in {needle}"));
+        let byte_idx = fn_off + rel + m_rel;
+        let line_no = caller_rs[..byte_idx]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        let line_start = caller_rs[..byte_idx].rfind('\n').map_or(0, |i| i + 1);
+        let col = byte_idx - line_start + 1;
+        select(&format!("src/caller.rs:{line_no}:{col}"))
+    };
+
+    let find_site = |marker: &str, method: &str| -> String {
+        let lines: Vec<&str> = types_rs.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker {marker}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if line.contains("fn ") && line.contains(method) {
+                let line_no = start + offset + 1;
+                let col = line.find(method).unwrap() + 1;
+                return format!(
+                    "src/types.rs:{line_no}:{col}-{line_no}:{}",
+                    col + method.len()
+                );
+            }
+        }
+        panic!("missing {method} after {marker}");
+    };
+
+    let inner_run = find_site("impl Do for Inner", "run");
+    let inner_check = find_site("impl Inner", "check");
+    let mid_run = find_site("impl Mid", "run");
+    let final_run = find_site("impl Final", "run");
+    let other_run = find_site("impl Other", "run");
+
+    // 1. Positive checks -> Inner::run
+    for (fn_name, needle) in [
+        ("pos_opt_map_chain_and_destructure", "left.run()"),
+        ("pos_opt_map_chain_and_destructure", "l.run()"),
+        ("pos_opt_res_full_pipeline", "let _ = x.run();"),
+        (
+            "pos_opt_res_full_pipeline",
+            ".unwrap_or(Inner)\n        .run()",
+        ),
+        (
+            "pos_explicit_closure_ret_and_param",
+            "make_opt_inner().map(|x: Inner| x).unwrap().run()",
+        ),
+        (
+            "pos_ref_map_and_then_no_turbofish",
+            "o.map(|x| x).unwrap().run()",
+        ),
+        (
+            "pos_ref_map_and_then_no_turbofish",
+            "o.and_then(|x| x.try_self_ref()).unwrap().run()",
+        ),
+        (
+            "pos_ref_map_and_then_no_turbofish",
+            "r.map(|x| x).unwrap().run()",
+        ),
+        (
+            "pos_ref_map_and_then_no_turbofish",
+            "r.and_then(|x| x.try_res_self_ref()).unwrap().run()",
+        ),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_run,
+            "{fn_name} ({needle}) -> Inner::run, got {:?}",
+            def.answers
+        );
+    }
+
+    // 2. Positive checks -> Mid::run and Final::run
+    for (fn_name, needle, exp) in [
+        (
+            "pos_opt_map_chain_and_destructure",
+            "o.map(|x| x.to_mid()).map(|m| m.to_final()).unwrap().run()",
+            final_run.as_str(),
+        ),
+        (
+            "pos_opt_map_chain_and_destructure",
+            "right\n        })\n        .unwrap()\n        .run()",
+            mid_run.as_str(),
+        ),
+        (
+            "pos_opt_map_chain_and_destructure",
+            "r\n        })\n        .unwrap()\n        .run()",
+            mid_run.as_str(),
+        ),
+        (
+            "pos_opt_res_full_pipeline",
+            ".unwrap_or_else(|| Mid)\n        .run()",
+            mid_run.as_str(),
+        ),
+        (
+            "pos_opt_res_full_pipeline",
+            "make_opt_inner().and_then(|x| x.try_mid()).unwrap().run()",
+            mid_run.as_str(),
+        ),
+        (
+            "pos_opt_res_full_pipeline",
+            "make_res_inner().and_then(|x| x.try_res_mid()).unwrap().run()",
+            mid_run.as_str(),
+        ),
+        (
+            "pos_opt_res_full_pipeline",
+            "e = m.run();",
+            mid_run.as_str(),
+        ),
+        (
+            "pos_explicit_closure_ret_and_param",
+            "o.map(|_x| -> Mid { Mid }).unwrap().run()",
+            mid_run.as_str(),
+        ),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def),
+            exp,
+            "{fn_name} ({needle}) mismatch, got {:?}",
+            def.answers
+        );
+    }
+
+    // 3. Closure param STILL resolves to Inner::check inside filter, turbofish-erased map/and_then, and async ||!
+    for (fn_name, needle) in [
+        ("pos_opt_res_full_pipeline", "filter(|x| x.check())"),
+        (
+            "neg_method_turbofish_erasure",
+            "o.map::<&dyn Do, _>(|x| { let _ = x.check();",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "o.and_then::<&dyn Do, _>(|x| { let _ = x.check();",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "r.map::<&dyn Do, _>(|x| { let _ = x.check();",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "r.and_then::<&dyn Do, _>(|x| { let _ = x.check();",
+        ),
+        (
+            "neg_closure_coercion_and_async",
+            "async |x| {\n        let _ = x.check();",
+        ),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, "check"), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_check,
+            "{fn_name} ({needle}) -> Inner::check, got {:?}",
+            def.answers
+        );
+    }
+
+    // 4. Negative soundness controls: MUST stay unresolved ("method")!
+    for (fn_name, needle) in [
+        (
+            "neg_method_turbofish_erasure",
+            "o.map::<&dyn Do, _>(|x| { let _ = x.check(); x }).unwrap().run()",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "o.and_then::<&dyn Do, _>(|x| { let _ = x.check(); Some(x) }).unwrap().run()",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "r.map::<&dyn Do, _>(|x| { let _ = x.check(); x }).unwrap().run()",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "r.and_then::<&dyn Do, _>(|x| { let _ = x.check(); Ok(x) }).unwrap().run()",
+        ),
+        (
+            "neg_method_turbofish_erasure",
+            "y as &dyn Do)).unwrap().run()",
+        ),
+        (
+            "neg_closure_coercion_and_async",
+            "o.map(|x| -> &dyn Do { x }).unwrap().run()",
+        ),
+        (
+            "neg_closure_coercion_and_async",
+            "x\n        })\n        .unwrap()\n        .run()",
+        ),
+        (
+            "neg_closure_coercion_and_async",
+            "passthru!(x as &dyn Do)).unwrap().run()",
+        ),
+        (
+            "neg_borrowed_and_wrong_wrapper_shadowing",
+            "bo.map(|_x: Inner| Inner).unwrap().run()",
+        ),
+        (
+            "neg_borrowed_and_wrong_wrapper_shadowing",
+            "r.filter(|_x: &Inner| true).unwrap().run()",
+        ),
+        (
+            "neg_borrowed_and_wrong_wrapper_shadowing",
+            "o.map_err(|_e: ()| ()).unwrap().run()",
+        ),
+        (
+            "neg_borrowed_and_wrong_wrapper_shadowing",
+            "d = inner_ref.unwrap().run();",
+        ),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // Fake::map resolves cleanly via R5+R6 to Other::run (never Inner::run):
+    let def_fake = code
+        .definition(
+            &call_sel(
+                "neg_borrowed_and_wrong_wrapper_shadowing",
+                "fake.map(|_x: Inner| Inner).unwrap().run()",
+                "run",
+            ),
+            &rev,
+        )
+        .unwrap();
+    assert_eq!(bound(&def_fake), other_run);
+
+    // 5. Cross-file incremental provenance check: change `Inner::to_mid` and `Inner::try_mid`
+    // in `src/types.rs` from `Mid` to `Other`, leaving `src/caller.rs` untouched!
+    let updated_types = types_rs
+        .replace(
+            "pub fn to_mid(&self) -> Mid {\n        Mid\n    }",
+            "pub fn to_mid(&self) -> Other {\n        Other\n    }",
+        )
+        .replace(
+            "pub fn try_mid(&self) -> Option<Mid> {\n        Some(Mid)\n    }",
+            "pub fn try_mid(&self) -> Option<Other> {\n        Some(Other)\n    }",
+        );
+    assert_ne!(updated_types, types_rs);
+    fs::write(fixture.repo.join("src/types.rs"), &updated_types).unwrap();
+    commit_tree(
+        &fixture.repo,
+        "rebind Inner::to_mid and Inner::try_mid to Other",
+    );
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    for (fn_name, needle) in [
+        (
+            "pos_opt_res_full_pipeline",
+            "make_opt_inner().and_then(|x| x.try_mid()).unwrap().run()",
+        ),
+        ("pos_opt_res_full_pipeline", "e = m.run();"),
     ] {
         let def2 = code
             .definition(&call_sel(fn_name, needle, "run"), &rev2)
