@@ -1,4 +1,4 @@
-//! Syntactic Rust method-call resolution via seven weakly-acyclic positive
+//! Syntactic Rust method-call resolution via ten weakly-acyclic positive
 //! Avalanche rules (`triblespace::core::reactive`) over already-parsed
 //! `syn::File` ASTs (`RESOLVER_RUST_NAV_V2`).
 //!
@@ -7,15 +7,18 @@
 //! resolution already memoised during ingest — zero second `syn::parse_file`
 //! pass and zero bare short-name type/alias collisions across modules.
 //!
-//! Seven positive rules (1 stratum, `max_construct_rank = 0`, verified
+//! Ten positive rules (1 stratum, `max_construct_rank = 0`, verified
 //! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
 //! 1. `local_type` — local binding copy propagation (`let y = x;`),
 //! 2. `field_type` — struct field access type propagation (`base.field`),
-//! 3. `unwrap` — `Option`/`Result` inner type propagation (`?`, `.unwrap()`, `.expect()`, `.context()`, `if let Some/Ok`),
-//! 4. `iter_elem` — iterator element type propagation (`for x in coll`, `.iter()`, `.into_iter()`),
+//! 3. `unwrap` — owned `Option`/`Result` inner type propagation (`?`, inherent by-value `.unwrap()`/`.expect(msg)`/`.unwrap_or_default()`/`.unwrap_unchecked()`),
+//! 4. `iter_elem` — language-level `for x in coll` / `coll[i]` element type propagation,
 //! 5. `method_resolve` — `(canonical_recv_type, call_kind:method/arity)` -> in-revision `impl` method declaration,
 //! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`),
-//! 7. `branch_both` — pure Copy-only branch intersection across non-diverging `if`/`match` arms.
+//! 7. `branch_both` — pure Copy-only branch intersection across non-diverging `if`/`match` arms,
+//! 8. `result_ok` — inherent by-value `Result::ok()` converts owned `@Result<T>` -> owned `@Option<T>`,
+//! 9. `ref_of` — `&expr` preserves concrete/collection types while demoting owned `@Option`/`@Result` to borrowed `@&Option`/`@&Result`,
+//! 10. `match_unwrap` — `Some(x)`/`Ok(x)` pattern matching unwraps both owned and borrowed `Option`/`Result`.
 //!
 //! Each derived positive candidate carries its exact causal [`Prov`] (every
 //! participating AST file plus every cross-file [`Dep`] read through
@@ -66,6 +69,15 @@ const ATTR_RESOLVES_TO: Id = id_hex!("38BF990A00AC3851DDAEC09C15B39D61");
 /// minted with `trible genid` on 2026-12-31.
 const ATTR_BRANCH_BOTH_A: Id = id_hex!("A38BFE5491AFC2068C3B096716448F43");
 const ATTR_BRANCH_BOTH_B: Id = id_hex!("C1A2E6F0B17259791D7FF77D897CDDBB");
+/// Ephemeral Avalanche attribute IDs for owned-vs-borrowed `Option`/`Result`
+/// handling and inherent `Result::ok()` (`R8`/`R9`/`R10`), minted with
+/// `trible genid` on 2026-12-31.
+const ATTR_MATCH_OK_TYPE: Id = id_hex!("4CE9DE394EEDD282ACD3FAAB77B8C0EF");
+const ATTR_RESULT_TO_OPTION: Id = id_hex!("C5CEE87E7F3D1FFD0D6BB29862C3AFCC");
+const ATTR_RESULT_OK_OF: Id = id_hex!("D5DE32C29081D06BEF9D159F0353E6D5");
+const ATTR_MATCH_UNWRAP_OF: Id = id_hex!("58FCB3632D3534CE11A6E586FCE129DC");
+const ATTR_REF_OF: Id = id_hex!("BCC43112410634C1A46098B772AE316F");
+const ATTR_BORROWED_TYPE: Id = id_hex!("1ACAC242BB791208336AC58F97F39677");
 
 /// Causal provenance of one positive `rust-nav-v2` derivation.
 ///
@@ -257,15 +269,21 @@ fn resolve_type(
     resolver: &mut Resolver<'_>,
 ) -> Option<(TypeRef, Prov)> {
     match ty {
-        Type::Reference(r) => resolve_type(
-            &r.elem,
-            file,
-            module,
-            self_ty,
-            aliases,
-            allow_unresolved_alias_target,
-            resolver,
-        ),
+        Type::Reference(r) => {
+            let (mut tr, prov) = resolve_type(
+                &r.elem,
+                file,
+                module,
+                self_ty,
+                aliases,
+                allow_unresolved_alias_target,
+                resolver,
+            )?;
+            if tr.inner_ok.is_some() && !tr.head.starts_with("@&") {
+                tr.head = format!("@&{}", tr.head.trim_start_matches('@'));
+            }
+            Some((tr, prov))
+        }
         Type::Group(g) => resolve_type(
             &g.elem,
             file,
@@ -284,15 +302,21 @@ fn resolve_type(
             allow_unresolved_alias_target,
             resolver,
         ),
-        Type::Ptr(p) => resolve_type(
-            &p.elem,
-            file,
-            module,
-            self_ty,
-            aliases,
-            allow_unresolved_alias_target,
-            resolver,
-        ),
+        Type::Ptr(p) => {
+            let (tr, prov) = resolve_type(
+                &p.elem,
+                file,
+                module,
+                self_ty,
+                aliases,
+                allow_unresolved_alias_target,
+                resolver,
+            )?;
+            if tr.inner_ok.is_some() {
+                return None;
+            }
+            Some((tr, prov))
+        }
         Type::Slice(s) => {
             let (elem, prov) = resolve_type(
                 &s.elem,
@@ -407,7 +431,7 @@ fn resolve_type(
                 if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                     for arg in &ab.args {
                         if let GenericArgument::Type(inner) = arg {
-                            if let Some((res, inner_prov)) = resolve_type(
+                            if let Some((mut res, inner_prov)) = resolve_type(
                                 inner,
                                 file,
                                 module,
@@ -416,6 +440,9 @@ fn resolve_type(
                                 allow_unresolved_alias_target,
                                 resolver,
                             ) {
+                                if res.inner_ok.is_some() && !res.head.starts_with("@&") {
+                                    res.head = format!("@&{}", res.head.trim_start_matches('@'));
+                                }
                                 prov.merge(&inner_prov);
                                 return Some((res, prov));
                             }
@@ -492,7 +519,26 @@ fn register_type_ref(facts: &mut TribleSet, type_intern: &mut Interner, tr: &Typ
     if let Some(inner) = &tr.inner_ok {
         let wid = type_intern.intern(&format!("{}<{}>", tr.head, inner));
         let iid = type_intern.intern(inner);
-        insert_edge(facts, wid, ATTR_INNER_OK_TYPE, iid);
+        insert_edge(facts, wid, ATTR_MATCH_OK_TYPE, iid);
+        if !tr.head.starts_with("@&") {
+            insert_edge(facts, wid, ATTR_INNER_OK_TYPE, iid);
+            let bwid = type_intern.intern(&format!("@&{}<{}>", tr.head.trim_start_matches('@'), inner));
+            insert_edge(facts, bwid, ATTR_MATCH_OK_TYPE, iid);
+            insert_edge(facts, wid, ATTR_BORROWED_TYPE, bwid);
+            insert_edge(facts, bwid, ATTR_BORROWED_TYPE, bwid);
+            if tr.head == "@Result" {
+                let opt_wid = type_intern.intern(&format!("@Option<{inner}>"));
+                insert_edge(facts, opt_wid, ATTR_MATCH_OK_TYPE, iid);
+                insert_edge(facts, opt_wid, ATTR_INNER_OK_TYPE, iid);
+                let b_opt_wid = type_intern.intern(&format!("@&Option<{inner}>"));
+                insert_edge(facts, b_opt_wid, ATTR_MATCH_OK_TYPE, iid);
+                insert_edge(facts, opt_wid, ATTR_BORROWED_TYPE, b_opt_wid);
+                insert_edge(facts, b_opt_wid, ATTR_BORROWED_TYPE, b_opt_wid);
+                insert_edge(facts, wid, ATTR_RESULT_TO_OPTION, opt_wid);
+            }
+        } else {
+            insert_edge(facts, wid, ATTR_BORROWED_TYPE, wid);
+        }
         wid
     } else if let Some(elem) = &tr.inner_elem {
         let wid = type_intern.intern(&format!("{}[{}]", tr.head, elem));
@@ -949,7 +995,10 @@ struct ExprGraph {
     assigned_from: HashMap<Id, Vec<Id>>,
     branch_both: HashMap<Id, Vec<(Id, Id)>>,
     unwrap_of: HashMap<Id, Vec<Id>>,
+    match_unwrap_of: HashMap<Id, Vec<Id>>,
     iter_of: HashMap<Id, Vec<Id>>,
+    result_ok_of: HashMap<Id, Vec<Id>>,
+    ref_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
     call_recv: HashMap<Id, Id>,
 }
@@ -1050,9 +1099,24 @@ impl BodyExtractor<'_, '_> {
         self.graph.unwrap_of.entry(dst).or_default().push(src);
     }
 
+    fn add_match_unwrap(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_MATCH_UNWRAP_OF, src);
+        self.graph.match_unwrap_of.entry(dst).or_default().push(src);
+    }
+
     fn add_iter(&mut self, dst: Id, src: Id) {
         insert_edge(self.facts, dst, ATTR_ITER_OF, src);
         self.graph.iter_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_result_ok(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_RESULT_OK_OF, src);
+        self.graph.result_ok_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_ref(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_REF_OF, src);
+        self.graph.ref_of.entry(dst).or_default().push(src);
     }
 
     fn add_field(&mut self, dst: Id, base: Id, fn_id: Id) {
@@ -1070,10 +1134,11 @@ impl BodyExtractor<'_, '_> {
             Pat::Ident(pi) => {
                 let vid = *ufoid();
                 let name = pi.ident.to_string();
+                let is_by_ref = pi.by_ref.is_some();
                 let mut seeded_from_ty = false;
                 if let Some(t) = ty {
                     let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
-                    if let Some((tr, prov)) = resolve_type(
+                    if let Some((mut tr, prov)) = resolve_type(
                         t,
                         self.path,
                         &self.module,
@@ -1082,6 +1147,9 @@ impl BodyExtractor<'_, '_> {
                         false,
                         self.resolver,
                     ) {
+                        if is_by_ref && tr.inner_ok.is_some() && !tr.head.starts_with("@&") {
+                            tr.head = format!("@&{}", tr.head.trim_start_matches('@'));
+                        }
                         let tid = register_type_ref(self.facts, self.type_intern, &tr);
                         self.seed_expr(vid, tid, prov);
                         seeded_from_ty = true;
@@ -1096,7 +1164,11 @@ impl BodyExtractor<'_, '_> {
                 };
                 if allow_init {
                     if let Some(src) = src_expr {
-                        self.add_assigned(vid, src);
+                        if is_by_ref {
+                            self.add_ref(vid, src);
+                        } else {
+                            self.add_assigned(vid, src);
+                        }
                     }
                 }
                 self.bind_var(&name, vid);
@@ -1113,7 +1185,7 @@ impl BodyExtractor<'_, '_> {
                 let inner_src = if is_wrap {
                     src_expr.map(|s| {
                         let u = *ufoid();
-                        self.add_unwrap(u, s);
+                        self.add_match_unwrap(u, s);
                         u
                     })
                 } else {
@@ -1173,7 +1245,12 @@ impl BodyExtractor<'_, '_> {
 
     fn eval_expr(&mut self, expr: &Expr) -> Id {
         match expr {
-            Expr::Reference(r) => self.eval_expr(&r.expr),
+            Expr::Reference(r) => {
+                let inner = self.eval_expr(&r.expr);
+                let out = *ufoid();
+                self.add_ref(out, inner);
+                out
+            }
             Expr::Paren(p) => self.eval_expr(&p.expr),
             Expr::Group(g) => self.eval_expr(&g.expr),
             Expr::Unary(u) => self.eval_expr(&u.expr),
@@ -1469,16 +1546,21 @@ impl BodyExtractor<'_, '_> {
         insert_edge(self.facts, call_id, ATTR_CALL_METHOD, mn_id);
         self.graph.call_recv.insert(call_id, recv_id);
 
-        match method_name.as_str() {
-            "unwrap" | "expect" | "unwrap_or_default" | "unwrap_unchecked" => {
+        // Only propagate stdlib methods that are genuinely inherent by-value
+        // `self` methods on owned `Option`/`Result` at exact arity (so no trait
+        // impl, by-value receiver ordering, or autoderef step can shadow them):
+        // - owned `Option`/`Result` inherent unwrapping (`R3`),
+        // - owned `Result` inherent `ok(self) -> Option<T>` (`R8`, emitting `@Option<T>`).
+        // `&self`/`&mut self` inherent methods (`as_ref`/`as_mut`) and trait or
+        // autoderef methods (`clone`, `deref`, `borrow`, `to_owned`, `context`,
+        // `iter`, `first`, `next`, `pop`, `get`, ...) resolve only through
+        // explicit in-revision `impl` methods (`R5` + `R6`).
+        match (method_name.as_str(), mc.args.len()) {
+            ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect", 1) => {
                 self.add_unwrap(call_id, recv_id);
             }
-            "clone" | "to_owned" | "as_ref" | "as_mut" | "deref" | "borrow" | "context"
-            | "with_context" | "ok" | "iter" | "iter_mut" | "into_iter" => {
-                self.add_assigned(call_id, recv_id);
-            }
-            "next" | "first" | "last" | "pop" | "get" => {
-                self.add_iter(call_id, recv_id);
+            ("ok", 0) => {
+                self.add_result_ok(call_id, recv_id);
             }
             _ => {}
         }
@@ -1657,10 +1739,16 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ("resolves_to", ATTR_RESOLVES_TO),
         ("branch_both_a", ATTR_BRANCH_BOTH_A),
         ("branch_both_b", ATTR_BRANCH_BOTH_B),
+        ("match_ok_type", ATTR_MATCH_OK_TYPE),
+        ("result_to_option", ATTR_RESULT_TO_OPTION),
+        ("result_ok_of", ATTR_RESULT_OK_OF),
+        ("match_unwrap_of", ATTR_MATCH_UNWRAP_OF),
+        ("ref_of", ATTR_REF_OF),
+        ("borrowed_type", ATTR_BORROWED_TYPE),
     ];
     for var in [
         "v", "e", "t", "fe", "base", "fn_nm", "fld", "ft", "u", "wt", "it", "call", "recv", "m",
-        "im", "rt", "a", "b",
+        "im", "rt", "a", "b", "ot", "bt",
     ] {
         aliases.push((var, *ufoid()));
     }
@@ -1744,6 +1832,33 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ],
         &["(?v @expr_type ?t)"],
     );
+    // R8: Owned Result::ok() -> owned @Option<T> (never preserves @Result<T>)
+    emit_rule(
+        &[
+            "(?v @result_ok_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @result_to_option ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    // R9: &expr preserves concrete/collection types and demotes owned Option/Result -> @&Option/@&Result
+    emit_rule(
+        &[
+            "(?v @ref_of ?e)",
+            "(?e @expr_type ?t)",
+            "(?t @borrowed_type ?bt)",
+        ],
+        &["(?v @expr_type ?bt)"],
+    );
+    // R10: Some(x)/Ok(x) pattern matching unwraps both owned and borrowed Option/Result
+    emit_rule(
+        &[
+            "(?u @match_unwrap_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @match_ok_type ?it)",
+        ],
+        &["(?u @expr_type ?it)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -1760,7 +1875,10 @@ struct ProvWalkCtx<'a> {
     graph: &'a ExprGraph,
     expr_types: &'a HashMap<Id, HashSet<Id>>,
     inner_ok_rev: &'a HashMap<Id, Vec<Id>>,
+    match_ok_rev: &'a HashMap<Id, Vec<Id>>,
     inner_elem_rev: &'a HashMap<Id, Vec<Id>>,
+    result_to_option_rev: &'a HashMap<Id, Vec<Id>>,
+    borrowed_rev: &'a HashMap<Id, Vec<Id>>,
     field_provs: &'a HashMap<(Id, Id, Id), Prov>,
     call_resolves: &'a BTreeMap<Id, BTreeSet<usize>>,
     methods: &'a [MethodDef],
@@ -1838,6 +1956,19 @@ impl ProvWalkCtx<'_> {
                 }
             }
         }
+        if let Some(srcs) = self.graph.match_unwrap_of.get(&expr_id) {
+            if let Some(wrappers) = self.match_ok_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(srcs) = self.graph.iter_of.get(&expr_id) {
             if let Some(wrappers) = self.inner_elem_rev.get(&tid) {
                 for &src in srcs {
@@ -1845,6 +1976,32 @@ impl ProvWalkCtx<'_> {
                         for &wt in wrappers {
                             if src_tids.contains(&wt) {
                                 self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.result_ok_of.get(&expr_id) {
+            if let Some(res_wrappers) = self.result_to_option_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &rwt in res_wrappers {
+                            if src_tids.contains(&rwt) {
+                                self.collect_expr_prov(src, rwt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.ref_of.get(&expr_id) {
+            if let Some(src_types) = self.borrowed_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &st in src_types {
+                            if src_tids.contains(&st) {
+                                self.collect_expr_prov(src, st, visited, out);
                             }
                         }
                     }
@@ -2002,7 +2159,15 @@ pub(crate) fn resolve_methods(
         be.visit_file(&parsed.file);
     }
 
-    // Analyze & execute the 6 positive Avalanche rules to quiescence.
+    // Every non-owned-Option/Result type (concrete structs/enums/unions,
+    // collections, and already-borrowed wrappers) is transparent across `&expr`.
+    for (key, &tid) in &type_intern.by_str {
+        if !key.starts_with("@Option<") && !key.starts_with("@Result<") {
+            insert_edge(&mut facts, tid, ATTR_BORROWED_TYPE, tid);
+        }
+    }
+
+    // Analyze & execute the 10 positive Avalanche rules to quiescence.
     let (rule_facts, rule_revs) = build_avalanche_rules()?;
     let analysis = analyze(&rule_facts, rule_revs.iter().copied())
         .map_err(|e| anyhow!("rust-nav-v2 avalanche analyze failed: {e:?}"))?;
@@ -2035,7 +2200,10 @@ pub(crate) fn resolve_methods(
     let mut resolved_map: BTreeMap<Id, BTreeSet<usize>> = BTreeMap::new();
     let mut expr_types: HashMap<Id, HashSet<Id>> = HashMap::new();
     let mut inner_ok_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut match_ok_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut inner_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut result_to_option_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut borrowed_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     for trible in derived.iter() {
         let a = *trible.a();
         let Ok(obj) = trible.v::<inlineencodings::GenId>().try_from_inline::<Id>() else {
@@ -2049,8 +2217,14 @@ pub(crate) fn resolve_methods(
             expr_types.entry(*trible.e()).or_default().insert(obj);
         } else if a == ATTR_INNER_OK_TYPE {
             inner_ok_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_MATCH_OK_TYPE {
+            match_ok_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_INNER_ELEM_TYPE {
             inner_elem_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_RESULT_TO_OPTION {
+            result_to_option_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_BORROWED_TYPE {
+            borrowed_rev.entry(obj).or_default().push(*trible.e());
         }
     }
 
@@ -2058,7 +2232,10 @@ pub(crate) fn resolve_methods(
         graph: &graph,
         expr_types: &expr_types,
         inner_ok_rev: &inner_ok_rev,
+        match_ok_rev: &match_ok_rev,
         inner_elem_rev: &inner_elem_rev,
+        result_to_option_rev: &result_to_option_rev,
+        borrowed_rev: &borrowed_rev,
         field_provs: &field_provs,
         call_resolves: &resolved_map,
         methods: &methods,

@@ -2741,3 +2741,502 @@ pub mod caller;
         );
     }
 }
+
+
+#[test]
+fn rust_nav_v2_by_value_inherent_option_result_and_no_unsound_builtin_method_heuristics() {
+    let types_rs = r#"use std::borrow::Borrow;
+use std::ops::Deref;
+
+pub trait Runner {
+    fn run(&self) -> usize;
+}
+
+pub struct Inner;
+
+impl Clone for Inner {
+    fn clone(&self) -> Self {
+        Inner
+    }
+}
+
+impl Runner for Inner {
+    fn run(&self) -> usize {
+        1
+    }
+}
+
+pub struct Alt;
+
+impl Runner for Alt {
+    fn run(&self) -> usize {
+        99
+    }
+}
+
+pub struct StoreIter;
+
+impl StoreIter {
+    pub fn step(&self) -> usize {
+        2
+    }
+}
+
+pub struct Wrapper {
+    pub inner: Inner,
+}
+
+impl Wrapper {
+    pub fn run(&self) -> usize {
+        10
+    }
+
+    pub fn iter(&self) -> StoreIter {
+        StoreIter
+    }
+
+    pub fn clone(&self) -> Inner {
+        Inner
+    }
+
+    pub fn ok(&self) -> Inner {
+        Inner
+    }
+
+    pub fn context(&self, _tag: &str) -> Inner {
+        Inner
+    }
+}
+
+impl AsRef<Inner> for Wrapper {
+    fn as_ref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl Deref for Wrapper {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl Borrow<Inner> for Wrapper {
+    fn borrow(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+pub trait DynAsRef {
+    fn as_ref(&self) -> &'static dyn Runner {
+        &Alt
+    }
+}
+
+pub trait DynClone {
+    fn clone(&self) -> &'static dyn Runner {
+        &Alt
+    }
+}
+
+pub struct EraseWrap;
+
+impl EraseWrap {
+    pub fn run(&self) -> usize {
+        20
+    }
+}
+
+impl DynAsRef for EraseWrap {}
+impl DynClone for EraseWrap {}
+
+pub trait CustomCtx {
+    fn context(self, _s: &str) -> Option<Alt>;
+}
+impl CustomCtx for Option<Inner> {
+    fn context(self, _s: &str) -> Option<Alt> {
+        Some(Alt)
+    }
+}
+
+pub trait CustomOptOk {
+    fn ok(self) -> Option<Alt>;
+}
+impl CustomOptOk for Option<Inner> {
+    fn ok(self) -> Option<Alt> {
+        Some(Alt)
+    }
+}
+
+pub trait ByValAsRef {
+    fn as_ref(self) -> Option<Alt>;
+    fn as_mut(&self) -> Option<Alt>;
+}
+impl ByValAsRef for Option<Inner> {
+    fn as_ref(self) -> Option<Alt> {
+        Some(Alt)
+    }
+    fn as_mut(&self) -> Option<Alt> {
+        Some(Alt)
+    }
+}
+
+pub trait BorrowedOptTake {
+    fn unwrap(self) -> Alt;
+}
+impl BorrowedOptTake for &Option<Inner> {
+    fn unwrap(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait BorrowedResOk {
+    fn ok(self) -> Option<Alt>;
+}
+impl BorrowedResOk for &Result<Inner, ()> {
+    fn ok(self) -> Option<Alt> {
+        Some(Alt)
+    }
+}
+
+pub trait CustomVecIter {
+    fn iter(&self) -> std::vec::IntoIter<Alt>;
+}
+impl CustomVecIter for Vec<Inner> {
+    fn iter(&self) -> std::vec::IntoIter<Alt> {
+        vec![Alt].into_iter()
+    }
+}
+
+pub trait CustomVecFirst {
+    fn first(&self) -> Alt;
+}
+impl CustomVecFirst for Vec<Inner> {
+    fn first(&self) -> Alt {
+        Alt
+    }
+}
+
+pub trait OptRun {
+    fn run(&self) -> usize;
+}
+impl OptRun for Option<&Inner> {
+    fn run(&self) -> usize {
+        42
+    }
+}
+
+pub trait ByValOptClone {
+    fn clone(self) -> Option<Alt>;
+}
+impl ByValOptClone for Option<Inner> {
+    fn clone(self) -> Option<Alt> {
+        Some(Alt)
+    }
+}
+
+pub trait OtherRun {
+    fn run(&self) -> usize {
+        30
+    }
+}
+impl OtherRun for StoreIter {}
+
+pub struct NonCloneInner;
+impl NonCloneInner {
+    pub fn run(&self) -> usize {
+        7
+    }
+}
+pub trait CustomOptClone {
+    fn clone(&self) -> Option<Alt>;
+}
+impl CustomOptClone for Option<NonCloneInner> {
+    fn clone(&self) -> Option<Alt> {
+        Some(Alt)
+    }
+}
+"#;
+
+    let caller_rs = r#"use std::borrow::Borrow;
+use std::ops::Deref;
+
+use crate::types::{
+    BorrowedOptTake, BorrowedResOk, ByValAsRef, ByValOptClone, CustomCtx, CustomOptClone,
+    CustomOptOk, CustomVecFirst, CustomVecIter, DynAsRef, DynClone, EraseWrap, Inner,
+    NonCloneInner, OptRun, OtherRun, Runner, StoreIter, Wrapper,
+};
+
+// User structs with explicit type-changing AsRef/Deref/Borrow/iter/clone/ok/context:
+pub fn wrapper_as_ref(w: &Wrapper) -> usize {
+    w.as_ref().run()
+}
+
+pub fn wrapper_deref(w: &Wrapper) -> usize {
+    w.deref().run()
+}
+
+pub fn wrapper_borrow(w: &Wrapper) -> usize {
+    let inner: &Inner = w.borrow();
+    inner.run()
+}
+
+pub fn wrapper_iter_step(w: &Wrapper) -> usize {
+    w.iter().step()
+}
+
+pub fn wrapper_iter_no_false_wrapper_run(w: &Wrapper) -> usize {
+    let it: StoreIter = w.iter();
+    let _ = it;
+    w.iter().run()
+}
+
+pub fn wrapper_custom_clone(w: &Wrapper) -> usize {
+    w.clone().run()
+}
+
+pub fn wrapper_custom_ok(w: &Wrapper) -> usize {
+    w.ok().run()
+}
+
+pub fn wrapper_custom_context(w: &Wrapper) -> usize {
+    w.context("k").run()
+}
+
+// Negative controls (Pisib a318face, 2de1934d, b16fbc58, 9330da6d + Astra f2cfd5cc):
+pub fn erase_wrap_as_ref(e: &EraseWrap) -> usize {
+    e.as_ref().run()
+}
+
+pub fn erase_wrap_clone(e: &EraseWrap) -> usize {
+    e.clone().run()
+}
+
+pub fn option_clone_by_val_beats_std_clone(opt: Option<Inner>) -> usize {
+    opt.clone().unwrap().run()
+}
+
+pub fn option_custom_context_calls_alt(opt: Option<Inner>) -> usize {
+    opt.context("x").unwrap().run()
+}
+
+pub fn option_custom_ok_calls_alt(opt: Option<Inner>) -> usize {
+    opt.ok().unwrap().run()
+}
+
+pub fn option_byval_as_ref_calls_alt(opt: Option<Inner>) -> usize {
+    opt.as_ref().unwrap().run()
+}
+
+pub fn option_ref_as_mut_calls_alt(opt: Option<Inner>) -> usize {
+    opt.as_mut().unwrap().run()
+}
+
+pub fn result_double_ok_calls_alt(res: Result<Inner, ()>) -> usize {
+    res.ok().ok().unwrap().run()
+}
+
+pub fn borrowed_option_unwrap_calls_alt(opt: &Option<Inner>) -> usize {
+    opt.unwrap().run()
+}
+
+pub fn ref_expr_option_unwrap_calls_alt(opt: Option<Inner>) -> usize {
+    (&opt).unwrap().run()
+}
+
+pub fn borrowed_result_ok_calls_alt(res: &Result<Inner, ()>) -> usize {
+    res.ok().unwrap().run()
+}
+
+pub fn param_ref_option_unwrap_calls_alt(ref opt: Option<Inner>) -> usize {
+    opt.unwrap().run()
+}
+
+pub fn local_ref_option_unwrap_calls_alt(opt: Option<Inner>) -> usize {
+    let ref y = opt;
+    y.unwrap().run()
+}
+
+pub fn local_ref_result_ok_calls_alt(res: Result<Inner, ()>) -> usize {
+    let ref y = res;
+    y.ok().unwrap().run()
+}
+
+pub fn nested_borrowed_option_match_calls_alt(x: &Option<Option<Inner>>) -> usize {
+    if let Some(y) = x {
+        y.unwrap().run()
+    } else {
+        0
+    }
+}
+
+pub fn option_non_clone_custom_clone_calls_alt(opt: Option<NonCloneInner>) -> usize {
+    opt.clone().unwrap().run()
+}
+
+pub fn vec_custom_iter_calls_alt(xs: Vec<Inner>) -> usize {
+    let mut sum = 0;
+    for item in xs.iter() {
+        sum += item.run();
+    }
+    sum
+}
+
+pub fn vec_custom_first_calls_alt(xs: Vec<Inner>) -> usize {
+    xs.first().run()
+}
+
+pub fn slice_first_calls_opt_run(xs: &[Inner]) -> usize {
+    xs.first().run()
+}
+
+pub fn slice_iter_next_calls_opt_run(xs: &[Inner]) -> usize {
+    xs.iter().next().run()
+}
+
+// Positive controls (by-value inherent Option/Result methods, match ergonomics, explicit Clone, for-loop):
+pub fn explicit_impl_clone_inner(i: &Inner) -> usize {
+    i.clone().run()
+}
+
+pub fn owned_result_ok_unwrap(res: Result<Inner, ()>) -> usize {
+    res.ok().unwrap().run()
+}
+
+pub fn owned_option_unwrap(opt: Option<Inner>) -> usize {
+    opt.unwrap().run()
+}
+
+pub fn local_ref_concrete_inner(i: Inner) -> usize {
+    let ref y = i;
+    y.run()
+}
+
+pub fn borrowed_option_if_let_some(opt: &Option<Inner>) -> usize {
+    if let Some(inner) = opt {
+        inner.run()
+    } else {
+        0
+    }
+}
+
+pub fn ref_expr_option_if_let_some(opt: Option<Inner>) -> usize {
+    if let Some(inner) = &opt {
+        inner.run()
+    } else {
+        0
+    }
+}
+
+pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
+    let mut sum = 0;
+    for item in xs {
+        sum += item.run();
+    }
+    sum
+}
+"#;
+
+    let lib_rs = "pub mod types;\npub mod caller;\n";
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", lib_rs.to_owned()),
+        ("src/types.rs", types_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel = |fn_name: &str, needle: &str, method: &str| -> Selection {
+        let mut in_fn = false;
+        for (idx, line) in caller_rs.lines().enumerate() {
+            if line.contains(&format!("fn {fn_name}")) {
+                in_fn = true;
+            }
+            if in_fn {
+                if let Some(col) = line.find(needle) {
+                    let target_col = col + needle.rfind(method).unwrap();
+                    return select(&format!("src/caller.rs:{}:{}", idx + 1, target_col + 1));
+                }
+            }
+        }
+        panic!("missing {needle} inside {fn_name}");
+    };
+
+    let find_site = |header: &str, method: &str| -> String {
+        let (idx, line) = types_rs
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.trim_start().starts_with(header))
+            .unwrap();
+        let line_no = idx + 1;
+        let col = line.find(method).unwrap() + 1;
+        format!("src/types.rs:{line_no}:{col}-{line_no}:{}", col + method.len())
+    };
+    let inner_run = find_site("fn run(&self) -> usize {", "run");
+    let store_step = find_site("pub fn step(&self) -> usize {", "step");
+
+    // All 17 negative controls MUST stay unresolved ("method"), never falsely binding:
+    for (fn_name, needle) in [
+        ("wrapper_iter_no_false_wrapper_run", "w.iter().run()"),
+        ("erase_wrap_as_ref", "e.as_ref().run()"),
+        ("erase_wrap_clone", "e.clone().run()"),
+        ("option_clone_by_val_beats_std_clone", "opt.clone().unwrap().run()"),
+        ("option_custom_context_calls_alt", "opt.context(\"x\").unwrap().run()"),
+        ("option_custom_ok_calls_alt", "opt.ok().unwrap().run()"),
+        ("option_byval_as_ref_calls_alt", "opt.as_ref().unwrap().run()"),
+        ("option_ref_as_mut_calls_alt", "opt.as_mut().unwrap().run()"),
+        ("result_double_ok_calls_alt", "res.ok().ok().unwrap().run()"),
+        ("borrowed_option_unwrap_calls_alt", "opt.unwrap().run()"),
+        ("ref_expr_option_unwrap_calls_alt", "(&opt).unwrap().run()"),
+        ("borrowed_result_ok_calls_alt", "res.ok().unwrap().run()"),
+        ("param_ref_option_unwrap_calls_alt", "opt.unwrap().run()"),
+        ("local_ref_option_unwrap_calls_alt", "y.unwrap().run()"),
+        ("local_ref_result_ok_calls_alt", "y.ok().unwrap().run()"),
+        ("nested_borrowed_option_match_calls_alt", "y.unwrap().run()"),
+        ("option_non_clone_custom_clone_calls_alt", "opt.clone().unwrap().run()"),
+        ("vec_custom_iter_calls_alt", "sum += item.run();"),
+        ("vec_custom_first_calls_alt", "xs.first().run()"),
+        ("slice_first_calls_opt_run", "xs.first().run()"),
+        ("slice_iter_next_calls_opt_run", "xs.iter().next().run()"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // All 13 positive controls MUST bind uniquely to <Inner as Runner>::run or StoreIter::step:
+    assert_eq!(
+        bound(&code.definition(&call_sel("wrapper_iter_step", "w.iter().step()", "step"), &rev).unwrap()),
+        store_step
+    );
+    for (fn_name, needle) in [
+        ("wrapper_as_ref", "w.as_ref().run()"),
+        ("wrapper_deref", "w.deref().run()"),
+        ("wrapper_borrow", "inner.run()"),
+        ("wrapper_custom_clone", "w.clone().run()"),
+        ("wrapper_custom_ok", "w.ok().run()"),
+        ("wrapper_custom_context", "w.context(\"k\").run()"),
+        ("explicit_impl_clone_inner", "i.clone().run()"),
+        ("owned_result_ok_unwrap", "res.ok().unwrap().run()"),
+        ("owned_option_unwrap", "opt.unwrap().run()"),
+        ("local_ref_concrete_inner", "y.run()"),
+        ("borrowed_option_if_let_some", "inner.run()"),
+        ("ref_expr_option_if_let_some", "inner.run()"),
+        ("for_loop_over_vec_binds_inner", "sum += item.run();"),
+    ] {
+        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_run,
+            "{fn_name} ({needle}) should bind uniquely to <Inner as Runner>::run, got {:?}",
+            def.answers
+        );
+    }
+}
