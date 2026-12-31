@@ -37,7 +37,7 @@ impl Fixture {
     fn adapter(&self) -> mcp::Memory {
         mcp::Memory::new(self.pile.clone(), Some(self.key.clone()))
     }
-    fn cli(&self, args: &[&str]) -> Vec<Part> {
+    fn cli_result(&self, args: &[&str]) -> anyhow::Result<Vec<Part>> {
         let mut argv = vec![
             "memory".to_owned(),
             "--pile".into(),
@@ -46,7 +46,7 @@ impl Fixture {
             self.key.to_str().unwrap().into(),
         ];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        let cli = cli::Cli::try_parse_from(argv).unwrap();
+        let cli = cli::Cli::try_parse_from(argv)?;
         let mut parts = Vec::new();
         let code = cli::execute(
             cli,
@@ -54,10 +54,12 @@ impl Fixture {
                 parts.push(part);
                 Ok(())
             }),
-        )
-        .unwrap();
+        )?;
         assert_eq!(code, 0);
-        parts
+        Ok(parts)
+    }
+    fn cli(&self, args: &[&str]) -> Vec<Part> {
+        self.cli_result(args).unwrap()
     }
     fn call(&self, name: &str, args: Value) -> Vec<Part> {
         let mut parts = Vec::new();
@@ -940,10 +942,15 @@ fn memory_search_reports_truncation_and_treats_zero_limit_as_unlimited() {
             json!({"range": range, "summary": format!("lantern marker entry {i:02}")}),
         );
     }
-    // Also add one chunk whose text looks like a CLI flag (`--limit`) to verify `--` passthrough.
+    // Also add one chunk whose text looks like a CLI flag (`--limit`) and a
+    // dashless decoy (`literal limit`) to verify `--` passthrough is truly literal.
     fixture.call(
         "memory_create",
         json!({"range": "2026-09-04T20:00:00..2026-09-04T20:05:00", "summary": "literal --limit flag text"}),
+    );
+    fixture.call(
+        "memory_create",
+        json!({"range": "2026-09-04T21:00:00..2026-09-04T21:05:00", "summary": "literal limit decoy"}),
     );
 
     // Default limit (10) truncates 12 matches in both BM25 and literal modes,
@@ -1045,9 +1052,30 @@ fn memory_search_reports_truncation_and_treats_zero_limit_as_unlimited() {
     ));
     assert_eq!(none, "no matches.\n");
 
-    // `--` stops option parsing so a literal query matching `--limit` works on CLI.
-    let dash = text(&fixture.cli(&["search", "--literal", "--", "--limit"]));
+    // `--` stops option parsing at the exact boundary: flags before `--` still
+    // apply, flag-like tokens after `--` stay literal, and `--limit -- 3` does
+    // not consume the literal `3` as `--limit`'s value.
+    let dash_cli = fixture.cli(&["search", "--literal", "--", "--limit"]);
+    let dash_mcp = fixture.call("memory_search", json!({"query": "--limit", "literal": true}));
+    assert_eq!(dash_cli, dash_mcp);
+    let dash = text(&dash_cli);
     assert!(dash.contains("literal --limit flag text"), "{dash}");
+    assert!(!dash.contains("literal limit decoy"), "{dash}");
+
+    assert_eq!(
+        fixture.cli(&["search", "--limit=3", "--", "lantern"]),
+        bm25_three_mcp
+    );
+    assert_eq!(
+        fixture.cli(&["search", "--limit", "3", "--", "lantern"]),
+        bm25_three_mcp
+    );
+
+    let missing_limit = fixture.cli_result(&["search", "--limit", "--", "3", "lantern"]);
+    assert!(
+        missing_limit.is_err(),
+        "`--limit -- 3 lantern` must not consume literal `3` as `--limit` value: {missing_limit:?}"
+    );
 }
 
 

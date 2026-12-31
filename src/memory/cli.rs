@@ -228,7 +228,7 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         "search" => {
             let (literal, limit, rest) = parse_search_args(
                 args,
-                literal_from.map(|idx| idx.saturating_sub(1)),
+                literal_from,
                 true,
                 super::operations::DEFAULT_SEARCH_LIMIT,
                 "usage: memory search [--literal] [--limit N] <query>",
@@ -247,7 +247,7 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         "similar" => {
             let (_, limit, rest) = parse_search_args(
                 args,
-                literal_from.map(|idx| idx.saturating_sub(1)),
+                literal_from,
                 false,
                 super::operations::DEFAULT_SIMILAR_LIMIT,
                 "usage: memory similar [--limit N] <query>",
@@ -980,6 +980,9 @@ fn parse_search_args(
         }
         if arg == "--limit" {
             i += 1;
+            if literal_from.is_some_and(|start| i >= start) {
+                bail!("--limit requires a non-negative integer\n{usage}");
+            }
             let raw = args
                 .get(i)
                 .ok_or_else(|| anyhow::anyhow!("--limit requires a non-negative integer\n{usage}"))?;
