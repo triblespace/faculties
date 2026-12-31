@@ -58,6 +58,12 @@ const KNOWLEDGE_SEED: &[KnowledgeSeed] = &[
         tags: &["bootstrap", "onboarding", "compass"],
     },
     KnowledgeSeed {
+        anchor: id_hex!("2F5741D57169961CF928AFF9A6039CB3"),
+        title: "Memory and Continuity: Carrying Your Thread Across Chats",
+        content: include_str!("../bootstrap/04_memory_and_continuity.typ"),
+        tags: &["bootstrap", "onboarding", "memory", "continuity"],
+    },
+    KnowledgeSeed {
         anchor: id_hex!("996E648886CCCB61D1AFD48296B0A0CB"),
         title: "Work As Its Own Ledger",
         content: include_str!("../bootstrap/05_work_as_its_own_ledger.typ"),
@@ -715,13 +721,17 @@ mod tests {
         let latest = knowledge_model::latest_index_for_tests(seed.knowledge.facts());
         assert_eq!(
             knowledge_model::entries(seed.knowledge.facts(), &latest).len(),
-            21
+            22
         );
         assert_eq!(
             knowledge_model::revision_ids(seed.knowledge.facts()).len(),
-            42
+            44
         );
-        assert_eq!(seed.knowledge_roots.len(), 21);
+        assert_eq!(seed.knowledge_roots.len(), 22);
+        assert!(KNOWLEDGE_SEED.iter().any(|spec| {
+            spec.anchor == id_hex!("2F5741D57169961CF928AFF9A6039CB3")
+                && spec.title == "Memory and Continuity: Carrying Your Thread Across Chats"
+        }));
         assert_eq!(goals::goal_ids(seed.goals.facts()).len(), 7);
         assert_eq!(goals::note_ids(seed.goals.facts()).len(), 7);
         assert_eq!(seed.goals, build(&signer.verifying_key()).unwrap().goals);

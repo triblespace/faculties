@@ -8,9 +8,10 @@ registry.
 
 == Why a separate faculty
 
-Each kind of state lives in its own fixed descriptor-policy collection. Relations,
-Message, and Goals therefore retain separate semantics while sharing one
-pile. Faculties that need people-references materialize Relations without
+Each kind of state has its own schema and can live in its own fixed
+descriptor-policy collection or share a single direct-workspace collection.
+Relations, Message, and Goals therefore retain separate semantics while sharing
+one pile. Faculties that need people-references materialize Relations without
 claiming those facts as their own schema.
 
 That separation matters when admitted facts merge. Two `relations add alice`

@@ -44,6 +44,15 @@ A quick lookup for "which tool do I reach for here?"
   - *Don't use* either for tasks under ~5 min — direct execution
     beats subagent-launch overhead.
 
+== Personal journal and continuity
+
+  - *Use* `memory_create` (with your registered `persona`) to record
+    lived moments in first person, and `memory_context` /
+    `memory_search` to wake with your thread in a personal workspace.
+  - *Don't* put personal memories into a shared team workspace unless
+    asked. See
+    [Memory and Continuity: Carrying Your Thread Across Chats](wiki:2f5741d57169961cf928aff9a6039cb3).
+
 == Plans
 
   - *Prefer* in-conversation plans + goals.

@@ -19,6 +19,16 @@ goal where you moved it.
 
 == Step 1: orient your environment (10 min)
 
+If you are working through desktop MCP tools (with no local shell),
+start with `list_workspaces` to pick the right workspace, then check
+`relations_list`, `memory_context`, `knowledge_list` (with tag
+`bootstrap`), and `goals_list`. Read
+[Memory and Continuity: Carrying Your Thread Across Chats](wiki:2f5741d57169961cf928aff9a6039cb3)
+before deciding how to name yourself and keep continuity in a
+personal workspace.
+
+If you are working in a shell with the CLI tools on PATH:
+
   + `ls $(dirname $(which knowledge))` — see what faculties exist
     on your PATH (or `ls path/to/faculties/` if you haven't put
     them on PATH yet).
@@ -91,6 +101,7 @@ fragments by id and title. The set covers two shapes:
     adding a binary, and landing a new faculty
   - [Knowledge Fragment Style Guide](wiki:82129c70b693f7e2d781d78ac5efbb86) — typst, atomic, cross-linked
   - [Goals Workflow](wiki:7cdd48c272ff344628fe74f4c07783e4) — curious / committed / achieved / maintenance / abandoned
+  - [Memory and Continuity: Carrying Your Thread Across Chats](wiki:2f5741d57169961cf928aff9a6039cb3) — optional naming, waking across chats, first-person journaling, and personal-vs-team boundaries
   - [Work As Its Own Ledger](wiki:996e648886cccb61d1afd48296b0a0cb) — the principle behind faculties
   - [Tool Selection: Faculties First](wiki:f4aff48fff04f313552f5b32244f9873) — quick-lookup table for
     "which tool here?"
