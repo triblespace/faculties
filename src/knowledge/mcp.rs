@@ -209,7 +209,7 @@ fn tag_change(out: &mut Out<'_>, id: Option<Id>, name: &str, add: bool) -> Resul
         None => out.line(format!(
             "already {} #{}",
             if add { "tagged" } else { "untagged" },
-            name.trim().to_ascii_lowercase()
+            name.trim().to_lowercase()
         )),
     }
 }
@@ -325,7 +325,7 @@ impl Faculty for Knowledge {
                 out.line(format!(
                     "{:x}  {}",
                     knowledge.mint_tag(&args.name)?,
-                    args.name.trim().to_ascii_lowercase()
+                    args.name.trim().to_lowercase()
                 ))
             }
             "knowledge_search" => {
@@ -337,7 +337,10 @@ impl Faculty for Knowledge {
             }
             "knowledge_similar" => {
                 let args: Query = decode_arguments(arguments)?;
-                super::operations::noted_text(knowledge.similar_limited(&args.query, args.limit)?, out)
+                super::operations::noted_text(
+                    knowledge.similar_limited(&args.query, args.limit)?,
+                    out,
+                )
             }
             "knowledge_check" => {
                 let _: Empty = decode_arguments(arguments)?;

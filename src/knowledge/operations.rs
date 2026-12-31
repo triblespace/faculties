@@ -880,7 +880,7 @@ fn tag_ids_named<P: TriblePattern>(
     reader: &PileSnapshot,
     wanted: &str,
 ) -> Result<BTreeSet<Id>> {
-    let wanted = wanted.trim();
+    let wanted = wanted.trim().to_lowercase();
     let used_tags = knowledge_model::used_revision_tag_ids(facts);
     let mut ids = BTreeSet::new();
     for (id, handle) in find!(
@@ -890,7 +890,7 @@ fn tag_ids_named<P: TriblePattern>(
         if !knowledge_model::is_tag_entity_in_used(&used_tags, id, handle) {
             continue;
         }
-        if read_string(reader, handle)?.eq_ignore_ascii_case(wanted) {
+        if read_string(reader, handle)?.to_lowercase() == wanted {
             ids.insert(id);
         }
     }
@@ -928,6 +928,45 @@ fn format_tags<P: TriblePattern>(
     format_tags_cached(facts, reader, tags, &mut cache)
 }
 
+fn is_spec_tag_id(id: Id) -> bool {
+    schema::TAG_SPECS.iter().any(|(spec_id, _)| *spec_id == id)
+}
+
+fn spec_tag_id(normalized: &str) -> Option<Id> {
+    schema::TAG_SPECS
+        .iter()
+        .find_map(|(spec_id, label)| (*label == normalized).then_some(*spec_id))
+}
+
+fn eligible_tag_ids(ids: &BTreeSet<Id>, normalized: &str) -> BTreeSet<Id> {
+    let own_spec = spec_tag_id(normalized);
+    ids.iter()
+        .copied()
+        .filter(|&id| !is_spec_tag_id(id) || own_spec == Some(id))
+        .collect()
+}
+
+fn choose_tag_id(
+    existing: Option<&BTreeSet<Id>>,
+    normalized: &str,
+) -> Result<(Id, Option<Fragment>)> {
+    if normalized.is_empty() {
+        bail!("Knowledge tag name must not be empty");
+    }
+    if let Some(spec_id) = spec_tag_id(normalized) {
+        if existing.is_some_and(|ids| ids.contains(&spec_id)) {
+            return Ok((spec_id, None));
+        }
+        let (record, _, _) = knowledge_model::tag_record(normalized)?;
+        return Ok((spec_id, Some(record)));
+    }
+    if let Some(id) = existing.and_then(|ids| ids.iter().copied().find(|&id| !is_spec_tag_id(id))) {
+        return Ok((id, None));
+    }
+    let (record, id, _) = knowledge_model::tag_record(normalized)?;
+    Ok((id, Some(record)))
+}
+
 fn resolve_tags<P: TriblePattern>(
     facts: &P,
     reader: &PileSnapshot,
@@ -947,24 +986,22 @@ fn resolve_tags<P: TriblePattern>(
             continue;
         }
         by_name
-            .entry(read_string(reader, handle)?.to_ascii_lowercase())
+            .entry(read_string(reader, handle)?.to_lowercase())
             .or_default()
             .insert(id);
     }
     let mut out = BTreeSet::new();
     for raw in names {
-        let name = raw.trim().to_ascii_lowercase();
+        let name = raw.trim().to_lowercase();
         if name.is_empty() {
             continue;
         }
-        if let Some(ids) = by_name.get(&name) {
-            out.extend(ids.iter().copied());
-        } else {
-            let (record, id, _) = knowledge_model::tag_record(&name)?;
+        let (id, record) = choose_tag_id(by_name.get(&name), &name)?;
+        if let Some(record) = record {
             *fragment += record;
-            by_name.insert(name, BTreeSet::from([id]));
-            out.insert(id);
+            by_name.entry(name).or_default().insert(id);
         }
+        out.insert(id);
     }
     Ok(out)
 }
@@ -1637,7 +1674,7 @@ fn mutate_tags(
     name: &str,
     add: bool,
 ) -> Result<Option<Id>> {
-    let normalized = name.trim().to_ascii_lowercase();
+    let normalized = name.trim().to_lowercase();
     if normalized.is_empty() {
         bail!("tag name cannot be empty");
     }
@@ -1647,27 +1684,35 @@ fn mutate_tags(
         let mut tags: BTreeSet<Id> = agreed(&entry, |head| head.tags.clone(), "tags")?
             .into_iter()
             .collect();
-        let desired = if add {
-            resolve_tags(
-                &view.facts,
-                &view.reader,
-                std::slice::from_ref(&normalized),
-                &mut fragment,
-            )?
+        let existing = tag_ids_named(&view.facts, &view.reader, &normalized)?;
+        let eligible = eligible_tag_ids(&existing, &normalized);
+        let spec_id = spec_tag_id(&normalized);
+        let changed = if add {
+            let already_tagged = match spec_id {
+                Some(spec) => tags.contains(&spec),
+                None => !tags.is_disjoint(&eligible),
+            };
+            if already_tagged {
+                false
+            } else {
+                let (tag_id, record) = choose_tag_id(Some(&eligible), &normalized)?;
+                if let Some(record) = record {
+                    fragment += record;
+                }
+                tags.insert(tag_id)
+            }
         } else {
-            let ids = tag_ids_named(&view.facts, &view.reader, &normalized)?;
+            let mut ids = eligible;
+            if let Some(spec) = spec_id {
+                if tags.contains(&spec) {
+                    ids.insert(spec);
+                }
+            }
             if ids.is_empty() {
                 bail!("unknown tag '{normalized}'");
             }
-            ids
-        };
-        let changed = if add {
             let before = tags.len();
-            tags.extend(desired);
-            tags.len() != before
-        } else {
-            let before = tags.len();
-            for id in desired {
+            for id in ids {
                 tags.remove(&id);
             }
             tags.len() != before
@@ -2135,7 +2180,12 @@ fn cmd_list(
                     "  {:x}  {}{}",
                     head.id,
                     revision_title(&view.reader, head)?,
-                    format_tags_cached(&view.facts, &view.reader, &head.tags, &mut tag_names_cache)?
+                    format_tags_cached(
+                        &view.facts,
+                        &view.reader,
+                        &head.tags,
+                        &mut tag_names_cache
+                    )?
                 )
                 .unwrap();
             }
@@ -2217,14 +2267,14 @@ fn cmd_tag_list(storage: KnowledgeStorage<'_>, out: &mut Out<'_>) -> Result<()> 
 }
 
 fn cmd_tag_mint(storage: KnowledgeStorage<'_>, name: String) -> Result<Id> {
-    let ids = storage.views(&[], |view, _| {
-        tag_ids_named(&view.facts, &view.reader, &name)
+    let normalized = name.trim().to_lowercase();
+    let (id, record) = storage.views(&[], |view, _| {
+        let existing = tag_ids_named(&view.facts, &view.reader, &normalized)?;
+        choose_tag_id(Some(&existing), &normalized)
     })?;
-    if let Some(id) = ids.first() {
-        return Ok(*id);
+    if let Some(fragment) = record {
+        storage.publish(fragment)?;
     }
-    let (fragment, id, _) = knowledge_model::tag_record(&name)?;
-    storage.publish(fragment)?;
     Ok(id)
 }
 
@@ -5294,5 +5344,318 @@ mod tests {
         let entry = knowledge_model::entry(&after.facts, &after.latest, root).unwrap();
         assert_eq!(entry.frontier.len(), 1);
         assert_eq!(entry.frontier[0].id, root);
+    }
+
+    #[test]
+    fn tag_writes_pick_one_opaque_id_across_duplicate_tags_and_handle_unicode() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+
+        // Seed two legacy random tag IDs plus an intrinsic ID for "architecture",
+        // and one sole legacy random tag ID for "legacy-only".
+        let legacy_arch_a = Id::new([0x01; 16]).unwrap();
+        let legacy_arch_b = Id::new([0xfe; 16]).unwrap();
+        let (canonical_arch_frag, canonical_arch, _) =
+            knowledge_model::tag_record("architecture").unwrap();
+        let legacy_only = Id::new([0x02; 16]).unwrap();
+        let expected_arch = BTreeSet::from([legacy_arch_a, legacy_arch_b, canonical_arch])
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let mut seed = canonical_arch_frag;
+        let arch_handle_a: schema::TextHandle = seed.put("architecture".to_owned());
+        let arch_handle_b: schema::TextHandle = seed.put("Architecture".to_owned());
+        let legacy_only_handle: schema::TextHandle = seed.put("legacy-only".to_owned());
+        seed += entity! { ExclusiveId::force_ref(&legacy_arch_a) @ metadata::name: arch_handle_a };
+        seed += entity! { ExclusiveId::force_ref(&legacy_arch_b) @ metadata::name: arch_handle_b };
+        seed +=
+            entity! { ExclusiveId::force_ref(&legacy_only) @ metadata::name: legacy_only_handle };
+
+        let legacy_tagged_rev = stage_revision(
+            storage,
+            &mut seed,
+            None,
+            "legacy single".to_owned(),
+            "body".to_owned(),
+            BTreeSet::from([legacy_arch_b]),
+        )
+        .unwrap();
+        let bloated_rev = stage_revision(
+            storage,
+            &mut seed,
+            None,
+            "bloated".to_owned(),
+            "body".to_owned(),
+            BTreeSet::from([legacy_arch_a, legacy_arch_b, canonical_arch, legacy_only]),
+        )
+        .unwrap();
+        storage.publish(seed).unwrap();
+
+        // 1. create attaches exactly ONE deterministic opaque existing ID per tag name.
+        let created = cmd_create(
+            storage,
+            "fresh".to_owned(),
+            "body".to_owned(),
+            vec![
+                "architecture".to_owned(),
+                "ARCHITECTURE".to_owned(),
+                "legacy-only".to_owned(),
+            ],
+            false,
+        )
+        .unwrap();
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let created_entry = knowledge_model::entry(&view.facts, &view.latest, created).unwrap();
+        assert_eq!(
+            created_entry.frontier[0].tags,
+            BTreeSet::from([expected_arch, legacy_only])
+        );
+
+        // 2. tag_mint matches the same opaque deterministic selection.
+        assert_eq!(
+            cmd_tag_mint(storage, "Architecture".to_owned()).unwrap(),
+            expected_arch
+        );
+        assert_eq!(
+            cmd_tag_mint(storage, "legacy-only".to_owned()).unwrap(),
+            legacy_only
+        );
+
+        // 3. tag_add is an idempotent no-op when a revision already carries any matching ID.
+        assert_eq!(
+            mutate_tags(
+                storage,
+                format!("{legacy_tagged_rev:x}"),
+                "architecture",
+                true
+            )
+            .unwrap(),
+            None
+        );
+
+        // 4. tag_add onto an untagged revision attaches ONLY one ID.
+        let untagged = cmd_create(
+            storage,
+            "untagged".to_owned(),
+            "body".to_owned(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let after_add = mutate_tags(storage, format!("{untagged:x}"), "architecture", true)
+            .unwrap()
+            .expect("adding architecture to untagged entry publishes successor");
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let added_entry = knowledge_model::entry(&view.facts, &view.latest, after_add).unwrap();
+        assert_eq!(
+            added_entry.frontier[0].tags,
+            BTreeSet::from([expected_arch])
+        );
+
+        // 5. edit with explicit tags collapses duplicate tag IDs down to one per name.
+        let collapsed = cmd_edit(
+            storage,
+            format!("{bloated_rev:x}"),
+            None,
+            None,
+            vec!["architecture".to_owned(), "legacy-only".to_owned()],
+            false,
+        )
+        .unwrap();
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let collapsed_entry = knowledge_model::entry(&view.facts, &view.latest, collapsed).unwrap();
+        assert_eq!(
+            collapsed_entry.frontier[0].tags,
+            BTreeSet::from([expected_arch, legacy_only])
+        );
+
+        // 6. tag_remove still removes ALL duplicate IDs matching the tag name at once.
+        let mut bloated2_frag = Fragment::empty();
+        let bloated2 = stage_revision(
+            storage,
+            &mut bloated2_frag,
+            None,
+            "bloated2".to_owned(),
+            "body".to_owned(),
+            BTreeSet::from([legacy_arch_a, legacy_arch_b, canonical_arch]),
+        )
+        .unwrap();
+        storage.publish(bloated2_frag).unwrap();
+        let removed = mutate_tags(storage, format!("{bloated2:x}"), "architecture", false)
+            .unwrap()
+            .expect("removing architecture strips all duplicate IDs");
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let removed_entry = knowledge_model::entry(&view.facts, &view.latest, removed).unwrap();
+        assert!(removed_entry.frontier[0].tags.is_empty());
+
+        // 7. Unicode case folding: create "Übung" stores "übung"; add/remove/mint "Übung" match it.
+        let unicode_rev = cmd_create(
+            storage,
+            "unicode".to_owned(),
+            "body".to_owned(),
+            vec!["Übung".to_owned()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mutate_tags(storage, format!("{unicode_rev:x}"), "Übung", true).unwrap(),
+            None
+        );
+        assert_eq!(
+            mutate_tags(storage, format!("{unicode_rev:x}"), "übung", true).unwrap(),
+            None
+        );
+        let unicode_tag_id = cmd_tag_mint(storage, "Übung".to_owned()).unwrap();
+        assert_eq!(
+            cmd_tag_mint(storage, "übung".to_owned()).unwrap(),
+            unicode_tag_id
+        );
+        let unicode_removed = mutate_tags(storage, format!("{unicode_rev:x}"), "Übung", false)
+            .unwrap()
+            .expect("removing Übung matches stored übung");
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let unicode_entry =
+            knowledge_model::entry(&view.facts, &view.latest, unicode_removed).unwrap();
+        assert!(unicode_entry.frontier[0].tags.is_empty());
+    }
+
+    #[test]
+    fn spec_tag_ids_cannot_be_hijacked_as_ordinary_tags_and_archive_uses_spec_id() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+
+        // Stray random tag ID named "archived" (NOT TAG_ARCHIVED_ID).
+        let stray_archived = Id::new([0x03; 16]).unwrap();
+        let mut seed = Fragment::empty();
+        let stray_name: schema::TextHandle = seed.put("archived".to_owned());
+        seed += entity! { ExclusiveId::force_ref(&stray_archived) @ metadata::name: stray_name };
+        let stray_rev = stage_revision(
+            storage,
+            &mut seed,
+            None,
+            "stray archived".to_owned(),
+            "body".to_owned(),
+            BTreeSet::from([stray_archived]),
+        )
+        .unwrap();
+        storage.publish(seed).unwrap();
+
+        // Archiving must attach canonical TAG_ARCHIVED_ID (not treat stray_archived as archived).
+        let archived_rev = mutate_tags(storage, format!("{stray_rev:x}"), "archived", true)
+            .unwrap()
+            .expect("archive must attach TAG_ARCHIVED_ID");
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let entry = knowledge_model::entry(&view.facts, &view.latest, archived_rev).unwrap();
+        assert!(entry.frontier[0].tags.contains(&schema::TAG_ARCHIVED_ID));
+        assert_eq!(
+            mutate_tags(storage, format!("{archived_rev:x}"), "archived", true).unwrap(),
+            None
+        );
+
+        // Restoring removes BOTH TAG_ARCHIVED_ID and the stray "archived" tag.
+        let restored_rev = mutate_tags(storage, format!("{archived_rev:x}"), "archived", false)
+            .unwrap()
+            .expect("restore strips TAG_ARCHIVED_ID and stray archived");
+        let view = storage.view(|v| Ok(v.clone())).unwrap();
+        let entry = knowledge_model::entry(&view.facts, &view.latest, restored_rev).unwrap();
+        assert!(entry.frontier[0].tags.is_empty());
+
+        // Nasty spec-aliasing control: TAG_ARCHIVED_ID is named "design" (sole matching candidate).
+        // Adding "design" to a fresh entry must NOT archive it; removing "design" from an archived
+        // entry must NOT remove TAG_ARCHIVED_ID; restoring "archived" must still remove TAG_ARCHIVED_ID.
+        let fixture2 = Fixture::new();
+        let storage2 = fixture2.storage();
+        let mut seed2 = Fragment::empty();
+        let aliased: schema::TextHandle = seed2.put("design".to_owned());
+        seed2 +=
+            entity! { ExclusiveId::force_ref(&schema::TAG_ARCHIVED_ID) @ metadata::name: aliased };
+        let archived_aliased = stage_revision(
+            storage2,
+            &mut seed2,
+            None,
+            "archived aliased".to_owned(),
+            "body".to_owned(),
+            BTreeSet::from([schema::TAG_ARCHIVED_ID]),
+        )
+        .unwrap();
+        storage2.publish(seed2).unwrap();
+
+        // Removing ordinary tag "design" must refuse (unknown ordinary tag), never unarchiving!
+        let rm_err = mutate_tags(storage2, format!("{archived_aliased:x}"), "design", false)
+            .unwrap_err()
+            .to_string();
+        assert!(rm_err.contains("unknown tag 'design'"), "got: {rm_err}");
+
+        // Creating / adding "design" must mint an ordinary tag ID, never reusing TAG_ARCHIVED_ID.
+        let fresh_design = cmd_create(
+            storage2,
+            "fresh design".to_owned(),
+            "body".to_owned(),
+            vec!["design".to_owned()],
+            false,
+        )
+        .unwrap();
+        let view2 = storage2.view(|v| Ok(v.clone())).unwrap();
+        let fresh_entry =
+            knowledge_model::entry(&view2.facts, &view2.latest, fresh_design).unwrap();
+        assert_eq!(fresh_entry.frontier[0].tags.len(), 1);
+        assert!(!fresh_entry.frontier[0]
+            .tags
+            .contains(&schema::TAG_ARCHIVED_ID));
+        assert_ne!(
+            cmd_tag_mint(storage2, "design".to_owned()).unwrap(),
+            schema::TAG_ARCHIVED_ID
+        );
+
+        // Even after ordinary "design" exists, removing "design" from archived_aliased must be a no-op
+        // (leaving TAG_ARCHIVED_ID intact).
+        assert_eq!(
+            mutate_tags(storage2, format!("{archived_aliased:x}"), "design", false).unwrap(),
+            None
+        );
+
+        // Restoring "archived" still removes TAG_ARCHIVED_ID even though it was named "design",
+        // and does NOT remove another built-in spec ID (e.g. hypothesis) that happens to be named "archived".
+        let hypothesis_spec = schema::TAG_SPECS
+            .iter()
+            .find_map(|(id, label)| (*label == "hypothesis").then_some(*id))
+            .unwrap();
+        let mut extra_spec = Fragment::empty();
+        let hyp_as_arch: schema::TextHandle = extra_spec.put("archived".to_owned());
+        extra_spec +=
+            entity! { ExclusiveId::force_ref(&hypothesis_spec) @ metadata::name: hyp_as_arch };
+        let with_hyp_and_arch = stage_revision(
+            storage2,
+            &mut extra_spec,
+            None,
+            "both specs".to_owned(),
+            "body".to_owned(),
+            BTreeSet::from([schema::TAG_ARCHIVED_ID, hypothesis_spec]),
+        )
+        .unwrap();
+        storage2.publish(extra_spec).unwrap();
+        let restored_both = mutate_tags(
+            storage2,
+            format!("{with_hyp_and_arch:x}"),
+            "archived",
+            false,
+        )
+        .unwrap()
+        .expect("restore removes TAG_ARCHIVED_ID while keeping foreign spec ID");
+        let view2 = storage2.view(|v| Ok(v.clone())).unwrap();
+        let entry_both =
+            knowledge_model::entry(&view2.facts, &view2.latest, restored_both).unwrap();
+        assert_eq!(
+            entry_both.frontier[0].tags,
+            BTreeSet::from([hypothesis_spec])
+        );
+
+        let restored2 = mutate_tags(storage2, format!("{archived_aliased:x}"), "archived", false)
+            .unwrap()
+            .expect("restore must remove TAG_ARCHIVED_ID even if named design");
+        let view2 = storage2.view(|v| Ok(v.clone())).unwrap();
+        let entry2 = knowledge_model::entry(&view2.facts, &view2.latest, restored2).unwrap();
+        assert!(entry2.frontier[0].tags.is_empty());
     }
 }

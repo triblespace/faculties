@@ -415,7 +415,7 @@ fn tag_change(out: &mut Out<'_>, result: Option<Id>, name: &str, add: bool) -> R
         None => out.line(format!(
             "already {} #{}",
             if add { "tagged" } else { "untagged" },
-            name.trim().to_ascii_lowercase()
+            name.trim().to_lowercase()
         )),
     }
 }
@@ -519,7 +519,7 @@ fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
             TagCommand::Mint { name } => out.line(format!(
                 "{:x}  {}",
                 knowledge.mint_tag(&name)?,
-                name.trim().to_ascii_lowercase()
+                name.trim().to_lowercase()
             )),
         },
         Command::Import {
