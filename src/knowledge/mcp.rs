@@ -54,7 +54,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "knowledge_tag_list", description: "List known tags and revision counts.", input_schema: EMPTY },
     Tool { name: "knowledge_tag_mint", description: "Create or find a content-derived named tag and return its ID.", input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"# },
     Tool { name: "knowledge_search", description: "Search current revision titles and bodies by ranked BM25 word tokens (title weighted 1.0, body 0.5), or case-insensitive substring when literal is true, with optional matching-line context. Uses attached BM25/trigram covers when indexed.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"context":{"type":"boolean","default":false},"all":{"type":"boolean","default":false},"literal":{"type":"boolean","default":false}},"required":["query"],"additionalProperties":false}"# },
-    Tool { name: "knowledge_similar", description: "Rank current revisions by meaning in the one WeMM space. Requires the wemm build and the resident `faculties maintain`, which embeds the query (this process loads no model and waits at most 30 s for it). It derives the rows in the background; a partial index says so.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"# },
+    Tool { name: "knowledge_similar", description: "Rank current revisions by meaning in the one WeMM space. Requires the wemm build and the resident `faculties maintain`, which embeds the query (this process loads no model and waits at most 30 s for it). It derives the rows in the background; a partial index says so. Reports truncation when capped; limit=0 returns all scored revisions.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":0,"default":10,"description":"Maximum revisions to return; 0 means unlimited."}},"required":["query"],"additionalProperties":false}"# },
     Tool { name: "knowledge_check", description: "Report live-frontier link integrity without requesting optional whole-corpus Typst compilation.", input_schema: EMPTY },
     Tool { name: "knowledge_lint", description: "Report markup/reference normalization; fix publishes successors, check returns an error if changes are needed. Exact revision citations remain pinned.", input_schema: r#"{"type":"object","properties":{"fix":{"type":"boolean","default":false},"check":{"type":"boolean","default":false}},"additionalProperties":false}"# },
     Tool { name: "knowledge_fix_truncated", description: "Resolve literal scheme:prefix lines and report expansions/errors. Does not read a local file or stdin and does not edit stored content.", input_schema: r#"{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}"# },
@@ -162,10 +162,15 @@ struct Search {
     #[serde(default)]
     literal: bool,
 }
+fn default_similar_limit() -> usize {
+    super::operations::DEFAULT_SIMILAR_LIMIT
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
     query: String,
+    #[serde(default = "default_similar_limit")]
+    limit: usize,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,7 +337,7 @@ impl Faculty for Knowledge {
             }
             "knowledge_similar" => {
                 let args: Query = decode_arguments(arguments)?;
-                super::operations::noted_text(knowledge.similar(&args.query)?, out)
+                super::operations::noted_text(knowledge.similar_limited(&args.query, args.limit)?, out)
             }
             "knowledge_check" => {
                 let _: Empty = decode_arguments(arguments)?;

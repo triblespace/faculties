@@ -3941,6 +3941,181 @@ mod tests {
         fixture.storage.close().unwrap();
     }
 
+    #[test]
+    fn memory_and_knowledge_similar_report_truncation_and_treat_zero_limit_as_unlimited() {
+        if !isolated(
+            "memory_and_knowledge_similar_report_truncation_and_treat_zero_limit_as_unlimited",
+        ) {
+            return;
+        }
+        let fixture = fixture();
+        let _env = fixture.env();
+
+        // Fixture starts with 2 indexed Memory chunks (SOURDOUGH, BICYCLE) and
+        // 1 indexed Knowledge entry (Borrowing). Add a third indexed Memory
+        // chunk carrying BOTH prose AND an image (two WeMM scoring routes to
+        // one chunk -> still counts as 1 ranked memory, even though emit_image
+        // produces a second MCP Part::Image), plus 2 indexed Knowledge entries
+        // and 1 archived Knowledge entry (excluded from the denominator).
+        let span3 = crate::memory::operations::parse_time_range("2026-01-02T08:00:00..2026-01-02T09:00:00").unwrap();
+        // Valid 1x1 RGBA PNG (CRC32-verified).
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        fixture
+            .memory
+            .create_by_with_image(
+                "Third indexed memory about sourdough crust",
+                Some(span3),
+                &[],
+                None,
+                Some(TINY_PNG),
+            )
+            .unwrap();
+        fixture
+            .knowledge
+            .create("Ownership Rules", "Rust ownership and lifetimes", &[], false)
+            .unwrap();
+        fixture
+            .knowledge
+            .create("Alias Hygiene", "Borrowing aliases stay disjoint", &[], false)
+            .unwrap();
+        let archived_id = fixture
+            .knowledge
+            .create("Archived Note", "Archived borrowing note", &[], false)
+            .unwrap();
+        seed_synthetic_wemm_indexes(&fixture.storage, fixture.identity);
+        fixture
+            .knowledge
+            .archive(&format!("{archived_id:x}"))
+            .unwrap();
+
+        // Add one unindexed Memory chunk and one unindexed Knowledge entry so
+        // partial-index notices stay active beside truncation footers.
+        let span4 = crate::memory::operations::parse_time_range("2026-01-03T08:00:00..2026-01-03T09:00:00").unwrap();
+        fixture
+            .memory
+            .create("Pending unindexed memory", Some(span4), &[])
+            .unwrap();
+        fixture
+            .knowledge
+            .create(
+                "Pending Unindexed",
+                "Pending unindexed knowledge body",
+                &[],
+                false,
+            )
+            .unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintainer = {
+            let (storage, stop) = (fixture.storage.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    serve_once(&storage);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+
+        let mem_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                text_of(|out| fixture.memory.similar_limited("baking bread", 1, out))
+            })
+        })
+        .unwrap();
+        let know_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::from_secs(20), || {
+                fixture.knowledge.similar_limited("ownership", 1)
+            })
+        })
+        .unwrap()
+        .value;
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        maintainer.join().unwrap();
+
+        assert!(
+            mem_one.contains(
+                "(showing top 1 of 3 similar memories; pass a larger limit or limit=0 for all)"
+            ),
+            "{mem_one}"
+        );
+        assert!(
+            mem_one.contains("(partial: 1 Memory commit(s) have no WeMM rows yet"),
+            "partial-index note must stay visible beside truncation footer: {mem_one}"
+        );
+
+        assert!(
+            know_one.contains(
+                "(showing top 1 of 3 similar revisions; pass a larger limit or limit=0 for all)"
+            ),
+            "{know_one}"
+        );
+        assert!(
+            know_one.contains("(partial: "),
+            "partial-index note must stay visible beside truncation footer: {know_one}"
+        );
+
+        // Cached queries with exact fit (`limit=3`) and unlimited (`limit=0`):
+        // all 3 hits, no truncation footer, partial note preserved, and the
+        // image-bearing chunk emits its image part while counting as 1 memory.
+        for lim in [3usize, 0usize] {
+            let mut image_parts = 0usize;
+            let mut mem_full = String::new();
+            forbid_in_process_load(|| {
+                resident::with_wait(Duration::ZERO, || {
+                    fixture.memory.similar_limited(
+                        "baking bread",
+                        lim,
+                        &mut crate::out::Out::new(&mut |part| {
+                            match part {
+                                crate::out::Part::Text { text: line } => {
+                                    mem_full.push_str(&line);
+                                    mem_full.push('\n');
+                                }
+                                crate::out::Part::Image { .. } => image_parts += 1,
+                                _ => {}
+                            }
+                            Ok(())
+                        }),
+                    )
+                })
+            })
+            .unwrap();
+            assert!(!mem_full.contains("(showing "), "mem limit={lim}: {mem_full}");
+            assert!(
+                mem_full.contains("(partial: 1 Memory commit(s) have no WeMM rows yet"),
+                "mem limit={lim}: {mem_full}"
+            );
+            assert_eq!(image_parts, 1, "mem limit={lim}: expected 1 image part");
+            let mem_hits = mem_full
+                .lines()
+                .filter(|line| line.starts_with("        "))
+                .count();
+            assert_eq!(mem_hits, 3, "mem limit={lim}: {mem_full}");
+
+            let know_full = forbid_in_process_load(|| {
+                resident::with_wait(Duration::ZERO, || {
+                    fixture.knowledge.similar_limited("ownership", lim)
+                })
+            })
+            .unwrap()
+            .value;
+            assert!(
+                !know_full.contains("(showing "),
+                "know limit={lim}: {know_full}"
+            );
+            assert!(know_full.contains("(partial: "), "know limit={lim}: {know_full}");
+            let know_hits = know_full
+                .lines()
+                .filter(|line| !line.starts_with("(partial:") && !line.trim().is_empty())
+                .count();
+            assert_eq!(know_hits, 3, "know limit={lim}: {know_full}");
+        }
+        fixture.storage.close().unwrap();
+    }
+
     /// `mail similar --text` finds a mail by meaning, sharing no word with
     /// the query, through the resident maintainer and binding nothing: the
     /// stand-in embeds "where is my package" on the axis of the parcel

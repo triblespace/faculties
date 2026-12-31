@@ -321,9 +321,21 @@ impl Knowledge {
     /// (`crate::wemm::resident`): this process binds no model.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, query: &str) -> Result<Noted<String>> {
+        self.similar_limited(query, DEFAULT_SIMILAR_LIMIT)
+    }
+    /// [`Self::similar`] with an explicit row cap (`0` means unlimited).
+    #[cfg(feature = "wemm")]
+    pub fn similar_limited(&self, query: &str, limit: usize) -> Result<Noted<String>> {
         let asked =
             crate::wemm::Asked::text(&self.storage, query, crate::wemm::resident::SIMILAR_WAIT)?;
-        self.read(|storage| cmd_similar(storage, crate::wemm::Scorer::Asked(&asked), query.into()))
+        self.read(|storage| {
+            cmd_similar(
+                storage,
+                crate::wemm::Scorer::Asked(&asked),
+                query.into(),
+                limit,
+            )
+        })
     }
     /// [`Self::similar`] with a model already bound in this process.
     #[cfg(feature = "wemm")]
@@ -332,7 +344,24 @@ impl Knowledge {
         session: &crate::wemm::Session,
         query: &str,
     ) -> Result<Noted<String>> {
-        self.read(|storage| cmd_similar(storage, crate::wemm::Scorer::Bound(session), query.into()))
+        self.similar_with_limited(session, query, DEFAULT_SIMILAR_LIMIT)
+    }
+    /// [`Self::similar_with`] with an explicit row cap (`0` means unlimited).
+    #[cfg(feature = "wemm")]
+    pub fn similar_with_limited(
+        &self,
+        session: &crate::wemm::Session,
+        query: &str,
+        limit: usize,
+    ) -> Result<Noted<String>> {
+        self.read(|storage| {
+            cmd_similar(
+                storage,
+                crate::wemm::Scorer::Bound(session),
+                query.into(),
+                limit,
+            )
+        })
     }
     /// Every current revision's best WeMM cosine to `query`, highest first:
     /// the scores [`Self::similar_with`] prints the top of, for a host that
@@ -348,6 +377,10 @@ impl Knowledge {
     }
     #[cfg(not(feature = "wemm"))]
     pub fn similar(&self, _query: &str) -> Result<Noted<String>> {
+        crate::wemm_unavailable()
+    }
+    #[cfg(not(feature = "wemm"))]
+    pub fn similar_limited(&self, _query: &str, _limit: usize) -> Result<Noted<String>> {
         crate::wemm_unavailable()
     }
     pub fn check(&self, compile: bool, out: &mut Out<'_>) -> Result<()> {
@@ -3251,11 +3284,14 @@ fn similar_scores(
     })
 }
 
+pub const DEFAULT_SIMILAR_LIMIT: usize = 10;
+
 #[cfg(feature = "wemm")]
 fn cmd_similar(
     storage: KnowledgeStorage<'_>,
     scorer: crate::wemm::Scorer<'_>,
     query: String,
+    limit: usize,
 ) -> Result<String> {
     storage.storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
@@ -3270,17 +3306,24 @@ fn cmd_similar(
         let scores = scorer.cosines(pile, source, &content_attributes(), runtime, query)?;
         scores.require_rows("Knowledge")?;
         views_in(pile, source, &[], runtime, storage.notes, |view, _| {
+            let ranked = similar_revisions(view, &scores.cosines);
+            let total = ranked.len();
+            let take = if limit == 0 { total } else { limit.min(total) };
             let mut report = String::new();
-            for (score, revision) in similar_revisions(view, &scores.cosines)
-                .into_iter()
-                .take(10)
-            {
+            for (score, revision) in ranked.into_iter().take(take) {
                 let title = knowledge_model::revision_records(&view.facts, revision)
                     .first()
                     .map(|row| revision_title(&view.reader, row))
                     .transpose()?
                     .unwrap_or_default();
                 writeln!(report, "{score:6.3}  {revision:x}  {title}").unwrap();
+            }
+            if limit > 0 && total > limit {
+                writeln!(
+                    report,
+                    "(showing top {take} of {total} similar revisions; pass a larger limit or limit=0 for all)"
+                )
+                .unwrap();
             }
             if let Some(note) = scores.partial_note("Knowledge") {
                 writeln!(report, "{note}").unwrap();

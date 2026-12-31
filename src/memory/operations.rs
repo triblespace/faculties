@@ -214,10 +214,19 @@ impl Memory {
         self.with_operation(|storage| provenance(storage, id, out))
     }
     pub fn search(&self, query: &str, out: &mut Out<'_>) -> Result<()> {
-        self.search_with(query, false, out)
+        self.search_limited(query, false, DEFAULT_SEARCH_LIMIT, out)
     }
     pub fn search_with(&self, query: &str, literal: bool, out: &mut Out<'_>) -> Result<()> {
-        self.with_operation(|storage| search(storage, query, literal, out))
+        self.search_limited(query, literal, DEFAULT_SEARCH_LIMIT, out)
+    }
+    pub fn search_limited(
+        &self,
+        query: &str,
+        literal: bool,
+        limit: usize,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
+        self.with_operation(|storage| search(storage, query, literal, limit, out))
     }
     pub fn search_hits(&self, query: &str) -> Result<crate::search::SourceRead<SearchHit>> {
         self.with_operation(|storage| search_hits(storage, query))
@@ -233,13 +242,24 @@ impl Memory {
     /// (`crate::wemm::resident`): this process binds no model.
     #[cfg(feature = "wemm")]
     pub fn similar(&self, query: &str, out: &mut Out<'_>) -> Result<()> {
+        self.similar_limited(query, DEFAULT_SIMILAR_LIMIT, out)
+    }
+    /// [`Self::similar`] with an explicit row cap (`0` means unlimited).
+    #[cfg(feature = "wemm")]
+    pub fn similar_limited(&self, query: &str, limit: usize, out: &mut Out<'_>) -> Result<()> {
         if query.is_empty() {
             bail!("memory similar requires a query");
         }
         let asked =
             crate::wemm::Asked::text(&self.storage, query, crate::wemm::resident::SIMILAR_WAIT)?;
         self.with_operation(|storage| {
-            similar(storage, crate::wemm::Scorer::Asked(&asked), query, out)
+            similar(
+                storage,
+                crate::wemm::Scorer::Asked(&asked),
+                query,
+                limit,
+                out,
+            )
         })
     }
     /// [`Self::similar`] with a model already bound in this process.
@@ -250,12 +270,33 @@ impl Memory {
         query: &str,
         out: &mut Out<'_>,
     ) -> Result<()> {
+        self.similar_with_limited(session, query, DEFAULT_SIMILAR_LIMIT, out)
+    }
+    /// [`Self::similar_with`] with an explicit row cap (`0` means unlimited).
+    #[cfg(feature = "wemm")]
+    pub fn similar_with_limited(
+        &self,
+        session: &crate::wemm::Session,
+        query: &str,
+        limit: usize,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
         self.with_operation(|storage| {
-            similar(storage, crate::wemm::Scorer::Bound(session), query, out)
+            similar(
+                storage,
+                crate::wemm::Scorer::Bound(session),
+                query,
+                limit,
+                out,
+            )
         })
     }
     #[cfg(not(feature = "wemm"))]
     pub fn similar(&self, _query: &str, _out: &mut Out<'_>) -> Result<()> {
+        crate::wemm_unavailable()
+    }
+    #[cfg(not(feature = "wemm"))]
+    pub fn similar_limited(&self, _query: &str, _limit: usize, _out: &mut Out<'_>) -> Result<()> {
         crate::wemm_unavailable()
     }
     /// Derive the WeMM rows the journal's prose and images are missing, with
@@ -1213,7 +1254,16 @@ fn scored_hits(
     Ok(hits)
 }
 
-fn search(storage: MemoryStorage<'_>, query: &str, literal: bool, out: &mut Out<'_>) -> Result<()> {
+pub const DEFAULT_SEARCH_LIMIT: usize = 10;
+pub const DEFAULT_SIMILAR_LIMIT: usize = 10;
+
+fn search(
+    storage: MemoryStorage<'_>,
+    query: &str,
+    literal: bool,
+    limit: usize,
+    out: &mut Out<'_>,
+) -> Result<()> {
     if query.is_empty() {
         bail!("memory search requires a query");
     }
@@ -1230,10 +1280,12 @@ fn search(storage: MemoryStorage<'_>, query: &str, literal: bool, out: &mut Out<
             trigram.as_ref(),
             query,
         )?;
-        if chunks.is_empty() {
+        let total = chunks.len();
+        if total == 0 {
             return out.line("no matches.");
         }
-        for chunk in chunks.into_iter().take(10) {
+        let take = if limit == 0 { total } else { limit.min(total) };
+        for chunk in chunks.into_iter().take(take) {
             let handle = chunk_summary_handle(&loaded.memory.facts, chunk)
                 .context("a matched Memory chunk has no summary")?;
             let text: View<str> = loaded
@@ -1244,14 +1296,26 @@ fn search(storage: MemoryStorage<'_>, query: &str, literal: bool, out: &mut Out<
             let first = text.as_ref().lines().next().unwrap_or("");
             out.line(format!("{chunk:x}  {first}"))?;
         }
+        if limit > 0 && total > limit {
+            out.line(format!(
+                "(showing {take} of {total} matching memories; pass a larger limit or limit=0 for all)"
+            ))?;
+        }
         return Ok(());
     }
     let hits = scored_hits(&loaded, source, query)?;
-    if hits.is_empty() {
+    let total = hits.len();
+    if total == 0 {
         return out.line("no matches.");
     }
-    for hit in hits.into_iter().take(10) {
+    let take = if limit == 0 { total } else { limit.min(total) };
+    for hit in hits.into_iter().take(take) {
         out.line(format!("{:6.2}  {}  {}", hit.score, hit.chunk, hit.summary))?;
+    }
+    if limit > 0 && total > limit {
+        out.line(format!(
+            "(showing top {take} of {total} matching memories; pass a larger limit or limit=0 for all)"
+        ))?;
     }
     Ok(())
 }
@@ -1357,6 +1421,7 @@ fn similar(
     storage: MemoryStorage<'_>,
     scorer: crate::wemm::Scorer<'_>,
     query: &str,
+    limit: usize,
     out: &mut Out<'_>,
 ) -> Result<()> {
     if query.is_empty() {
@@ -1374,20 +1439,27 @@ fn similar(
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let partial = scores.partial_note("Memory");
-    if ranked.is_empty() {
+    let total = ranked.len();
+    if total == 0 {
         out.line("no matches.".to_owned())?;
         if let Some(note) = partial {
             out.line(note)?;
         }
         return Ok(());
     }
-    for (cos, chunk) in ranked.into_iter().take(10) {
+    let take = if limit == 0 { total } else { limit.min(total) };
+    for (cos, chunk) in ranked.into_iter().take(take) {
         let span = chunk_span_str(space, chunk);
         let summary = chunk_oneline(&loaded.memory.reader, space, chunk);
         out.line(format!("{cos:6.3}  {chunk:x}  {span}\n        {summary}"))?;
         if let Some(handle) = chunk_image_handle(space, chunk) {
             emit_image(&loaded.memory.reader, handle, out)?;
         }
+    }
+    if limit > 0 && total > limit {
+        out.line(format!(
+            "(showing top {take} of {total} similar memories; pass a larger limit or limit=0 for all)"
+        ))?;
     }
     if let Some(note) = partial {
         out.line(note)?;

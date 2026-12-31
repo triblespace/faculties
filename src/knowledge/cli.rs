@@ -184,6 +184,9 @@ enum Command {
     /// loads no model and waits at most 30 s for it, then fails naming it).
     Similar {
         query: String,
+        /// Maximum revisions to show (`0` means unlimited).
+        #[arg(long, default_value_t = super::operations::DEFAULT_SIMILAR_LIMIT)]
+        limit: usize,
     },
     Batch {
         #[command(subcommand)]
@@ -550,8 +553,8 @@ fn execute(cli: Cli, out: &mut Out<'_>) -> Result<()> {
                 "Indexed Knowledge: {tw} title word, {bw} body word, {tt} title trigram, {bt} body trigram document(s)."
             ))
         }
-        Command::Similar { query } => {
-            super::operations::noted_text(knowledge.similar(&query)?, out)
+        Command::Similar { query, limit } => {
+            super::operations::noted_text(knowledge.similar_limited(&query, limit)?, out)
         }
         Command::Batch {
             action: BatchAction::Export { dir },

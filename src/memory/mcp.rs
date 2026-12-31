@@ -85,13 +85,13 @@ static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "memory_search",
-        description: "Ranked BM25 word retrieval (or case-insensitive substring when literal is true) over one frozen maintained Memory view. Uses attached BM25/trigram covers when indexed.",
-        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."},"literal":{"type":"boolean","default":false,"description":"Match query as a case-insensitive substring instead of BM25 word tokens."}},"required":["query"],"additionalProperties":false}"#,
+        description: "Ranked BM25 word retrieval (or case-insensitive substring when literal is true) over one frozen maintained Memory view. Uses attached BM25/trigram covers when indexed. Reports truncation when capped; limit=0 returns all matches.",
+        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."},"literal":{"type":"boolean","default":false,"description":"Match query as a case-insensitive substring instead of BM25 word tokens."},"limit":{"type":"integer","minimum":0,"default":10,"description":"Maximum matches to return; 0 means unlimited."}},"required":["query"],"additionalProperties":false}"#,
     },
     Tool {
         name: "memory_similar",
-        description: "Rank memory chunks, prose and images alike, by meaning in the one WeMM space. Requires the wemm build and the resident `faculties maintain`, which embeds the query (this process loads no model and waits at most 30 s for it). It derives the rows in the background; a partial index says so.",
-        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."}},"required":["query"],"additionalProperties":false}"#,
+        description: "Rank memory chunks, prose and images alike, by meaning in the one WeMM space. Requires the wemm build and the resident `faculties maintain`, which embeds the query (this process loads no model and waits at most 30 s for it). It derives the rows in the background; a partial index says so. Reports truncation when capped; limit=0 removes the result-count cap (MCP response-size limits still apply, including attached images).",
+        input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"description":"Literal query; @ has no host-file meaning."},"limit":{"type":"integer","minimum":0,"default":10,"description":"Maximum matches to return; 0 means no result-count cap."}},"required":["query"],"additionalProperties":false}"#,
     },
     Tool {
         name: "memory_context",
@@ -164,7 +164,10 @@ macro_rules! arguments {
 }
 arguments!(Selector { selector: String });
 arguments!(Id { id: String });
-arguments!(Query { query: String });
+arguments!(Query {
+    query: String,
+    limit: Option<usize>
+});
 arguments!(Create {
     summary: String,
     range: Option<String>,
@@ -186,7 +189,8 @@ arguments!(Correct { id: String, text: Option<String>, withdraw: Option<bool>, r
 arguments!(ContextArgs { budget_chars: Option<usize>, chunk_overhead: Option<usize>, about: Option<String>, filter: Option<String>, remove: Option<String>, sim_threshold: Option<f32>, tags: Option<Vec<String>>, without_tags: Option<Vec<String>> });
 arguments!(SearchQuery {
     query: String,
-    literal: Option<bool>
+    literal: Option<bool>,
+    limit: Option<usize>
 });
 arguments!(Tag { tag: Option<String> });
 arguments!(Grain { grain: String });
@@ -323,11 +327,20 @@ impl Faculty for Memory {
             }
             "memory_search" => {
                 let args: SearchQuery = decode_arguments(arguments)?;
-                memory.search_with(&args.query, args.literal.unwrap_or(false), out)
+                memory.search_limited(
+                    &args.query,
+                    args.literal.unwrap_or(false),
+                    args.limit.unwrap_or(super::operations::DEFAULT_SEARCH_LIMIT),
+                    out,
+                )
             }
             "memory_similar" => {
                 let args: Query = decode_arguments(arguments)?;
-                memory.similar(&args.query, out)
+                memory.similar_limited(
+                    &args.query,
+                    args.limit.unwrap_or(super::operations::DEFAULT_SIMILAR_LIMIT),
+                    out,
+                )
             }
             "memory_context" => {
                 let args: ContextArgs = decode_arguments(arguments)?;

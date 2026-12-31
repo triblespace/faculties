@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
              memory cover status [--session KEY]  — one line: complete=<true|false> loaded=<i>/<K> chars=<X>/<Y>; exit 0 when complete, 1 when not (hook-friendly)\n  \
              memory cover reset [--session KEY]   — rewind the cursor to 0 (does NOT regenerate the stored cover)\n  \
              memory density [<grain>]        — inspect where the stored hierarchy is bushy, balanced, or coarse (a journal diagnostic; it does not drive recollection)\n  \
-             memory search <query>           — exact lexical (BM25) search rebuilt from the frozen Memory view\n  \
-             memory similar <query>           — semantic search: chunks, prose and images alike, ranked by MEANING in the one WeMM space (the rows are derived in the background by `faculties maintain`; a partial index says so). The query is embedded by that resident maintainer (this process loads no model and waits at most 30 s for it, then fails naming it) [needs the wemm build on a GB10 and WEMM_ROOT naming the complete root in the models collection]\n  \
+             memory search [--literal] [--limit N] <query> — exact lexical (BM25 or substring with --literal) search over the frozen Memory view (default 10; 0 = unlimited)\n  \
+             memory similar [--limit N] <query> — semantic search: chunks, prose and images alike, ranked by MEANING in the one WeMM space (default 10; 0 = unlimited; rows derived by `faculties maintain`; a partial index says so). The query is embedded by that resident maintainer (this process loads no model and waits at most 30 s for it, then fails naming it) [needs the wemm build on a GB10 and WEMM_ROOT naming the complete root in the models collection]\n  \
              memory tag [<tag>]               — list the tags in use with their counts, or the memories carrying <tag> in time order (tag with `create --tag <tag>`)\n  \
              memory migrate-lens-tags [--dry-run] — one-off: give every memory written with the retired `--lens <theme>` the tag of the same name (append-only)\n  \
              memory list [<grain>]            — show chunk time-ranges only: containment outline, or one zoom layer (no content)\n  \
@@ -226,16 +226,14 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
         "consolidate" => cmd_consolidate(&memory, args, out),
         "replay" => cmd_replay(&memory, args, out),
         "search" => {
-            let mut literal = false;
-            let mut rest = Vec::new();
-            for arg in args {
-                if arg == "--literal" {
-                    literal = true;
-                } else {
-                    rest.push(arg.clone());
-                }
-            }
-            memory.search_with(&literal_or_input(&rest, "query")?, literal, out)
+            let (literal, limit, rest) = parse_search_args(
+                args,
+                literal_from.map(|idx| idx.saturating_sub(1)),
+                true,
+                super::operations::DEFAULT_SEARCH_LIMIT,
+                "usage: memory search [--literal] [--limit N] <query>",
+            )?;
+            memory.search_limited(&literal_or_input(&rest, "query")?, literal, limit, out)
         }
         "index" => {
             if !args.is_empty() {
@@ -246,7 +244,16 @@ fn execute_in(storage: &crate::storage::Storage, cli: Cli, out: &mut Out<'_>) ->
                 "Indexed Memory: {word_docs} word document(s), {trigram_docs} trigram document(s)."
             ))
         }
-        "similar" => memory.similar(&literal_or_input(args, "query")?, out),
+        "similar" => {
+            let (_, limit, rest) = parse_search_args(
+                args,
+                literal_from.map(|idx| idx.saturating_sub(1)),
+                false,
+                super::operations::DEFAULT_SIMILAR_LIMIT,
+                "usage: memory similar [--limit N] <query>",
+            )?;
+            memory.similar_limited(&literal_or_input(&rest, "query")?, limit, out)
+        }
         "context" => emit_context(memory.context(&context_options(args)?)?, out),
         "cover" => return super::cli_cover::execute(&memory, storage, args, literal_from, out),
         "tag" => memory.tag(args.first().map(String::as_str), out),
@@ -940,4 +947,57 @@ mod workspace_tests {
         assert!(execute(cli, &mut Out::new(&mut |_| Ok(()))).is_err());
     }
 
+}
+
+fn parse_search_args(
+    args: &[String],
+    literal_from: Option<usize>,
+    allow_literal: bool,
+    default_limit: usize,
+    usage: &str,
+) -> Result<(bool, usize, Vec<String>)> {
+    let mut literal = false;
+    let mut limit = default_limit;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    let mut passthrough = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if passthrough || literal_from.is_some_and(|start| i >= start) {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            i += 1;
+            continue;
+        }
+        if allow_literal && arg == "--literal" {
+            literal = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--limit" {
+            i += 1;
+            let raw = args
+                .get(i)
+                .ok_or_else(|| anyhow::anyhow!("--limit requires a non-negative integer\n{usage}"))?;
+            limit = raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid --limit value {raw:?}\n{usage}"))?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--limit=") {
+            limit = raw
+                .parse::<usize>()
+                .with_context(|| format!("invalid --limit value {raw:?}\n{usage}"))?;
+            i += 1;
+            continue;
+        }
+        rest.push(arg.clone());
+        i += 1;
+    }
+    Ok((literal, limit, rest))
 }

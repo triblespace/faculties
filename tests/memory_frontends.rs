@@ -928,3 +928,186 @@ fn image_by_file_id_and_by_path_store_what_the_byte_api_stores() {
         context
     );
 }
+
+
+#[test]
+fn memory_search_reports_truncation_and_treats_zero_limit_as_unlimited() {
+    let fixture = Fixture::new();
+    for i in 0..12 {
+        let range = format!("2026-09-04T{i:02}:00:00..2026-09-04T{i:02}:05:00");
+        fixture.call(
+            "memory_create",
+            json!({"range": range, "summary": format!("lantern marker entry {i:02}")}),
+        );
+    }
+    // Also add one chunk whose text looks like a CLI flag (`--limit`) to verify `--` passthrough.
+    fixture.call(
+        "memory_create",
+        json!({"range": "2026-09-04T20:00:00..2026-09-04T20:05:00", "summary": "literal --limit flag text"}),
+    );
+
+    // Default limit (10) truncates 12 matches in both BM25 and literal modes,
+    // and CLI + MCP agree byte-for-byte.
+    let bm25_default_cli = fixture.cli(&["search", "lantern"]);
+    let bm25_default_mcp = fixture.call("memory_search", json!({"query": "lantern"}));
+    assert_eq!(bm25_default_cli, bm25_default_mcp);
+    let bm25_default = text(&bm25_default_mcp);
+    assert!(
+        bm25_default.contains(
+            "(showing top 10 of 12 matching memories; pass a larger limit or limit=0 for all)"
+        ),
+        "{bm25_default}"
+    );
+    assert_eq!(
+        bm25_default
+            .lines()
+            .filter(|line| line.contains("lantern marker entry"))
+            .count(),
+        10,
+        "{bm25_default}"
+    );
+
+    let lit_default_cli = fixture.cli(&["search", "--literal", "lantern"]);
+    let lit_default_mcp = fixture.call(
+        "memory_search",
+        json!({"query": "lantern", "literal": true}),
+    );
+    assert_eq!(lit_default_cli, lit_default_mcp);
+    let lit_default = text(&lit_default_mcp);
+    assert!(
+        lit_default.contains(
+            "(showing 10 of 12 matching memories; pass a larger limit or limit=0 for all)"
+        ),
+        "{lit_default}"
+    );
+    assert_eq!(
+        lit_default
+            .lines()
+            .filter(|line| line.contains("lantern marker entry"))
+            .count(),
+        10,
+        "{lit_default}"
+    );
+
+    // Explicit smaller cap (`--limit=3` and `--limit 3`).
+    let bm25_three_cli = fixture.cli(&["search", "--limit=3", "lantern"]);
+    let bm25_three_mcp = fixture.call("memory_search", json!({"query": "lantern", "limit": 3}));
+    assert_eq!(bm25_three_cli, bm25_three_mcp);
+    assert!(
+        text(&bm25_three_mcp).contains(
+            "(showing top 3 of 12 matching memories; pass a larger limit or limit=0 for all)"
+        )
+    );
+
+    let lit_three_cli = fixture.cli(&["search", "--literal", "--limit", "3", "lantern"]);
+    let lit_three_mcp = fixture.call(
+        "memory_search",
+        json!({"query": "lantern", "literal": true, "limit": 3}),
+    );
+    assert_eq!(lit_three_cli, lit_three_mcp);
+    assert!(
+        text(&lit_three_mcp).contains(
+            "(showing 3 of 12 matching memories; pass a larger limit or limit=0 for all)"
+        )
+    );
+
+    // Exact fit (`limit: 12`) and unlimited (`limit: 0`): all 12 rows, NO truncation footer.
+    for lim in [12usize, 0usize] {
+        let lim_s = lim.to_string();
+        for literal in [false, true] {
+            let cli = if literal {
+                fixture.cli(&["search", "--literal", "--limit", &lim_s, "lantern"])
+            } else {
+                fixture.cli(&["search", "--limit", &lim_s, "lantern"])
+            };
+            let mcp = fixture.call(
+                "memory_search",
+                json!({"query": "lantern", "literal": literal, "limit": lim}),
+            );
+            assert_eq!(cli, mcp, "literal={literal} limit={lim}");
+            let rendered = text(&mcp);
+            assert!(!rendered.contains("(showing "), "literal={literal} limit={lim}: {rendered}");
+            assert_eq!(
+                rendered
+                    .lines()
+                    .filter(|line| line.contains("lantern marker entry"))
+                    .count(),
+                12,
+                "literal={literal} limit={lim}: {rendered}"
+            );
+        }
+    }
+
+    // Zero matches with limit=0 prints plain "no matches." with no footer.
+    let none = text(&fixture.call(
+        "memory_search",
+        json!({"query": "unmatched-needle-xyz", "literal": true, "limit": 0}),
+    ));
+    assert_eq!(none, "no matches.\n");
+
+    // `--` stops option parsing so a literal query matching `--limit` works on CLI.
+    let dash = text(&fixture.cli(&["search", "--literal", "--", "--limit"]));
+    assert!(dash.contains("literal --limit flag text"), "{dash}");
+}
+
+
+#[test]
+fn memory_search_counts_two_spans_with_identical_summary_as_two_matches() {
+    let fixture = Fixture::new();
+    let shared = "identical twilight summary text";
+    fixture.call(
+        "memory_create",
+        json!({"range": "2026-09-05T08:00:00..2026-09-05T08:05:00", "summary": shared}),
+    );
+    fixture.call(
+        "memory_create",
+        json!({"range": "2026-09-05T09:00:00..2026-09-05T09:05:00", "summary": shared}),
+    );
+    // Index so both `literal_chunks` (trigram) and `score_attached_word` (BM25)
+    // run through their attached covers over the single shared summary handle.
+    fixture.cli(&["index"]);
+
+    let bm25_one = text(&fixture.call(
+        "memory_search",
+        json!({"query": "twilight", "limit": 1}),
+    ));
+    assert!(
+        bm25_one.contains(
+            "(showing top 1 of 2 matching memories; pass a larger limit or limit=0 for all)"
+        ),
+        "{bm25_one}"
+    );
+    let lit_one = text(&fixture.call(
+        "memory_search",
+        json!({"query": "twilight", "literal": true, "limit": 1}),
+    ));
+    assert!(
+        lit_one.contains(
+            "(showing 1 of 2 matching memories; pass a larger limit or limit=0 for all)"
+        ),
+        "{lit_one}"
+    );
+
+    for lim in [2usize, 0usize] {
+        let bm25_all = text(&fixture.call(
+            "memory_search",
+            json!({"query": "twilight", "limit": lim}),
+        ));
+        assert!(!bm25_all.contains("(showing "), "bm25 limit={lim}: {bm25_all}");
+        assert_eq!(
+            bm25_all.lines().filter(|l| l.contains(shared)).count(),
+            2,
+            "bm25 limit={lim}: {bm25_all}"
+        );
+        let lit_all = text(&fixture.call(
+            "memory_search",
+            json!({"query": "twilight", "literal": true, "limit": lim}),
+        ));
+        assert!(!lit_all.contains("(showing "), "lit limit={lim}: {lit_all}");
+        assert_eq!(
+            lit_all.lines().filter(|l| l.contains(shared)).count(),
+            2,
+            "lit limit={lim}: {lit_all}"
+        );
+    }
+}
