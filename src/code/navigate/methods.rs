@@ -1,4 +1,4 @@
-//! Syntactic Rust method-call resolution via ten weakly-acyclic positive
+//! Syntactic Rust method-call resolution via fourteen weakly-acyclic positive
 //! Avalanche rules (`triblespace::core::reactive`) over already-parsed
 //! `syn::File` ASTs (`RESOLVER_RUST_NAV_V2`).
 //!
@@ -34,11 +34,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
+use syn::punctuated::Punctuated;
+use syn::token::Plus;
 use syn::visit::{self, Visit};
 use syn::{
     Expr, ExprCall, ExprField, ExprIf, ExprLet, ExprMethodCall, ExprPath, ExprStruct, ExprTry,
-    Fields, FnArg, GenericArgument, ImplItem, ItemFn, ItemImpl, ItemMod, ItemStruct, ItemType,
-    Local, Pat, PathArguments, ReturnType, Stmt, Type,
+    Fields, FnArg, GenericArgument, GenericParam, Generics, ImplItem, ItemFn, ItemImpl, ItemMod,
+    ItemStruct, ItemTrait, ItemType, Local, Pat, PathArguments, ReturnType, Stmt, TraitBound,
+    TraitBoundModifier, Type, TypeParamBound, WherePredicate,
 };
 use triblespace::core::id::{ufoid, Id};
 use triblespace::core::reactive::analysis::{analyze, TerminationVerdict};
@@ -241,7 +244,10 @@ impl TypeRef {
                 let prefix = if *borrowed { "@&Tuple" } else { "@Tuple" };
                 let parts: Vec<String> = elems
                     .iter()
-                    .map(|e| e.as_ref().map_or_else(|| "_".to_owned(), TypeRef::canonical_key))
+                    .map(|e| {
+                        e.as_ref()
+                            .map_or_else(|| "_".to_owned(), TypeRef::canonical_key)
+                    })
                     .collect();
                 format!("{prefix}<{}>", parts.join(","))
             }
@@ -328,68 +334,488 @@ fn last_segment_ident(path: &syn::Path) -> Option<String> {
     path.segments.last().map(|s| s.ident.to_string())
 }
 
-/// Resolve a `syn::Type` strictly within `(file, module)` via [`Resolver`],
-/// returning both the canonical [`TypeRef`] and every AST file + [`Dep`] it
-/// relied on.
+/// Canonical identity of a non-parameterized trait path in `(file, module)`.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum TraitIdentity {
+    /// Resolved by [`Resolver`] to an in-revision `trait` item (`"{file}::{module}::{name}"`).
+    InRevision(String),
+    /// External / std / unresolved trait path, keyed by exact leading-colon +
+    /// segment idents so `alt::Layout` never conflates with bare `Layout`.
+    External {
+        leading_colon: bool,
+        segments: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum BoundOutcome {
+    Resolved(TypeRef, Prov),
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TypeScope {
+    /// Enclosing concrete `Self` type key (struct or concrete `impl`).
+    self_ty: Option<(String, Prov)>,
+    /// Canonical trait identity of an enclosing positive, non-parameterized trait `impl`.
+    impl_trait: Option<(TraitIdentity, Prov)>,
+    /// Non-GAT `ImplItem::Type` declarations resolved in the enclosing trait `impl`.
+    impl_assoc: HashMap<String, (TypeRef, Prov)>,
+    /// In-scope generic type parameter names (always shadow module-level types).
+    type_params: HashSet<String>,
+    /// Block-local type/trait/module/`use` names that shadow outer module-level paths.
+    local_type_shadows: HashSet<String>,
+    /// Qualified associated-type equality bounds keyed by `(param_or_self, trait_id, assoc)`.
+    assoc_by_trait: HashMap<(String, TraitIdentity, String), BoundOutcome>,
+    /// Unqualified associated-type equality bounds keyed by `(param_or_self, assoc)`.
+    assoc_unqualified: HashMap<(String, String), BoundOutcome>,
+}
+
+fn resolve_trait_identity(
+    segments: &[String],
+    leading_colon: bool,
+    file: &str,
+    module: &[String],
+    local_type_shadows: &HashSet<String>,
+    resolver: &mut Resolver<'_>,
+) -> Option<(TraitIdentity, Prov)> {
+    if segments.is_empty() {
+        return None;
+    }
+    if !leading_colon && local_type_shadows.contains(&segments[0]) {
+        return None;
+    }
+    let (target_opt, deps) =
+        resolver.resolve_segments_target_scoped(file, module, segments, leading_colon, Role::Bound);
+    let prov = Prov {
+        units: BTreeSet::new(),
+        deps,
+    };
+    match target_opt {
+        Some(target) if target.kind == "trait" => {
+            Some((TraitIdentity::InRevision(canonical_key(&target)), prov))
+        }
+        Some(_) => None,
+        None => Some((
+            TraitIdentity::External {
+                leading_colon,
+                segments: segments.to_vec(),
+            },
+            prov,
+        )),
+    }
+}
+
+fn peel_bare_type_ident(mut ty: &Type) -> Option<String> {
+    loop {
+        match ty {
+            Type::Group(g) => ty = &g.elem,
+            Type::Paren(p) => ty = &p.elem,
+            Type::Path(tp) => {
+                if tp.qself.is_some()
+                    || tp.path.leading_colon.is_some()
+                    || tp.path.segments.len() != 1
+                {
+                    return None;
+                }
+                let seg = tp.path.segments.first()?;
+                if !matches!(seg.arguments, PathArguments::None) {
+                    return None;
+                }
+                return Some(seg.ident.to_string());
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn record_bound_outcome<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, BoundOutcome>,
+    key: K,
+    tr: TypeRef,
+    prov: Prov,
+) -> bool {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, BoundOutcome::Resolved(tr, prov));
+            true
+        }
+        Some(BoundOutcome::Resolved(existing, existing_prov)) => {
+            if *existing == tr {
+                existing_prov.merge(&prov);
+                false
+            } else {
+                map.insert(key, BoundOutcome::Ambiguous);
+                true
+            }
+        }
+        Some(BoundOutcome::Ambiguous) => false,
+    }
+}
+
+fn poison_bound_outcome<K: Eq + std::hash::Hash>(map: &mut HashMap<K, BoundOutcome>, key: K) {
+    map.insert(key, BoundOutcome::Ambiguous);
+}
+
+impl TypeScope {
+    fn is_shadowed_type(&self, first_seg: &str) -> bool {
+        self.type_params.contains(first_seg) || self.local_type_shadows.contains(first_seg)
+    }
+
+    fn from_generics(
+        generics: &Generics,
+        supertraits: Option<&Punctuated<TypeParamBound, Plus>>,
+        file: &str,
+        module: &[String],
+        aliases: &HashMap<String, AliasEntry>,
+        resolver: &mut Resolver<'_>,
+        local_type_shadows: HashSet<String>,
+    ) -> Self {
+        let mut scope = Self {
+            local_type_shadows,
+            ..Self::default()
+        };
+        scope.extend_from_generics(generics, supertraits, file, module, aliases, resolver);
+        scope
+    }
+
+    fn extend_from_generics(
+        &mut self,
+        generics: &Generics,
+        supertraits: Option<&Punctuated<TypeParamBound, Plus>>,
+        file: &str,
+        module: &[String],
+        aliases: &HashMap<String, AliasEntry>,
+        resolver: &mut Resolver<'_>,
+    ) {
+        // Record every type parameter first so later bounds mentioning another
+        // type param (e.g. `U: Layout<Out = T>`) never resolve `T` to a same-named
+        // concrete struct in module scope.
+        for param in &generics.params {
+            if let GenericParam::Type(tp) = param {
+                self.type_params.insert(tp.ident.to_string());
+            }
+        }
+
+        let mut raw_bounds: Vec<(String, &TraitBound)> = Vec::new();
+        for param in &generics.params {
+            if let GenericParam::Type(tp) = param {
+                let owner = tp.ident.to_string();
+                for bound in &tp.bounds {
+                    if let TypeParamBound::Trait(tb) = bound {
+                        raw_bounds.push((owner.clone(), tb));
+                    }
+                }
+            }
+        }
+        if let Some(wc) = &generics.where_clause {
+            for pred in &wc.predicates {
+                if let WherePredicate::Type(pt) = pred {
+                    if pt.lifetimes.is_some() {
+                        continue;
+                    }
+                    let Some(owner) = peel_bare_type_ident(&pt.bounded_ty) else {
+                        continue;
+                    };
+                    if owner != "Self" && !self.type_params.contains(&owner) {
+                        continue;
+                    }
+                    for bound in &pt.bounds {
+                        if let TypeParamBound::Trait(tb) = bound {
+                            raw_bounds.push((owner.clone(), tb));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(supers) = supertraits {
+            for bound in supers {
+                if let TypeParamBound::Trait(tb) = bound {
+                    raw_bounds.push(("Self".to_owned(), tb));
+                }
+            }
+        }
+
+        let mut candidates: Vec<(String, TraitIdentity, Prov, String, &Type)> = Vec::new();
+        for (owner, tb) in raw_bounds {
+            if !matches!(tb.modifier, TraitBoundModifier::None) || tb.path.segments.is_empty() {
+                continue;
+            }
+            let n_segs = tb.path.segments.len();
+            let earlier_have_args = tb
+                .path
+                .segments
+                .iter()
+                .take(n_segs.saturating_sub(1))
+                .any(|seg| !matches!(seg.arguments, PathArguments::None));
+            let Some(last_seg) = tb.path.segments.last() else {
+                continue;
+            };
+            let PathArguments::AngleBracketed(ab) = &last_seg.arguments else {
+                continue;
+            };
+            let has_non_assoc_arg = ab
+                .args
+                .iter()
+                .any(|a| !matches!(a, GenericArgument::AssocType(_)));
+            let trait_invalid = tb.lifetimes.is_some() || earlier_have_args || has_non_assoc_arg;
+
+            let trait_segs: Vec<String> = tb
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let trait_resolved = if trait_invalid {
+                None
+            } else {
+                resolve_trait_identity(
+                    &trait_segs,
+                    tb.path.leading_colon.is_some(),
+                    file,
+                    module,
+                    &self.local_type_shadows,
+                    resolver,
+                )
+            };
+
+            for arg in &ab.args {
+                if let GenericArgument::AssocType(at) = arg {
+                    let assoc = at.ident.to_string();
+                    if trait_invalid || at.generics.is_some() {
+                        poison_bound_outcome(&mut self.assoc_unqualified, (owner.clone(), assoc));
+                        continue;
+                    }
+                    if let Some((trait_id, trait_prov)) = &trait_resolved {
+                        candidates.push((
+                            owner.clone(),
+                            trait_id.clone(),
+                            trait_prov.clone(),
+                            assoc,
+                            &at.ty,
+                        ));
+                    } else {
+                        poison_bound_outcome(&mut self.assoc_unqualified, (owner.clone(), assoc));
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        // Bounded fixpoint so chained bounds (e.g. `U: Base<Out = A>, T: Wrap<Out = Option<U::Out>>`)
+        // resolve without poisoning intermediate steps.
+        let mut resolved_flags = vec![false; candidates.len()];
+        for _ in 0..4 {
+            let mut changed = false;
+            for (idx, (owner, trait_id, trait_prov, assoc, rhs_ty)) in candidates.iter().enumerate()
+            {
+                if let Some((tr, mut prov)) =
+                    resolve_type(rhs_ty, file, module, self, aliases, resolver)
+                {
+                    if tr.depth() <= 8 {
+                        resolved_flags[idx] = true;
+                        prov.units.insert(file.to_owned());
+                        prov.merge(trait_prov);
+                        if record_bound_outcome(
+                            &mut self.assoc_by_trait,
+                            (owner.clone(), trait_id.clone(), assoc.clone()),
+                            tr.clone(),
+                            prov.clone(),
+                        ) {
+                            changed = true;
+                        }
+                        if record_bound_outcome(
+                            &mut self.assoc_unqualified,
+                            (owner.clone(), assoc.clone()),
+                            tr,
+                            prov,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Any equality whose RHS remained unresolved (opaque generic, primitive,
+        // or deeper than depth 8) poisons both its qualified and unqualified slot
+        // so a conflicting bound on another trait can never leak across it.
+        for (idx, (owner, trait_id, _, assoc, _)) in candidates.into_iter().enumerate() {
+            if !resolved_flags[idx] {
+                poison_bound_outcome(
+                    &mut self.assoc_by_trait,
+                    (owner.clone(), trait_id, assoc.clone()),
+                );
+                poison_bound_outcome(&mut self.assoc_unqualified, (owner, assoc));
+            }
+        }
+    }
+
+    fn from_impl(
+        node: &ItemImpl,
+        file: &str,
+        module: &[String],
+        aliases: &HashMap<String, AliasEntry>,
+        resolver: &mut Resolver<'_>,
+        local_type_shadows: HashSet<String>,
+    ) -> Self {
+        let mut scope = Self::from_generics(
+            &node.generics,
+            None,
+            file,
+            module,
+            aliases,
+            resolver,
+            local_type_shadows,
+        );
+        if let Some((self_tr, mut self_prov)) =
+            resolve_type(&node.self_ty, file, module, &scope, aliases, resolver)
+        {
+            if let Some(owner_key) = self_tr.as_named() {
+                self_prov.units.insert(file.to_owned());
+                scope.self_ty = Some((owner_key.to_owned(), self_prov));
+            }
+        }
+        if let Some((None, trait_path, _)) = &node.trait_ {
+            let no_trait_args = trait_path
+                .segments
+                .iter()
+                .all(|seg| matches!(seg.arguments, PathArguments::None));
+            if no_trait_args {
+                let segs: Vec<String> = trait_path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                scope.impl_trait = resolve_trait_identity(
+                    &segs,
+                    trait_path.leading_colon.is_some(),
+                    file,
+                    module,
+                    &scope.local_type_shadows,
+                    resolver,
+                );
+            }
+            // Bounded fixpoint over non-GAT `ImplItem::Type` declarations inside
+            // this trait impl (`type Out = Foo; type Pair = (Self::Out, u8);`).
+            let assoc_items: Vec<(String, &Type)> = node
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ImplItem::Type(it) if it.generics.params.is_empty() => {
+                        Some((it.ident.to_string(), &it.ty))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !assoc_items.is_empty() {
+                for _ in 0..8 {
+                    let mut next = scope.impl_assoc.clone();
+                    let mut changed = false;
+                    for (name, ty) in &assoc_items {
+                        if let Some((tr, mut prov)) =
+                            resolve_type(ty, file, module, &scope, aliases, resolver)
+                        {
+                            if tr.depth() <= 8 {
+                                prov.units.insert(file.to_owned());
+                                if next.get(name).map(|(old, _)| old) != Some(&tr) {
+                                    changed = true;
+                                }
+                                next.insert(name.clone(), (tr, prov));
+                            }
+                        }
+                    }
+                    scope.impl_assoc = next;
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+        }
+        scope
+    }
+
+    fn lookup_unqualified_assoc(&self, owner: &str, assoc: &str) -> Option<(TypeRef, Prov)> {
+        if owner == "Self" {
+            if let Some(hit) = self.impl_assoc.get(assoc) {
+                return Some(hit.clone());
+            }
+        }
+        match self
+            .assoc_unqualified
+            .get(&(owner.to_owned(), assoc.to_owned()))
+        {
+            Some(BoundOutcome::Resolved(tr, prov)) => Some((tr.clone(), prov.clone())),
+            _ => None,
+        }
+    }
+
+    fn lookup_qualified_assoc(
+        &self,
+        owner: &str,
+        trait_id: &TraitIdentity,
+        trait_prov: &Prov,
+        assoc: &str,
+    ) -> Option<(TypeRef, Prov)> {
+        if owner == "Self" {
+            if let Some((impl_tid, impl_tprov)) = &self.impl_trait {
+                if impl_tid == trait_id {
+                    if let Some((tr, ap)) = self.impl_assoc.get(assoc) {
+                        let mut prov = trait_prov.clone();
+                        prov.merge(impl_tprov);
+                        prov.merge(ap);
+                        return Some((tr.clone(), prov));
+                    }
+                }
+            }
+        }
+        match self
+            .assoc_by_trait
+            .get(&(owner.to_owned(), trait_id.clone(), assoc.to_owned()))
+        {
+            Some(BoundOutcome::Resolved(tr, ap)) => {
+                let mut prov = trait_prov.clone();
+                prov.merge(ap);
+                Some((tr.clone(), prov))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Resolve a `syn::Type` strictly within `(file, module)` and `scope` via
+/// [`Resolver`], returning both the canonical [`TypeRef`] and every AST file +
+/// [`Dep`] it relied on.
 fn resolve_type(
     ty: &Type,
     file: &str,
     module: &[String],
-    self_ty: Option<(&str, &Prov)>,
+    scope: &TypeScope,
     aliases: &HashMap<String, AliasEntry>,
     resolver: &mut Resolver<'_>,
 ) -> Option<(TypeRef, Prov)> {
     match ty {
         Type::Reference(r) => {
-            let (tr, prov) = resolve_type(
-                &r.elem,
-                file,
-                module,
-                self_ty,
-                aliases,
-                resolver,
-            )?;
+            let (tr, prov) = resolve_type(&r.elem, file, module, scope, aliases, resolver)?;
             Some((tr.demote_borrowed()?, prov))
         }
-        Type::Group(g) => resolve_type(
-            &g.elem,
-            file,
-            module,
-            self_ty,
-            aliases,
-            resolver,
-        ),
-        Type::Paren(p) => resolve_type(
-            &p.elem,
-            file,
-            module,
-            self_ty,
-            aliases,
-            resolver,
-        ),
+        Type::Group(g) => resolve_type(&g.elem, file, module, scope, aliases, resolver),
+        Type::Paren(p) => resolve_type(&p.elem, file, module, scope, aliases, resolver),
         Type::Ptr(p) => {
-            let (tr, prov) = resolve_type(
-                &p.elem,
-                file,
-                module,
-                self_ty,
-                aliases,
-                resolver,
-            )?;
+            let (tr, prov) = resolve_type(&p.elem, file, module, scope, aliases, resolver)?;
             match tr {
                 TypeRef::Named(_) => Some((tr, prov)),
                 _ => None,
             }
         }
         Type::Slice(s) => {
-            let (elem, prov) = resolve_type(
-                &s.elem,
-                file,
-                module,
-                self_ty,
-                aliases,
-                resolver,
-            )?;
+            let (elem, prov) = resolve_type(&s.elem, file, module, scope, aliases, resolver)?;
             Some((
                 TypeRef::Collection {
                     kind: "Slice",
@@ -399,14 +825,7 @@ fn resolve_type(
             ))
         }
         Type::Array(a) => {
-            let (elem, prov) = resolve_type(
-                &a.elem,
-                file,
-                module,
-                self_ty,
-                aliases,
-                resolver,
-            )?;
+            let (elem, prov) = resolve_type(&a.elem, file, module, scope, aliases, resolver)?;
             Some((
                 TypeRef::Collection {
                     kind: "Array",
@@ -422,14 +841,9 @@ fn resolve_type(
             let mut prov = Prov::default();
             let mut elems = Vec::with_capacity(tt.elems.len());
             for elem_ty in &tt.elems {
-                if let Some((etr, eprov)) = resolve_type(
-                    elem_ty,
-                    file,
-                    module,
-                    self_ty,
-                    aliases,
-                    resolver,
-                ) {
+                if let Some((etr, eprov)) =
+                    resolve_type(elem_ty, file, module, scope, aliases, resolver)
+                {
                     prov.merge(&eprov);
                     elems.push(Some(etr));
                 } else {
@@ -449,15 +863,97 @@ fn resolve_type(
             }
         }
         Type::Path(tp) => {
-            if tp.qself.is_some() {
+            // Qualified associated-type projection: `<T as Trait>::Assoc`, `<Self as Trait>::Assoc`,
+            // `<T>::Assoc`, or `<Self>::Assoc`.
+            if let Some(qself) = &tp.qself {
+                if qself.position + 1 != tp.path.segments.len() {
+                    return None;
+                }
+                let assoc_seg = tp.path.segments.last()?;
+                if !matches!(assoc_seg.arguments, PathArguments::None) {
+                    return None;
+                }
+                let owner = peel_bare_type_ident(&qself.ty)?;
+                if owner != "Self"
+                    && (scope.local_type_shadows.contains(&owner)
+                        || !scope.type_params.contains(&owner))
+                {
+                    return None;
+                }
+                let assoc = assoc_seg.ident.to_string();
+                if qself.position == 0 {
+                    return scope.lookup_unqualified_assoc(&owner, &assoc);
+                }
+                let trait_slice: Vec<&syn::PathSegment> =
+                    tp.path.segments.iter().take(qself.position).collect();
+                if trait_slice
+                    .iter()
+                    .any(|seg| !matches!(seg.arguments, PathArguments::None))
+                {
+                    return None;
+                }
+                let trait_segs: Vec<String> =
+                    trait_slice.iter().map(|s| s.ident.to_string()).collect();
+                let (trait_id, trait_prov) = resolve_trait_identity(
+                    &trait_segs,
+                    tp.path.leading_colon.is_some(),
+                    file,
+                    module,
+                    &scope.local_type_shadows,
+                    resolver,
+                )?;
+                return scope.lookup_qualified_assoc(&owner, &trait_id, &trait_prov, &assoc);
+            }
+
+            let first_seg = tp.path.segments.first()?;
+            let first_name = first_seg.ident.to_string();
+            let leading = tp.path.leading_colon.is_some();
+
+            // `Self` and `Self::Assoc` (non-GAT only).
+            if !leading && first_name == "Self" {
+                return match tp.path.segments.len() {
+                    1 => {
+                        let (key, sprov) = scope.self_ty.as_ref()?;
+                        Some((TypeRef::Named(key.clone()), sprov.clone()))
+                    }
+                    2 => {
+                        let assoc_seg = &tp.path.segments[1];
+                        if !matches!(first_seg.arguments, PathArguments::None)
+                            || !matches!(assoc_seg.arguments, PathArguments::None)
+                        {
+                            return None;
+                        }
+                        scope.lookup_unqualified_assoc("Self", &assoc_seg.ident.to_string())
+                    }
+                    _ => None,
+                };
+            }
+
+            // Block-local type/trait/module/`use` item shadows outer generic params
+            // (e.g. `use crate::alt as T;`), outer module-level items, and std wrappers.
+            if !leading && scope.local_type_shadows.contains(&first_name) {
                 return None;
             }
+
+            // In-scope generic type parameter `T` (shadows any module-level type `T`)
+            // and unqualified `T::Assoc` (non-GAT only).
+            if !leading && scope.type_params.contains(&first_name) {
+                return match tp.path.segments.len() {
+                    2 => {
+                        let assoc_seg = &tp.path.segments[1];
+                        if !matches!(first_seg.arguments, PathArguments::None)
+                            || !matches!(assoc_seg.arguments, PathArguments::None)
+                        {
+                            return None;
+                        }
+                        scope.lookup_unqualified_assoc(&first_name, &assoc_seg.ident.to_string())
+                    }
+                    _ => None,
+                };
+            }
+
             let seg = tp.path.segments.last()?;
             let raw = seg.ident.to_string();
-            if tp.path.segments.len() == 1 && tp.path.leading_colon.is_none() && raw == "Self" {
-                let (key, sprov) = self_ty?;
-                return Some((TypeRef::Named(key.to_owned()), sprov.clone()));
-            }
 
             // First try resolving the path through `Resolver` in `(file, module)`.
             let (target_opt, outer_deps) =
@@ -501,14 +997,9 @@ fn resolve_type(
                 if let PathArguments::AngleBracketed(ab) = &seg.arguments {
                     for arg in &ab.args {
                         if let GenericArgument::Type(inner) = arg {
-                            if let Some((res, inner_prov)) = resolve_type(
-                                inner,
-                                file,
-                                module,
-                                self_ty,
-                                aliases,
-                                resolver,
-                            ) {
+                            if let Some((res, inner_prov)) =
+                                resolve_type(inner, file, module, scope, aliases, resolver)
+                            {
                                 let demoted = res.demote_borrowed()?;
                                 prov.merge(&inner_prov);
                                 return Some((demoted, prov));
@@ -528,16 +1019,7 @@ fn resolve_type(
                         GenericArgument::Type(t) => Some(t),
                         _ => None,
                     })
-                    .and_then(|t| {
-                        resolve_type(
-                            t,
-                            file,
-                            module,
-                            self_ty,
-                            aliases,
-                            resolver,
-                        )
-                    });
+                    .and_then(|t| resolve_type(t, file, module, scope, aliases, resolver));
                 match raw.as_str() {
                     "Option" => {
                         let (inner, inner_prov) = first_ty?;
@@ -706,11 +1188,20 @@ impl<'ast> Visit<'ast> for AliasCollector<'_, '_> {
 
     fn visit_item_type(&mut self, node: &'ast ItemType) {
         let alias_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
+        let scope = TypeScope::from_generics(
+            &node.generics,
+            None,
+            self.path,
+            &self.module,
+            self.prev_aliases,
+            self.resolver,
+            HashSet::new(),
+        );
         if let Some((rhs, mut prov)) = resolve_type(
             &node.ty,
             self.path,
             &self.module,
-            None,
+            &scope,
             self.prev_aliases,
             self.resolver,
         ) {
@@ -752,6 +1243,16 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
         let struct_key = canonical_local_key(self.path, &self.module, &node.ident.to_string());
         let mut struct_prov = Prov::default();
         struct_prov.units.insert(self.path.to_owned());
+        let mut scope = TypeScope::from_generics(
+            &node.generics,
+            None,
+            self.path,
+            &self.module,
+            self.aliases,
+            self.resolver,
+            HashSet::new(),
+        );
+        scope.self_ty = Some((struct_key.clone(), struct_prov));
         match &node.fields {
             Fields::Named(named) => {
                 for f in &named.named {
@@ -760,7 +1261,7 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                             &f.ty,
                             self.path,
                             &self.module,
-                            Some((&struct_key, &struct_prov)),
+                            &scope,
                             self.aliases,
                             self.resolver,
                         ) {
@@ -780,7 +1281,7 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                         &f.ty,
                         self.path,
                         &self.module,
-                        Some((&struct_key, &struct_prov)),
+                        &scope,
                         self.aliases,
                         self.resolver,
                     ) {
@@ -801,11 +1302,20 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         let fn_key = canonical_local_key(self.path, &self.module, &node.sig.ident.to_string());
         if let ReturnType::Type(_, ty) = &node.sig.output {
+            let scope = TypeScope::from_generics(
+                &node.sig.generics,
+                None,
+                self.path,
+                &self.module,
+                self.aliases,
+                self.resolver,
+                HashSet::new(),
+            );
             if let Some((tr, mut prov)) = resolve_type(
                 ty,
                 self.path,
                 &self.module,
-                None,
+                &scope,
                 self.aliases,
                 self.resolver,
             ) {
@@ -831,20 +1341,17 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                 );
             }
         }
-        let Some((self_tr, mut self_prov)) = resolve_type(
-            &node.self_ty,
+        let impl_scope = TypeScope::from_impl(
+            node,
             self.path,
             &self.module,
-            None,
             self.aliases,
             self.resolver,
-        ) else {
+            HashSet::new(),
+        );
+        let Some((owner_key, self_prov)) = impl_scope.self_ty.clone() else {
             return;
         };
-        let Some(owner_key) = self_tr.as_named().map(str::to_owned) else {
-            return;
-        };
-        self_prov.units.insert(self.path.to_owned());
         let type_name = owner_key
             .rsplit_once("::")
             .map(|(_, t)| t)
@@ -867,25 +1374,36 @@ impl<'ast> Visit<'ast> for DeclCollector<'_, '_> {
                     .count();
                 let (ret_type, ret_prov) = match &m.sig.output {
                     ReturnType::Default => (None, Prov::default()),
-                    ReturnType::Type(_, ty) => match resolve_type(
-                        ty,
-                        self.path,
-                        &self.module,
-                        Some((&owner_key, &self_prov)),
-                        self.aliases,
-                        self.resolver,
-                    ) {
-                        Some((tr, mut rprov)) => {
-                            let tr = if m.sig.asyncness.is_some() {
-                                TypeRef::Future(Box::new(tr))
-                            } else {
-                                tr
-                            };
-                            rprov.units.insert(self.path.to_owned());
-                            (Some(tr), rprov)
+                    ReturnType::Type(_, ty) => {
+                        let mut method_scope = impl_scope.clone();
+                        method_scope.extend_from_generics(
+                            &m.sig.generics,
+                            None,
+                            self.path,
+                            &self.module,
+                            self.aliases,
+                            self.resolver,
+                        );
+                        match resolve_type(
+                            ty,
+                            self.path,
+                            &self.module,
+                            &method_scope,
+                            self.aliases,
+                            self.resolver,
+                        ) {
+                            Some((tr, mut rprov)) => {
+                                let tr = if m.sig.asyncness.is_some() {
+                                    TypeRef::Future(Box::new(tr))
+                                } else {
+                                    tr
+                                };
+                                rprov.units.insert(self.path.to_owned());
+                                (Some(tr), rprov)
+                            }
+                            None => (None, Prov::default()),
                         }
-                        None => (None, Prov::default()),
-                    },
+                    }
                 };
                 let declared = match &trait_name {
                     Some(tr) => format!("<{type_name} as {tr}>::{method_name}"),
@@ -920,7 +1438,11 @@ struct CallSiteRecord {
     site: Site,
 }
 
-fn collect_use_macro_shadows(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut HashSet<String>) {
+fn collect_use_macro_shadows(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut HashSet<String>,
+) {
     match tree {
         syn::UseTree::Path(p) => {
             prefix.push(p.ident.to_string());
@@ -1015,6 +1537,7 @@ fn record_block_item_shadows(
     item: &syn::Item,
     macro_shadows: &mut HashSet<String>,
     fn_shadows: &mut HashSet<String>,
+    type_shadows: &mut HashSet<String>,
 ) {
     record_item_macro_shadow(item, macro_shadows);
     match item {
@@ -1027,11 +1550,31 @@ fn record_block_item_shadows(
         syn::Item::Static(s) => {
             fn_shadows.insert(s.ident.to_string());
         }
-        syn::Item::Struct(s) if matches!(s.fields, Fields::Unnamed(_) | Fields::Unit) => {
-            fn_shadows.insert(s.ident.to_string());
+        syn::Item::Struct(s) => {
+            let name = s.ident.to_string();
+            type_shadows.insert(name.clone());
+            if matches!(s.fields, Fields::Unnamed(_) | Fields::Unit) {
+                fn_shadows.insert(name);
+            }
+        }
+        syn::Item::Enum(e) => {
+            type_shadows.insert(e.ident.to_string());
+        }
+        syn::Item::Union(u) => {
+            type_shadows.insert(u.ident.to_string());
+        }
+        syn::Item::Type(t) => {
+            type_shadows.insert(t.ident.to_string());
+        }
+        syn::Item::Trait(t) => {
+            type_shadows.insert(t.ident.to_string());
+        }
+        syn::Item::Mod(m) => {
+            type_shadows.insert(m.ident.to_string());
         }
         syn::Item::Use(iu) => {
             collect_use_value_shadows(&iu.tree, fn_shadows);
+            collect_use_value_shadows(&iu.tree, type_shadows);
         }
         _ => {}
     }
@@ -1042,15 +1585,22 @@ fn record_block_item_shadows(
 /// first type argument is itself inferred, such as `Option<_>` or
 /// `Result<_, E>`). Erasing annotations like `&dyn Runner`, `Box<dyn Runner>`,
 /// or `Result<&dyn Runner, _>` return `false`.
-fn type_is_transparent_infer(ty: &Type) -> bool {
+fn type_is_transparent_infer(ty: &Type, scope: &TypeScope) -> bool {
     match ty {
         Type::Infer(_) => true,
-        Type::Reference(r) => type_is_transparent_infer(&r.elem),
-        Type::Group(g) => type_is_transparent_infer(&g.elem),
-        Type::Paren(p) => type_is_transparent_infer(&p.elem),
+        Type::Reference(r) => type_is_transparent_infer(&r.elem, scope),
+        Type::Group(g) => type_is_transparent_infer(&g.elem, scope),
+        Type::Paren(p) => type_is_transparent_infer(&p.elem, scope),
         Type::Path(tp) => {
             if tp.qself.is_some() {
                 return false;
+            }
+            if tp.path.leading_colon.is_none() {
+                if let Some(first) = tp.path.segments.first() {
+                    if scope.is_shadowed_type(&first.ident.to_string()) {
+                        return false;
+                    }
+                }
             }
             let Some(seg) = tp.path.segments.last() else {
                 return false;
@@ -1092,14 +1642,19 @@ fn type_is_transparent_infer(ty: &Type) -> bool {
                     GenericArgument::Type(inner) => Some(inner),
                     _ => None,
                 })
-                .is_some_and(type_is_transparent_infer)
+                .is_some_and(|inner| type_is_transparent_infer(inner, scope))
         }
         _ => false,
     }
 }
 
 fn macro_is_diverging(mac: &syn::Macro, shadowed: &HashSet<String>) -> bool {
-    let segs: Vec<String> = mac.path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let segs: Vec<String> = mac
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
     let Some(last) = segs.last() else {
         return false;
     };
@@ -1211,7 +1766,7 @@ struct BodyExtractor<'a, 's> {
     graph: &'a mut ExprGraph,
     calls: &'a mut Vec<CallSiteRecord>,
     scopes: Vec<HashMap<String, Id>>,
-    enclosing_impl: Option<(String, Prov)>,
+    type_scope: TypeScope,
     shadowed_macros: HashSet<String>,
     local_fn_shadows: HashSet<String>,
 }
@@ -1341,12 +1896,11 @@ impl BodyExtractor<'_, '_> {
                 let is_by_ref = pi.by_ref.is_some();
                 let mut seeded_from_ty = false;
                 if let Some(t) = ty {
-                    let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
                     if let Some((tr, prov)) = resolve_type(
                         t,
                         self.path,
                         &self.module,
-                        self_ty,
+                        &self.type_scope,
                         self.aliases,
                         self.resolver,
                     ) {
@@ -1373,7 +1927,7 @@ impl BodyExtractor<'_, '_> {
                 // such as `&dyn Runner` must not inherit the RHS concrete type.
                 let allow_init = match ty {
                     None => true,
-                    Some(t) => !seeded_from_ty && type_is_transparent_infer(t),
+                    Some(t) => !seeded_from_ty && type_is_transparent_infer(t, &self.type_scope),
                 };
                 if allow_init {
                     if let Some(src) = src_expr {
@@ -1394,7 +1948,8 @@ impl BodyExtractor<'_, '_> {
             Pat::Paren(pp) => self.bind_pat_typed(&pp.pat, ty, src_expr),
             Pat::TupleStruct(pts) => {
                 let last = last_segment_ident(&pts.path);
-                let is_wrap = matches!(last.as_deref(), Some("Some" | "Ok")) && pts.elems.len() == 1;
+                let is_wrap =
+                    matches!(last.as_deref(), Some("Some" | "Ok")) && pts.elems.len() == 1;
                 let inner_src = if is_wrap {
                     src_expr.map(|s| {
                         let u = *ufoid();
@@ -1412,12 +1967,11 @@ impl BodyExtractor<'_, '_> {
             // access (stopping positional indexing at any `..` rest pattern).
             Pat::Tuple(pt) => {
                 let tuple_src = if let Some(t) = ty {
-                    let self_ty = self.enclosing_impl.as_ref().map(|(k, p)| (k.as_str(), p));
                     if let Some((tr, prov)) = resolve_type(
                         t,
                         self.path,
                         &self.module,
-                        self_ty,
+                        &self.type_scope,
                         self.aliases,
                         self.resolver,
                     ) {
@@ -1431,7 +1985,7 @@ impl BodyExtractor<'_, '_> {
                         );
                         self.seed_expr(ann_id, tid, prov);
                         Some(ann_id)
-                    } else if type_is_transparent_infer(t) {
+                    } else if type_is_transparent_infer(t, &self.type_scope) {
                         src_expr
                     } else {
                         None
@@ -1480,13 +2034,15 @@ impl BodyExtractor<'_, '_> {
     fn eval_block_stmts(&mut self, block: &syn::Block) -> Option<Id> {
         let mut next_macros = self.shadowed_macros.clone();
         let mut next_fns = self.local_fn_shadows.clone();
+        let mut next_types = self.type_scope.local_type_shadows.clone();
         for stmt in &block.stmts {
             if let Stmt::Item(item) = stmt {
-                record_block_item_shadows(item, &mut next_macros, &mut next_fns);
+                record_block_item_shadows(item, &mut next_macros, &mut next_fns, &mut next_types);
             }
         }
         let prev_macros = std::mem::replace(&mut self.shadowed_macros, next_macros);
         let prev_fns = std::mem::replace(&mut self.local_fn_shadows, next_fns);
+        let prev_types = std::mem::replace(&mut self.type_scope.local_type_shadows, next_types);
         self.push_scope();
         let mut last = None;
         for stmt in &block.stmts {
@@ -1495,6 +2051,7 @@ impl BodyExtractor<'_, '_> {
         self.pop_scope();
         self.shadowed_macros = prev_macros;
         self.local_fn_shadows = prev_fns;
+        self.type_scope.local_type_shadows = prev_types;
         last
     }
 
@@ -1626,7 +2183,9 @@ impl BodyExtractor<'_, '_> {
                         insert_edge(self.facts, synth_tid, ATTR_HAS_FIELD, fld_id);
                         insert_edge(self.facts, fld_id, ATTR_FIELD_NAME, fn_id);
                         insert_edge(self.facts, fld_id, ATTR_ASSIGNED_FROM, elem_id);
-                        self.graph.synth_field_src.insert((synth_tid, fn_id), elem_id);
+                        self.graph
+                            .synth_field_src
+                            .insert((synth_tid, fn_id), elem_id);
                     }
                 }
                 out
@@ -1661,7 +2220,7 @@ impl BodyExtractor<'_, '_> {
                 if let Some(id) = self.lookup_var("self") {
                     return id;
                 }
-                if let Some((st, sprov)) = self.enclosing_impl.clone() {
+                if let Some((st, sprov)) = self.type_scope.self_ty.clone() {
                     let id = *ufoid();
                     let tid = self.type_intern.intern(&st);
                     self.seed_expr(id, tid, sprov);
@@ -1672,7 +2231,7 @@ impl BodyExtractor<'_, '_> {
                 return id;
             }
             if ident == "Self" {
-                if let Some((st, sprov)) = self.enclosing_impl.clone() {
+                if let Some((st, sprov)) = self.type_scope.self_ty.clone() {
                     if self.unit_structs.contains(&st) {
                         let id = *ufoid();
                         let tid = self.type_intern.intern(&st);
@@ -1686,10 +2245,20 @@ impl BodyExtractor<'_, '_> {
                 return *ufoid();
             }
         }
+        if ep.path.leading_colon.is_none() {
+            if let Some(first) = ep.path.segments.first() {
+                if self.type_scope.is_shadowed_type(&first.ident.to_string()) {
+                    return *ufoid();
+                }
+            }
+        }
         if !self.unit_structs.is_empty() {
-            let (target_opt, deps) =
-                self.resolver
-                    .resolve_path_target_scoped(self.path, &self.module, &ep.path, Role::Path);
+            let (target_opt, deps) = self.resolver.resolve_path_target_scoped(
+                self.path,
+                &self.module,
+                &ep.path,
+                Role::Path,
+            );
             if let Some(target) = target_opt {
                 if target.kind == "struct" {
                     let key = canonical_key(&target);
@@ -1722,11 +2291,18 @@ impl BodyExtractor<'_, '_> {
             && es.path.leading_colon.is_none()
             && es.path.segments[0].ident == "Self"
         {
-            if let Some((st, sprov)) = self.enclosing_impl.clone() {
+            if let Some((st, sprov)) = self.type_scope.self_ty.clone() {
                 let tid = self.type_intern.intern(&st);
                 self.seed_expr(id, tid, sprov);
             }
             return id;
+        }
+        if es.path.leading_colon.is_none() {
+            if let Some(first) = es.path.segments.first() {
+                if self.type_scope.is_shadowed_type(&first.ident.to_string()) {
+                    return id;
+                }
+            }
         }
         let (target_opt, deps) =
             self.resolver
@@ -1777,14 +2353,13 @@ impl BodyExtractor<'_, '_> {
             // shadows any module-level free function of the same bare name.
             if segs.len() == 1
                 && !leading
-                && (self.lookup_var(&segs[0]).is_some()
-                    || self.local_fn_shadows.contains(&segs[0]))
+                && (self.lookup_var(&segs[0]).is_some() || self.local_fn_shadows.contains(&segs[0]))
             {
                 return id;
             }
             // 0. `Self(...)` tuple-struct constructor inside `impl TupleStruct`.
             if segs.len() == 1 && !leading && segs[0] == "Self" {
-                if let Some((owner_key, owner_prov)) = self.enclosing_impl.clone() {
+                if let Some((owner_key, owner_prov)) = self.type_scope.self_ty.clone() {
                     if self.tuple_structs.contains(&owner_key) {
                         let tid = self.type_intern.intern(&owner_key);
                         self.seed_expr(id, tid, owner_prov);
@@ -1833,39 +2408,59 @@ impl BodyExtractor<'_, '_> {
                     return id;
                 }
             }
-            // 2. Associated method/constructor call (`Type::fn_seg(...)` or `mod::Type::fn_seg(...)`).
+            // 2. Associated method/constructor call (`Type::fn_seg(...)`, `Self::Assoc::fn_seg(...)`,
+            // `T::Assoc::fn_seg(...)`, or `mod::Type::fn_seg(...)`).
             if segs.len() >= 2 {
                 let prefix = &segs[..segs.len() - 1];
                 let fn_seg = &segs[segs.len() - 1];
-                let owner_resolved: Option<(String, Prov)> =
-                    if prefix.len() == 1 && !leading && prefix[0] == "Self" {
-                        self.enclosing_impl.clone()
+                let owner_resolved: Option<(String, Prov)> = if prefix.len() == 1
+                    && !leading
+                    && prefix[0] == "Self"
+                {
+                    self.type_scope.self_ty.clone()
+                } else if !leading && self.type_scope.local_type_shadows.contains(&prefix[0]) {
+                    None
+                } else if prefix.len() == 2
+                    && !leading
+                    && (prefix[0] == "Self" || self.type_scope.type_params.contains(&prefix[0]))
+                {
+                    let p0_no_args = matches!(ep.path.segments[0].arguments, PathArguments::None);
+                    let p1_no_args = matches!(ep.path.segments[1].arguments, PathArguments::None);
+                    if p0_no_args && p1_no_args {
+                        self.type_scope
+                            .lookup_unqualified_assoc(&prefix[0], &prefix[1])
+                            .and_then(|(tr, prov)| tr.as_named().map(|k| (k.to_owned(), prov)))
                     } else {
-                        let (target_opt, deps) = self.resolver.resolve_segments_target_scoped(
-                            self.path,
-                            &self.module,
-                            prefix,
-                            leading,
-                            Role::Type,
-                        );
-                        target_opt.and_then(|target| {
-                            let mut prov = Prov {
-                                units: BTreeSet::new(),
-                                deps,
-                            };
-                            let key = canonical_key(&target);
-                            if target.kind == "type" {
-                                self.aliases.get(&key).and_then(|entry| {
-                                    prov.merge(&entry.prov);
-                                    entry.ty.as_named().map(|k| (k.to_owned(), prov))
-                                })
-                            } else if matches!(target.kind, "struct" | "enum" | "union") {
-                                Some((key, prov))
-                            } else {
-                                None
-                            }
-                        })
-                    };
+                        None
+                    }
+                } else if !leading && self.type_scope.is_shadowed_type(&prefix[0]) {
+                    None
+                } else {
+                    let (target_opt, deps) = self.resolver.resolve_segments_target_scoped(
+                        self.path,
+                        &self.module,
+                        prefix,
+                        leading,
+                        Role::Type,
+                    );
+                    target_opt.and_then(|target| {
+                        let mut prov = Prov {
+                            units: BTreeSet::new(),
+                            deps,
+                        };
+                        let key = canonical_key(&target);
+                        if target.kind == "type" {
+                            self.aliases.get(&key).and_then(|entry| {
+                                prov.merge(&entry.prov);
+                                entry.ty.as_named().map(|k| (k.to_owned(), prov))
+                            })
+                        } else if matches!(target.kind, "struct" | "enum" | "union") {
+                            Some((key, prov))
+                        } else {
+                            None
+                        }
+                    })
+                };
                 if let Some((owner_key, owner_prov)) = owner_resolved {
                     let tid = self.type_intern.intern(&owner_key);
                     let assoc_sig = format!("assoc:{fn_seg}/{}", ec.args.len());
@@ -2010,11 +2605,21 @@ impl BodyExtractor<'_, '_> {
     }
 
     fn visit_fn_sig_and_body(&mut self, sig: &syn::Signature, block: &syn::Block) {
+        let mut next_scope = self.type_scope.clone();
+        next_scope.extend_from_generics(
+            &sig.generics,
+            None,
+            self.path,
+            &self.module,
+            self.aliases,
+            self.resolver,
+        );
+        let prev_scope = std::mem::replace(&mut self.type_scope, next_scope);
         self.push_scope();
         for inp in &sig.inputs {
             match inp {
                 FnArg::Receiver(_) => {
-                    if let Some((st, sprov)) = self.enclosing_impl.clone() {
+                    if let Some((st, sprov)) = self.type_scope.self_ty.clone() {
                         let vid = *ufoid();
                         let tid = self.type_intern.intern(&st);
                         self.seed_expr(vid, tid, sprov);
@@ -2028,6 +2633,7 @@ impl BodyExtractor<'_, '_> {
         }
         let _ = self.eval_block_stmts(block);
         self.pop_scope();
+        self.type_scope = prev_scope;
     }
 }
 
@@ -2051,36 +2657,67 @@ impl<'ast> Visit<'ast> for BodyExtractor<'_, '_> {
                 record_item_macro_shadow(item, &mut next);
             }
             let prev = std::mem::replace(&mut self.shadowed_macros, next);
+            let prev_scope = std::mem::take(&mut self.type_scope);
             self.module.push(node.ident.to_string());
             for item in items {
                 self.visit_item(item);
             }
             self.module.pop();
+            self.type_scope = prev_scope;
             self.shadowed_macros = prev;
         }
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
-        let prev = self.enclosing_impl.take();
-        self.enclosing_impl = resolve_type(
-            &node.self_ty,
+        let next_scope = TypeScope::from_impl(
+            node,
             self.path,
             &self.module,
-            None,
             self.aliases,
             self.resolver,
-        )
-        .and_then(|(tr, prov)| tr.as_named().map(|k| (k.to_owned(), prov)));
+            self.type_scope.local_type_shadows.clone(),
+        );
+        let prev_scope = std::mem::replace(&mut self.type_scope, next_scope);
         for item in &node.items {
             if let ImplItem::Fn(m) = item {
                 self.visit_fn_sig_and_body(&m.sig, &m.block);
             }
         }
-        self.enclosing_impl = prev;
+        self.type_scope = prev_scope;
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        let next_scope = TypeScope::from_generics(
+            &node.generics,
+            Some(&node.supertraits),
+            self.path,
+            &self.module,
+            self.aliases,
+            self.resolver,
+            self.type_scope.local_type_shadows.clone(),
+        );
+        let prev_scope = std::mem::replace(&mut self.type_scope, next_scope);
+        for item in &node.items {
+            if let syn::TraitItem::Fn(m) = item {
+                if let Some(block) = &m.default {
+                    self.visit_fn_sig_and_body(&m.sig, block);
+                }
+            }
+        }
+        self.type_scope = prev_scope;
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        // Nested `fn` items inside an `impl` or outer `fn` block cannot inherit
+        // outer `Self` or outer generic parameters/bounds, while still seeing
+        // block-local type shadows.
+        let next_scope = TypeScope {
+            local_type_shadows: self.type_scope.local_type_shadows.clone(),
+            ..TypeScope::default()
+        };
+        let prev_scope = std::mem::replace(&mut self.type_scope, next_scope);
         self.visit_fn_sig_and_body(&node.sig, &node.block);
+        self.type_scope = prev_scope;
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
@@ -2344,7 +2981,9 @@ impl ProvWalkCtx<'_> {
                             out.merge(fprov);
                             self.collect_expr_prov(base, base_tid, visited, out);
                         }
-                        if let Some(&elem_expr) = self.graph.synth_field_src.get(&(base_tid, fname_id)) {
+                        if let Some(&elem_expr) =
+                            self.graph.synth_field_src.get(&(base_tid, fname_id))
+                        {
                             if self
                                 .expr_types
                                 .get(&elem_expr)
@@ -2629,7 +3268,7 @@ pub(crate) fn resolve_methods(
             graph: &mut graph,
             calls: &mut call_records,
             scopes: vec![HashMap::new()],
-            enclosing_impl: None,
+            type_scope: TypeScope::default(),
             shadowed_macros: HashSet::new(),
             local_fn_shadows: HashSet::new(),
         };
@@ -2647,7 +3286,7 @@ pub(crate) fn resolve_methods(
         }
     }
 
-    // Analyze & execute the 10 positive Avalanche rules to quiescence.
+    // Analyze & execute the 14 positive Avalanche rules to quiescence.
     let (rule_facts, rule_revs) = build_avalanche_rules()?;
     let analysis = analyze(&rule_facts, rule_revs.iter().copied())
         .map_err(|e| anyhow!("rust-nav-v2 avalanche analyze failed: {e:?}"))?;
@@ -2704,7 +3343,10 @@ pub(crate) fn resolve_methods(
         } else if a == ATTR_INNER_ELEM_TYPE {
             inner_elem_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_RESULT_TO_OPTION {
-            result_to_option_rev.entry(obj).or_default().push(*trible.e());
+            result_to_option_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
         } else if a == ATTR_BORROWED_TYPE {
             borrowed_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_FUTURE_OUTPUT_TYPE {

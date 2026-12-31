@@ -2173,21 +2173,21 @@ fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
         "    pub fn play(&self) -> u32 { 2 }\n",
         "}\n",
         "pub trait Carrier {\n",
-        "    type Output;\n",
-        "    fn take(self) -> Self::Output;\n",
+        "    type Output<K>;\n",
+        "    fn take(self) -> Self::Output<u8>;\n",
         "}\n",
         "pub struct Boxed;\n",
         "impl Carrier for Boxed {\n",
-        "    type Output = Alpha;\n",
-        "    fn take(self) -> Self::Output { Alpha }\n",
+        "    type Output<K> = Alpha;\n",
+        "    fn take(self) -> Self::Output<u8> { Alpha }\n",
         "}\n",
         "pub fn make() -> Boxed { Boxed }\n",
     );
     let provider_r2 = provider_r1
-        .replace("type Output = Alpha;", "type Output = Beta;")
+        .replace("type Output<K> = Alpha;", "type Output<K> = Beta;")
         .replace(
-            "fn take(self) -> Self::Output { Alpha }",
-            "fn take(self) -> Self::Output { Beta }",
+            "fn take(self) -> Self::Output<u8> { Alpha }",
+            "fn take(self) -> Self::Output<u8> { Beta }",
         );
 
     let fixture = Fixture::new(vec![
@@ -2218,10 +2218,16 @@ fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
     let beta_play = select("src/provider.rs:7:12");
     let def_make = select("src/provider.rs:18:8");
 
-    // Before compiler evidence: associated-type receiver projection cannot be
-    // resolved by syntactic rust-nav-v1/v2.
-    assert_eq!(unresolved(&code.definition(&call_play, &r1).unwrap()), "method");
-    assert_eq!(unresolved(&code.definition(&call_play, &r2).unwrap()), "method");
+    // Before compiler evidence: GAT receiver projection cannot be resolved by
+    // syntactic rust-nav-v1/v2.
+    assert_eq!(
+        unresolved(&code.definition(&call_play, &r1).unwrap()),
+        "method"
+    );
+    assert_eq!(
+        unresolved(&code.definition(&call_play, &r2).unwrap()),
+        "method"
+    );
     assert!(!code.definition(&call_play, &r1).unwrap().rustc_covered);
 
     let scan_and_units = |filter: &Filter, prov_bytes: &[u8]| -> (Id, Id, Id) {
@@ -2246,7 +2252,10 @@ fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
 
     let (scan_r1, caller_u1, provider_u1) = scan_and_units(&r1, provider_r1.as_bytes());
     let (scan_r2, caller_u2, provider_u2) = scan_and_units(&r2, provider_r2.as_bytes());
-    assert_eq!(caller_u1, caller_u2, "caller unit bytes must be identical across R1 and R2");
+    assert_eq!(
+        caller_u1, caller_u2,
+        "caller unit bytes must be identical across R1 and R2"
+    );
 
     // 0-based columns for LineLocation:
     // src/caller.rs line 4: "    x.play()" -> cols 6..10 ("play")
@@ -2323,18 +2332,30 @@ fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
     let d1 = code.definition(&call_play, &r1).unwrap();
     assert!(d1.rustc_covered);
     assert_eq!(bound(&d1), "src/provider.rs:3:12-3:16");
-    assert_eq!(d1.declaration().unwrap().name.as_deref(), Some("provider::Alpha::play"));
+    assert_eq!(
+        d1.declaration().unwrap().name.as_deref(),
+        Some("provider::Alpha::play")
+    );
     assert_eq!(d1.answers[0].resolver, Some(RESOLVER_RUSTC_V1));
     assert_eq!(d1.catalogued.as_ref().map(|c| c.line), Some(3));
     let rendered_r1 = collect(|out| navigate::render::definition(&d1, out));
-    assert!(rendered_r1.contains("compiler-checked in this revision (rustc-v1"), "{rendered_r1}");
-    assert!(rendered_r1.contains("provider::Alpha::play"), "{rendered_r1}");
+    assert!(
+        rendered_r1.contains("compiler-checked in this revision (rustc-v1"),
+        "{rendered_r1}"
+    );
+    assert!(
+        rendered_r1.contains("provider::Alpha::play"),
+        "{rendered_r1}"
+    );
 
     // R2: the EXACT same caller occurrence resolves x.play() -> provider::Beta::play.
     let d2 = code.definition(&call_play, &r2).unwrap();
     assert!(d2.rustc_covered);
     assert_eq!(bound(&d2), "src/provider.rs:7:12-7:16");
-    assert_eq!(d2.declaration().unwrap().name.as_deref(), Some("provider::Beta::play"));
+    assert_eq!(
+        d2.declaration().unwrap().name.as_deref(),
+        Some("provider::Beta::play")
+    );
     assert_eq!(d2.answers[0].resolver, Some(RESOLVER_RUSTC_V1));
     assert_eq!(d2.catalogued.as_ref().map(|c| c.line), Some(7));
 
@@ -2408,12 +2429,14 @@ fn compiler_bindings_disambiguate_receiver_type_across_revisions() {
     assert_eq!(d1_conflict.answers.len(), 2);
     assert!(d1_conflict.declaration().is_none());
     let rendered_conflict = collect(|out| navigate::render::definition(&d1_conflict, out));
-    assert!(rendered_conflict.contains("CONFLICTING stored answers (2)"), "{rendered_conflict}");
+    assert!(
+        rendered_conflict.contains("CONFLICTING stored answers (2)"),
+        "{rendered_conflict}"
+    );
 }
 
 #[test]
 fn rust_nav_v2_soundness_branch_intersection_local_fn_shadow_and_fallible_new() {
-
     let worker_rs = r#"pub trait Runner {
     fn run(&self) -> usize;
 }
@@ -2691,14 +2714,29 @@ pub mod caller;
         ("local_shadows_free_fn", "x.run()"),
         ("explicit_dyn_erases_uniform_if", "x.run()"),
         ("tuple_destructure_shadows_free_fn", "make_worker().run()"),
-        ("fn_local_item_shadows_free_fn_before_and_after", "let a = make_worker().run();"),
-        ("fn_local_item_shadows_free_fn_before_and_after", "let b = make_worker().run();"),
-        ("fallible_factory_and_trait_default_new", "TraitGuard::new().run()"),
+        (
+            "fn_local_item_shadows_free_fn_before_and_after",
+            "let a = make_worker().run();",
+        ),
+        (
+            "fn_local_item_shadows_free_fn_before_and_after",
+            "let b = make_worker().run();",
+        ),
+        (
+            "fallible_factory_and_trait_default_new",
+            "TraitGuard::new().run()",
+        ),
         ("block_use_shadows_free_fn", "x.run()"),
         ("labeled_block_break_value_not_diverging", "x.run()"),
         ("box_dyn_erases_box_worker", "b.run()"),
-        ("result_dyn_ok_infer_err_does_not_leak_worker", "r.unwrap().run()"),
-        ("fallible_factory_and_trait_default_new", "_unwrapped_err_case.run()"),
+        (
+            "result_dyn_ok_infer_err_does_not_leak_worker",
+            "r.unwrap().run()",
+        ),
+        (
+            "fallible_factory_and_trait_default_new",
+            "_unwrapped_err_case.run()",
+        ),
     ] {
         let def = code.definition(&call_sel(fn_name, needle), &rev).unwrap();
         assert_eq!(
@@ -2730,8 +2768,14 @@ pub mod caller;
         ("infer_ref_preserves_worker", "x.run()"),
         ("result_infer_ok_preserves_worker", "r.unwrap().run()"),
         ("sibling_outer_still_calls_free_fn", "make_worker().run()"),
-        ("fallible_factory_and_trait_default_new", "Worker::new().unwrap().run()"),
-        ("fallible_factory_and_trait_default_new", "Guard::new().run()"),
+        (
+            "fallible_factory_and_trait_default_new",
+            "Worker::new().unwrap().run()",
+        ),
+        (
+            "fallible_factory_and_trait_default_new",
+            "Guard::new().run()",
+        ),
     ] {
         let def = code.definition(&call_sel(fn_name, needle), &rev).unwrap();
         assert_eq!(
@@ -2741,7 +2785,6 @@ pub mod caller;
         );
     }
 }
-
 
 #[test]
 fn rust_nav_v2_by_value_inherent_option_result_and_no_unsound_builtin_method_heuristics() {
@@ -3173,7 +3216,10 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
             .unwrap();
         let line_no = idx + 1;
         let col = line.find(method).unwrap() + 1;
-        format!("src/types.rs:{line_no}:{col}-{line_no}:{}", col + method.len())
+        format!(
+            "src/types.rs:{line_no}:{col}-{line_no}:{}",
+            col + method.len()
+        )
     };
     let inner_run = find_site("fn run(&self) -> usize {", "run");
     let store_step = find_site("pub fn step(&self) -> usize {", "step");
@@ -3183,10 +3229,19 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
         ("wrapper_iter_no_false_wrapper_run", "w.iter().run()"),
         ("erase_wrap_as_ref", "e.as_ref().run()"),
         ("erase_wrap_clone", "e.clone().run()"),
-        ("option_clone_by_val_beats_std_clone", "opt.clone().unwrap().run()"),
-        ("option_custom_context_calls_alt", "opt.context(\"x\").unwrap().run()"),
+        (
+            "option_clone_by_val_beats_std_clone",
+            "opt.clone().unwrap().run()",
+        ),
+        (
+            "option_custom_context_calls_alt",
+            "opt.context(\"x\").unwrap().run()",
+        ),
         ("option_custom_ok_calls_alt", "opt.ok().unwrap().run()"),
-        ("option_byval_as_ref_calls_alt", "opt.as_ref().unwrap().run()"),
+        (
+            "option_byval_as_ref_calls_alt",
+            "opt.as_ref().unwrap().run()",
+        ),
         ("option_ref_as_mut_calls_alt", "opt.as_mut().unwrap().run()"),
         ("result_double_ok_calls_alt", "res.ok().ok().unwrap().run()"),
         ("borrowed_option_unwrap_calls_alt", "opt.unwrap().run()"),
@@ -3196,13 +3251,18 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
         ("local_ref_option_unwrap_calls_alt", "y.unwrap().run()"),
         ("local_ref_result_ok_calls_alt", "y.ok().unwrap().run()"),
         ("nested_borrowed_option_match_calls_alt", "y.unwrap().run()"),
-        ("option_non_clone_custom_clone_calls_alt", "opt.clone().unwrap().run()"),
+        (
+            "option_non_clone_custom_clone_calls_alt",
+            "opt.clone().unwrap().run()",
+        ),
         ("vec_custom_iter_calls_alt", "sum += item.run();"),
         ("vec_custom_first_calls_alt", "xs.first().run()"),
         ("slice_first_calls_opt_run", "xs.first().run()"),
         ("slice_iter_next_calls_opt_run", "xs.iter().next().run()"),
     ] {
-        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
         assert_eq!(
             unresolved(&def),
             "method",
@@ -3213,7 +3273,14 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
 
     // All 14 positive controls MUST bind uniquely to <Inner as Runner>::run or StoreIter::step:
     assert_eq!(
-        bound(&code.definition(&call_sel("wrapper_iter_step", "w.iter().step()", "step"), &rev).unwrap()),
+        bound(
+            &code
+                .definition(
+                    &call_sel("wrapper_iter_step", "w.iter().step()", "step"),
+                    &rev
+                )
+                .unwrap()
+        ),
         store_step
     );
     for (fn_name, needle) in [
@@ -3231,7 +3298,9 @@ pub fn for_loop_over_vec_binds_inner(xs: Vec<Inner>) -> usize {
         ("ref_expr_option_if_let_some", "inner.run()"),
         ("for_loop_over_vec_binds_inner", "sum += item.run();"),
     ] {
-        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
         assert_eq!(
             bound(&def),
             inner_run,
@@ -3626,7 +3695,10 @@ pub mod caller;
             if line.contains("fn ") && line.contains(method) {
                 let line_no = start + offset + 1;
                 let col = line.find(method).unwrap() + 1;
-                return format!("src/types.rs:{line_no}:{col}-{line_no}:{}", col + method.len());
+                return format!(
+                    "src/types.rs:{line_no}:{col}-{line_no}:{}",
+                    col + method.len()
+                );
             }
         }
         panic!("missing {method} after {marker}");
@@ -3637,24 +3709,47 @@ pub mod caller;
 
     // All 16 negative controls MUST stay unresolved ("method"), never falsely binding to Inner::run:
     for (fn_name, needle) in [
-        ("async_fn_option_unwrap_before_await", "get_opt().unwrap().run()"),
-        ("async_method_option_unwrap_before_await", "s.read_opt().unwrap().run()"),
-        ("async_assoc_option_unwrap_before_await", "Source::open_opt().unwrap().run()"),
+        (
+            "async_fn_option_unwrap_before_await",
+            "get_opt().unwrap().run()",
+        ),
+        (
+            "async_method_option_unwrap_before_await",
+            "s.read_opt().unwrap().run()",
+        ),
+        (
+            "async_assoc_option_unwrap_before_await",
+            "Source::open_opt().unwrap().run()",
+        ),
         ("async_fn_concrete_before_await", "get_inner().run()"),
-        ("async_fn_borrowed_option_after_await_unwrap", "get_ref_opt(opt).await.unwrap().run()"),
+        (
+            "async_fn_borrowed_option_after_await_unwrap",
+            "get_ref_opt(opt).await.unwrap().run()",
+        ),
         ("async_block_unwrap_before_await", "f.unwrap().run()"),
         ("async_block_labeled_break_coercion", "f.await.run()"),
         ("sync_labeled_break_coercion", "x.run()"),
         ("async_block_macro_hidden_return", "f.await.run()"),
         ("async_block_explicit_return_coercion", "f.await.run()"),
-        ("async_block_nested_async_fn_single_await", "(async { get_inner() }).await.run()"),
-        ("async_block_nested_async_block_single_await", "(async { async { inner } }).await.run()"),
-        ("into_future_concrete_await", "make_into_future().await.run()"),
+        (
+            "async_block_nested_async_fn_single_await",
+            "(async { get_inner() }).await.run()",
+        ),
+        (
+            "async_block_nested_async_block_single_await",
+            "(async { async { inner } }).await.run()",
+        ),
+        (
+            "into_future_concrete_await",
+            "make_into_future().await.run()",
+        ),
         ("unary_deref_custom_target", "(*dw).run()"),
         ("unary_not_custom_output", "(!nw).run()"),
         ("unary_neg_custom_output", "(-gw).run()"),
     ] {
-        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
         assert_eq!(
             unresolved(&def),
             "method",
@@ -3665,23 +3760,47 @@ pub mod caller;
 
     // All 12 positive controls MUST bind uniquely to <Inner as Runner>::run or NotWrap::prep:
     assert_eq!(
-        bound(&code.definition(&call_sel("unary_operand_inner_call_resolved", "!nw.prep()", "prep"), &rev).unwrap()),
+        bound(
+            &code
+                .definition(
+                    &call_sel("unary_operand_inner_call_resolved", "!nw.prep()", "prep"),
+                    &rev
+                )
+                .unwrap()
+        ),
         not_wrap_prep
     );
     for (fn_name, needle) in [
-        ("async_fn_option_unwrap_after_await", "get_opt().await.unwrap().run()"),
-        ("async_method_option_unwrap_after_await", "s.read_opt().await.unwrap().run()"),
-        ("async_assoc_option_unwrap_after_await", "Source::open_opt().await.unwrap().run()"),
+        (
+            "async_fn_option_unwrap_after_await",
+            "get_opt().await.unwrap().run()",
+        ),
+        (
+            "async_method_option_unwrap_after_await",
+            "s.read_opt().await.unwrap().run()",
+        ),
+        (
+            "async_assoc_option_unwrap_after_await",
+            "Source::open_opt().await.unwrap().run()",
+        ),
         ("async_fn_concrete_after_await", "get_inner().await.run()"),
         ("async_fn_borrowed_option_if_let_after_await", "i.run()"),
         ("async_fn_vec_for_loop_after_await", "item.run()"),
-        ("async_block_plain_await", "(async { make_opt() }).await.unwrap().run()"),
+        (
+            "async_block_plain_await",
+            "(async { make_opt() }).await.unwrap().run()",
+        ),
         ("async_block_copied_var_await", "g.await.unwrap().run()"),
-        ("async_block_nested_async_fn_double_await", "(async { get_inner() }).await.await.run()"),
+        (
+            "async_block_nested_async_fn_double_await",
+            "(async { get_inner() }).await.await.run()",
+        ),
         ("async_block_inner_call_resolved", "inner.run()"),
         ("labeled_block_inner_call_resolved", "inner.run()"),
     ] {
-        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
         assert_eq!(
             bound(&def),
             inner_run,
@@ -3708,7 +3827,11 @@ pub mod caller;
     let rev2 = fixture.at_head();
     let def2 = code
         .definition(
-            &call_sel("async_fn_option_unwrap_after_await", "get_opt().await.unwrap().run()", "run"),
+            &call_sel(
+                "async_fn_option_unwrap_after_await",
+                "get_opt().await.unwrap().run()",
+                "run",
+            ),
             &rev2,
         )
         .unwrap();
@@ -4030,7 +4153,10 @@ pub fn tuple_param_pattern((i, _): (Inner, u8)) {
             if line.contains("fn ") && line.contains(method) {
                 let line_no = start + offset + 1;
                 let col = line.find(method).unwrap() + 1;
-                return format!("src/types.rs:{line_no}:{col}-{line_no}:{}", col + method.len());
+                return format!(
+                    "src/types.rs:{line_no}:{col}-{line_no}:{}",
+                    col + method.len()
+                );
             }
         }
         panic!("missing {method} after {marker}");
@@ -4040,12 +4166,21 @@ pub fn tuple_param_pattern((i, _): (Inner, u8)) {
 
     // All 20 negative controls MUST stay unresolved ("method"), never falsely binding to Inner::run:
     for (fn_name, needle) in [
-        ("borrowed_tuple_destructure_option_unwrap", "a.unwrap().run()"),
+        (
+            "borrowed_tuple_destructure_option_unwrap",
+            "a.unwrap().run()",
+        ),
         ("borrowed_tuple_field_option_unwrap", "t.0.unwrap().run()"),
         ("borrowed_tuple_ref_pat_option_unwrap", "b.unwrap().run()"),
-        ("borrowed_tuple_literal_destructure_option_unwrap", "a.unwrap().run()"),
+        (
+            "borrowed_tuple_literal_destructure_option_unwrap",
+            "a.unwrap().run()",
+        ),
         ("owned_tuple_ref_binding_option_unwrap", "a.unwrap().run()"),
-        ("borrowed_tuple_struct_pat_option_unwrap", "a.unwrap().run()"),
+        (
+            "borrowed_tuple_struct_pat_option_unwrap",
+            "a.unwrap().run()",
+        ),
         ("borrowed_vec_for_option_unwrap", "a.unwrap().run()"),
         ("borrowed_vec_index_option_unwrap", "v[0].unwrap().run()"),
         ("owned_vec_ref_for_option_unwrap", "a.unwrap().run()"),
@@ -4061,7 +4196,9 @@ pub fn tuple_param_pattern((i, _): (Inner, u8)) {
         ("tuple_type_annotation_erasure", "x.run()"),
         ("tuple_mixed_annotation_erased_slot", "x.run()"),
     ] {
-        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
         assert_eq!(
             unresolved(&def),
             "method",
@@ -4088,7 +4225,9 @@ pub fn tuple_param_pattern((i, _): (Inner, u8)) {
         ("chained_tuple_type_alias", "p.0.run()"),
         ("tuple_param_pattern", "i.run()"),
     ] {
-        let def = code.definition(&call_sel(fn_name, needle, "run"), &rev).unwrap();
+        let def = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev)
+            .unwrap();
         assert_eq!(
             bound(&def),
             inner_run,
@@ -4102,7 +4241,10 @@ pub fn tuple_param_pattern((i, _): (Inner, u8)) {
     // tuple-struct and synthetic-tuple-literal calls in untouched `src/caller.rs` and
     // rebind them cleanly to `Other::run`.
     let updated_types = types_rs
-        .replace("pub struct Wrap(pub Inner, pub u8);", "pub struct Wrap(pub Other, pub u8);")
+        .replace(
+            "pub struct Wrap(pub Inner, pub u8);",
+            "pub struct Wrap(pub Other, pub u8);",
+        )
         .replace(
             "pub fn make(inner: Inner) -> Self {
         Self(inner, 1)
@@ -4128,7 +4270,894 @@ pub fn tuple_param_pattern((i, _): (Inner, u8)) {
         ("tuple_struct_constructor_field", "w.0.run()"),
         ("tuple_literal_field_access", "t.0.run()"),
     ] {
-        let def2 = code.definition(&call_sel(fn_name, needle, "run"), &rev2).unwrap();
+        let def2 = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev2)
+            .unwrap();
+        assert_eq!(
+            bound(&def2),
+            other_run,
+            "after cross-file edit, {fn_name} ({needle}) should rebind to Other::run, got {:?}",
+            def2.answers
+        );
+    }
+}
+
+#[test]
+fn code_navigate_assoc_types_self_assoc_and_type_shadowing() {
+    let types_rs = r#"pub trait Do {
+    fn run(&self);
+}
+
+#[derive(Copy, Clone)]
+pub struct Inner;
+impl Do for Inner {
+    fn run(&self) {}
+}
+impl Inner {
+    pub fn make() -> Inner {
+        Inner
+    }
+}
+
+pub struct Other;
+impl Other {
+    pub fn run(&self) {}
+    pub fn pick(&self) -> u8 {
+        2
+    }
+}
+
+pub struct T;
+impl T {
+    pub fn pick(&self) -> u8 {
+        1
+    }
+}
+
+pub struct Boxed {
+    pub v: u8,
+}
+impl Boxed {
+    pub fn run(&self) {}
+}
+
+pub trait Take {
+    fn unwrap(self) -> Other;
+}
+impl Take for &Option<Inner> {
+    fn unwrap(self) -> Other {
+        Other
+    }
+}
+
+pub trait Layout {
+    type Out;
+    fn make(&self) -> Self::Out;
+}
+
+pub mod alt {
+    pub trait Layout {
+        type Out;
+    }
+    pub type Out = crate::types::Other;
+}
+
+pub trait Family<K> {
+    type Out;
+}
+
+pub struct Left;
+pub struct Right;
+pub trait Lookup<K> {
+    type Out;
+}
+
+pub trait View {
+    type Out<X>;
+}
+
+pub trait ConstView<const N: usize> {
+    type Out;
+}
+
+pub trait WrapTrait {
+    type Out;
+}
+
+pub trait SubLayout: Layout<Out = Inner> {
+    fn default_go(&self, x: Self::Out, y: <Self as Layout>::Out) {
+        x.run();
+        y.run();
+    }
+}
+
+pub type TargetAlias = Inner;
+
+pub struct Holder;
+impl Layout for Holder {
+    type Out = Inner;
+    fn make(&self) -> Self::Out {
+        Inner
+    }
+}
+
+pub struct OtherHolder;
+impl Layout for OtherHolder {
+    type Out = Other;
+    fn make(&self) -> Self::Out {
+        Other
+    }
+}
+
+pub trait PairLayout {
+    type Out;
+    type Pair;
+    fn take_pair(&self, p: Self::Pair);
+}
+impl PairLayout for Holder {
+    type Out = Inner;
+    type Pair = (Self::Out, u8);
+    fn take_pair(&self, p: Self::Pair) {
+        p.0.run();
+    }
+}
+
+pub struct BothHolder;
+impl Layout for BothHolder {
+    type Out = Inner;
+    fn make(&self) -> Self::Out {
+        Inner
+    }
+}
+impl alt::Layout for BothHolder {
+    type Out = Other;
+}
+impl BothHolder {
+    pub fn inherent_no_bleed(&self, x: <Self as Layout>::Out) {
+        x.run();
+    }
+}
+
+pub struct GatHolder;
+impl View for GatHolder {
+    type Out<X> = (X, u8);
+}
+
+pub struct AssocBox<T: Layout<Out = Inner>> {
+    pub item: T::Out,
+}
+
+pub struct GenWrap<T>(pub T);
+impl<T: Layout<Out = Inner>> GenWrap<T> {
+    pub fn get(&self, x: T::Out) -> T::Out {
+        x
+    }
+}
+
+pub async fn make_assoc_async<T: Layout<Out = Result<Inner, ()>>>(x: T::Out) -> T::Out {
+    x
+}
+
+pub fn make_assoc_fn<T: Layout<Out = Inner>>(x: T::Out) -> T::Out {
+    x
+}
+"#;
+
+    let caller_rs = r#"use crate::types::{
+    alt, AssocBox, BothHolder, Boxed, ConstView, Do, Family, GatHolder, GenWrap, Holder, Inner,
+    Layout, Layout as MyLayout, Left, Lookup, Other, PairLayout, Right, Take, TargetAlias, View,
+    WrapTrait, T,
+};
+
+// --- NEGATIVE CONTROLS (all must abstain; never falsely bind to Inner::run / T::pick / Boxed::run) ---
+
+// 1. Pisib 687012cc: qualified alt::Layout<Out = Inner> must NOT leak into <T as Layout>::Out.
+pub fn neg_pisib_qualified_bound_no_leak<T: Layout + alt::Layout<Out = Inner>>(
+    x: <T as Layout>::Out,
+) where
+    <T as Layout>::Out: Do,
+{
+    x.run();
+}
+
+// 2. Pisib 402c4bce: parameterized trait single equality must NOT leak to different arg.
+pub fn neg_parameterized_trait_single_eq<T: Family<u8, Out = Inner> + Family<u16>>(
+    x: <T as Family<u16>>::Out,
+) where
+    <T as Family<u16>>::Out: Do,
+{
+    x.run();
+}
+
+// 3. Astra fe6f3d20: parameterized trait two instantiations must NOT leak Left into Right.
+pub fn neg_parameterized_trait_two_inst<T: Lookup<Left, Out = Inner> + Lookup<Right, Out = Other>>(
+    x: <T as Lookup<Right>>::Out,
+) {
+    x.run();
+}
+
+// 4. Pisib 402c4bce: GAT single equality must NOT leak Out<u8> into Out<u16>.
+pub fn neg_gat_single_eq<T: View<Out<u8> = Inner>>(x: T::Out<u16>)
+where
+    T::Out<u16>: Do,
+{
+    x.run();
+}
+
+// 5. Astra fe6f3d20: GAT in trait impl must abstain.
+pub trait GatOwn {
+    type Out<X>;
+    fn check_gat(&self, a: Self::Out<Inner>, b: Self::Out<Other>);
+}
+impl GatOwn for GatHolder {
+    type Out<X> = (X, u8);
+    fn check_gat(&self, _a: Self::Out<Inner>, b: Self::Out<Other>) {
+        b.0.run();
+    }
+}
+
+// 6. Const-parameterized trait must NOT leak N=1 into N=2.
+pub fn neg_const_trait_bound<T: ConstView<1, Out = Inner> + ConstView<2, Out = Other>>(
+    x: <T as ConstView<2>>::Out,
+) {
+    x.run();
+}
+
+// 7. Wrong qualified trait on Self inside trait impl (Pisib 402c4bce).
+pub trait AltCheck: Layout {
+    type Out;
+    fn wrong_qself(&self, x: <Self as Layout>::Out);
+}
+impl AltCheck for BothHolder {
+    type Out = Other;
+    fn wrong_qself(&self, x: <Self as Layout>::Out) {
+        x.run();
+    }
+}
+
+// 8. Generic type parameter shadowing same-named concrete struct `Inner`.
+pub fn neg_generic_shadows_concrete_param<Inner: Do>(x: Inner) {
+    x.run();
+}
+
+// 9. Generic type parameter shadowing associated call `Inner::make()`.
+pub trait Make {
+    fn make() -> Other;
+}
+pub fn neg_generic_shadows_assoc_call<Inner: Make>() {
+    Inner::make().run();
+}
+
+// 10. Blanket impl generic parameter shadowing same-named concrete struct `Inner`.
+pub trait Blanket {
+    fn blanket_run(&self);
+}
+impl<Inner: Do> Blanket for Inner {
+    fn blanket_run(&self) {
+        self.run();
+    }
+}
+
+// 11. Nested fn inside generic fn must NOT inherit outer generic assoc bound.
+pub fn neg_nested_fn_no_outer_bound<T: Layout<Out = Inner>>(_outer: T::Out) {
+    fn inner_fn<T: Layout>(x: T::Out)
+    where
+        T::Out: Do,
+    {
+        x.run();
+    }
+    let _ = inner_fn::<BothHolder>;
+}
+
+// 12. Block-local `use alt::Layout;` shadows outer `Layout`.
+pub fn neg_block_use_shadows_trait<T: Layout<Out = Inner> + alt::Layout>(
+    raw: <T as alt::Layout>::Out,
+) where
+    <T as alt::Layout>::Out: Do,
+{
+    use crate::types::alt::Layout;
+    let x: <T as Layout>::Out = raw;
+    x.run();
+}
+
+// 13. Block-local `struct Inner;` shadows outer `types::Inner` (unit struct).
+pub fn neg_block_unit_struct_shadow() {
+    struct Inner;
+    impl Inner {
+        fn run(&self) {}
+    }
+    let x = Inner;
+    x.run();
+}
+
+// 14. Block-local `struct Boxed { v: u8 }` shadows outer `types::Boxed` (struct literal).
+pub fn neg_block_struct_literal_shadow() {
+    struct Boxed {
+        v: u8,
+    }
+    impl Boxed {
+        fn run(&self) {}
+    }
+    let b = Boxed { v: 1 };
+    let _ = b.v;
+    b.run();
+}
+
+// 15. Borrowed assoc Option `&Option<Inner>` must demote, never call Option::unwrap -> Inner::run.
+pub fn neg_borrowed_assoc_option_unwrap<T: Layout<Out = Option<Inner>>>(x: &T::Out) {
+    x.unwrap().run();
+}
+
+// 16. Borrowed assoc tuple destructure `&(Option<Inner>, u8)` must demote.
+pub fn neg_borrowed_assoc_tuple_destructure<T: Layout<Out = (Option<Inner>, u8)>>(t: &T::Out) {
+    let (a, _) = t;
+    a.unwrap().run();
+}
+
+// 17. External std `Iterator` vs local `ext_alt::Iterator` mismatch.
+pub mod ext_alt {
+    pub trait Iterator {
+        type Item;
+    }
+}
+pub fn neg_std_vs_alt_iterator<T: ext_alt::Iterator + std::iter::Iterator<Item = Inner>>(
+    x: <T as ext_alt::Iterator>::Item,
+) where
+    <T as ext_alt::Iterator>::Item: Do,
+{
+    x.run();
+}
+
+// 18. Astra 1e95a831 + ddbfa65c: nested fn sees enclosing block's later `type T = Other;` shadow.
+pub fn neg_astra_nested_fn_later_type_shadow<T>(_: T) -> u8 {
+    fn inner_shadowed(x: T) -> u8 {
+        x.pick()
+    }
+    let y = inner_shadowed(Other);
+    type T = Other;
+    y
+}
+pub fn pos_astra_nested_fn_control() -> u8 {
+    fn inner_control(x: T) -> u8 {
+        x.pick()
+    }
+    inner_control(crate::types::T)
+}
+
+// 19. Pisib 7753b3f1: nested fn & body see later `use` renames while `crate::types::Layout` stays outer.
+pub fn pisib_7753_later_use_renames<T: Layout<Out = Inner> + alt::Layout<Out = Other>>() {
+    fn inner_7753<T: Layout<Out = Inner>>(x: T::Out) {
+        x.run();
+    }
+    inner_7753::<T>(Other);
+    let y: <T as Layout>::Out = Other;
+    y.run();
+    let z: <T as crate::types::Layout>::Out = crate::types::Inner;
+    z.run();
+    use crate::types::alt::Layout;
+    use crate::types::Other as Inner;
+}
+
+// 20. Pisib 4e2eedc7: block-local `use crate::types::alt as T;` shadows generic base `T` inside inner block only.
+pub fn pisib_4e2e_block_mod_shadows_generic<T: Layout<Out = Inner>>(a: T::Out) {
+    a.run();
+    {
+        let b: T::Out = crate::types::Other;
+        b.run();
+        use crate::types::alt as T;
+    }
+    let c: T::Out = Inner;
+    c.run();
+}
+
+// 21. Pisib 502771fe: block-local `use crate::types::OtherHolder as T;` shadows qualified `<T as Layout>::Out` inside inner block only.
+pub fn pisib_5027_block_struct_shadows_qself<T: Layout<Out = Inner>>(a: T::Out) {
+    a.run();
+    {
+        let b: <T as Layout>::Out = crate::types::Other;
+        b.run();
+        use crate::types::OtherHolder as T;
+    }
+    let c: T::Out = Inner;
+    c.run();
+}
+
+// --- POSITIVE CONTROLS ---
+
+// 1. Pisib 687012cc positive control.
+pub fn pos_pisib_qualified_with_alt<T: Layout<Out = Inner> + alt::Layout>(
+    x: <T as Layout>::Out,
+) where
+    <T as alt::Layout>::Out: Do,
+{
+    x.run();
+}
+
+// 2. Conflicting bounds with distinct canonical traits: qualified `<T as alt::Layout>::Out` -> Other::run.
+pub fn pos_conflicting_qualified_other<T: Layout<Out = Inner> + alt::Layout<Out = Other>>(
+    x: <T as alt::Layout>::Out,
+) {
+    x.run();
+}
+
+// 3. Inline unqualified `T::Out`.
+pub fn pos_inline_unqualified<T: Layout<Out = Inner>>(x: T::Out) {
+    x.run();
+}
+
+// 4. `where` clause unqualified `T::Out`.
+pub fn pos_where_unqualified<T>(x: T::Out)
+where
+    T: Layout<Out = Inner>,
+{
+    x.run();
+}
+
+// 5. Renamed `use` trait alias matching canonical in-revision trait.
+pub fn pos_renamed_trait_alias<T: MyLayout<Out = Inner>>(
+    x: <T as crate::types::Layout>::Out,
+) {
+    x.run();
+}
+
+// 6. External std `Iterator<Item = Inner>` (unqualified and qualified).
+pub fn pos_std_iterator_unqual<T: Iterator<Item = Inner>>(x: T::Item) {
+    x.run();
+}
+pub fn pos_std_iterator_qual<T: Iterator<Item = Inner>>(x: <T as Iterator>::Item) {
+    x.run();
+}
+
+// 7. Trait-impl `Self::Out` method return type consumed cross-file.
+pub fn pos_trait_impl_self_out_ret(h: &Holder) {
+    h.make().run();
+}
+
+// 8. Trait-impl `<Self as OwnLayout>::Out` matching enclosing trait impl.
+pub trait OwnLayout {
+    type Out;
+    fn use_qself(&self, x: <Self as OwnLayout>::Out);
+}
+impl OwnLayout for Holder {
+    type Out = Inner;
+    fn use_qself(&self, x: <Self as OwnLayout>::Out) {
+        x.run();
+    }
+}
+
+// 9. Blanket trait impl resolving `Self::Out = T::Out`.
+pub trait BlanketUse {
+    type Out;
+    fn go(&self, x: Self::Out);
+}
+impl<T: Layout<Out = Inner>> BlanketUse for T {
+    type Out = T::Out;
+    fn go(&self, x: Self::Out) {
+        x.run();
+    }
+}
+
+// 10. Assoc tuple composition (`let (a, _) = x`).
+pub fn pos_assoc_tuple<T: Layout<Out = (Inner, u8)>>(x: <T as Layout>::Out) {
+    let (a, _) = x;
+    a.run();
+}
+
+// 11. Assoc `Vec<Option<Inner>>` composition.
+pub fn pos_assoc_vec_option<T: Layout<Out = Vec<Option<Inner>>>>(x: T::Out) {
+    for item in x {
+        item.unwrap().run();
+    }
+}
+
+// 12. Async fn returning assoc `Result<Inner, ()>`.
+pub async fn pos_assoc_async_result<T: Layout<Out = Result<Inner, ()>>>(x: T::Out) {
+    crate::types::make_assoc_async::<T>(x).await.unwrap().run();
+}
+
+// 13. Borrowed assoc `Option<Inner>` safe `if let Some(i)`.
+pub fn pos_borrowed_assoc_option_match<T: Layout<Out = Option<Inner>>>(x: &T::Out) {
+    if let Some(i) = x {
+        i.run();
+    }
+}
+
+// 14. Struct field typed by assoc bound.
+pub fn pos_struct_field_assoc<T: Layout<Out = Inner>>(b: AssocBox<T>) {
+    b.item.run();
+}
+
+// 15. Chained bounds across two generic params (`U::Out` inside `T: WrapTrait<Out = Option<U::Out>>`).
+pub fn pos_chained_bounds<U: Layout<Out = Inner>, T: WrapTrait<Out = Option<U::Out>>>(
+    x: T::Out,
+) {
+    x.unwrap().run();
+}
+
+// 16. Inherent `impl<T: Layout<Out = Inner>> GenWrap<T>` method return type.
+pub fn pos_inherent_impl_assoc_ret<T: Layout<Out = Inner>>(w: GenWrap<T>, x: T::Out) {
+    w.get(x).run();
+}
+
+// 17. Cross-file type alias `TargetAlias` inside assoc bound + free-fn assoc return type.
+pub fn pos_alias_assoc_bound<T: Layout<Out = TargetAlias>>(x: T::Out) {
+    x.run();
+}
+pub fn pos_make_assoc_fn_call<T: Layout<Out = Inner>>(x: T::Out) {
+    crate::types::make_assoc_fn::<T>(x).run();
+}
+
+// 18. Associated constructor call through `T::Out::make()`.
+pub fn pos_assoc_ctor_call<T: Layout<Out = Inner>>() {
+    T::Out::make().run();
+}
+
+pub fn use_unused_imports(h: &Holder, p: (Inner, u8), b: &Boxed) {
+    h.take_pair(p);
+    b.run();
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        ("src/lib.rs", "pub mod types;\npub mod caller;\n".to_owned()),
+        ("src/types.rs", types_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel_in =
+        |file: &str, src: &str, fn_name: &str, needle: &str, method: &str| -> Selection {
+            let lines: Vec<&str> = src.lines().collect();
+            let fn_pat = format!("fn {fn_name}");
+            let start = lines
+                .iter()
+                .position(|l| l.contains(&fn_pat))
+                .unwrap_or_else(|| panic!("missing {fn_pat} in {file}"));
+            for (offset, line) in lines[start..].iter().enumerate() {
+                if let Some(pos) = line.find(needle) {
+                    let method_off = needle
+                        .rfind(&format!(".{method}("))
+                        .map(|p| p + 1)
+                        .unwrap_or_else(|| panic!("missing .{method}( in {needle}"));
+                    let line_no = start + offset + 1;
+                    let col = pos + method_off + 1;
+                    return select(&format!("{file}:{line_no}:{col}"));
+                }
+            }
+            panic!("missing {needle} in {fn_name} ({file})");
+        };
+    let call_sel = |fn_name: &str, needle: &str, method: &str| -> Selection {
+        call_sel_in("src/caller.rs", caller_rs, fn_name, needle, method)
+    };
+    let find_site = |marker: &str, method: &str| -> String {
+        let lines: Vec<&str> = types_rs.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker {marker}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if line.contains("fn ") && line.contains(method) {
+                let line_no = start + offset + 1;
+                let col = line.find(method).unwrap() + 1;
+                return format!(
+                    "src/types.rs:{line_no}:{col}-{line_no}:{}",
+                    col + method.len()
+                );
+            }
+        }
+        panic!("missing {method} after {marker}");
+    };
+    let inner_run = find_site("impl Do for Inner", "run");
+    let other_run = find_site("impl Other", "run");
+    let t_pick = find_site("impl T", "pick");
+
+    // All 22 `run` negative controls (plus 1 `pick` negative control below, Astra 1e95a831/ddbfa65c) MUST stay unresolved ("method"):
+    for (file, src, fn_name, needle) in [
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_pisib_qualified_bound_no_leak",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_parameterized_trait_single_eq",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_parameterized_trait_two_inst",
+            "x.run()",
+        ),
+        ("src/caller.rs", caller_rs, "neg_gat_single_eq", "x.run()"),
+        ("src/caller.rs", caller_rs, "check_gat", "b.0.run()"),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_const_trait_bound",
+            "x.run()",
+        ),
+        ("src/caller.rs", caller_rs, "wrong_qself", "x.run()"),
+        ("src/types.rs", types_rs, "inherent_no_bleed", "x.run()"),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_generic_shadows_concrete_param",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_generic_shadows_assoc_call",
+            "Inner::make().run()",
+        ),
+        ("src/caller.rs", caller_rs, "blanket_run", "self.run()"),
+        ("src/caller.rs", caller_rs, "inner_fn", "x.run()"),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_block_use_shadows_trait",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_block_unit_struct_shadow",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_block_struct_literal_shadow",
+            "b.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_borrowed_assoc_option_unwrap",
+            "x.unwrap().run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_borrowed_assoc_tuple_destructure",
+            "a.unwrap().run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "neg_std_vs_alt_iterator",
+            "x.run()",
+        ),
+        ("src/caller.rs", caller_rs, "inner_7753", "x.run()"),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_7753_later_use_renames",
+            "y.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_4e2e_block_mod_shadows_generic",
+            "b.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_5027_block_struct_shadows_qself",
+            "b.run()",
+        ),
+    ] {
+        let def = code
+            .definition(&call_sel_in(file, src, fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // Positive controls targeting `Inner::run` (27 sites):
+    for (file, src, fn_name, needle) in [
+        ("src/types.rs", types_rs, "default_go", "x.run()"),
+        ("src/types.rs", types_rs, "default_go", "y.run()"),
+        ("src/types.rs", types_rs, "take_pair", "p.0.run()"),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_7753_later_use_renames",
+            "z.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_4e2e_block_mod_shadows_generic",
+            "a.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_4e2e_block_mod_shadows_generic",
+            "c.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_5027_block_struct_shadows_qself",
+            "a.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pisib_5027_block_struct_shadows_qself",
+            "c.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_pisib_qualified_with_alt",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_inline_unqualified",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_where_unqualified",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_renamed_trait_alias",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_std_iterator_unqual",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_std_iterator_qual",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_trait_impl_self_out_ret",
+            "h.make().run()",
+        ),
+        ("src/caller.rs", caller_rs, "use_qself", "x.run()"),
+        ("src/caller.rs", caller_rs, "go", "x.run()"),
+        ("src/caller.rs", caller_rs, "pos_assoc_tuple", "a.run()"),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_assoc_vec_option",
+            "item.unwrap().run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_assoc_async_result",
+            "await.unwrap().run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_borrowed_assoc_option_match",
+            "i.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_struct_field_assoc",
+            "b.item.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_chained_bounds",
+            "x.unwrap().run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_inherent_impl_assoc_ret",
+            "w.get(x).run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_alias_assoc_bound",
+            "x.run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_make_assoc_fn_call",
+            "make_assoc_fn::<T>(x).run()",
+        ),
+        (
+            "src/caller.rs",
+            caller_rs,
+            "pos_assoc_ctor_call",
+            "T::Out::make().run()",
+        ),
+    ] {
+        let def = code
+            .definition(&call_sel_in(file, src, fn_name, needle, "run"), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def),
+            inner_run,
+            "{fn_name} ({needle}) should bind uniquely to Inner::run, got {:?}",
+            def.answers
+        );
+    }
+
+    // Positive controls targeting `Other::run` and `T::pick` (Astra 1e95a831 control):
+    let def_other = code
+        .definition(
+            &call_sel("pos_conflicting_qualified_other", "x.run()", "run"),
+            &rev,
+        )
+        .unwrap();
+    assert_eq!(bound(&def_other), other_run);
+
+    let def_shadowed_pick = code
+        .definition(&call_sel("inner_shadowed", "x.pick()", "pick"), &rev)
+        .unwrap();
+    assert_eq!(
+        unresolved(&def_shadowed_pick),
+        "method",
+        "inner_shadowed (x.pick()) must stay unresolved, got {:?}",
+        def_shadowed_pick.answers
+    );
+
+    let def_t_pick = code
+        .definition(&call_sel("inner_control", "x.pick()", "pick"), &rev)
+        .unwrap();
+    assert_eq!(bound(&def_t_pick), t_pick);
+
+    // Cross-file incremental provenance check: changing `impl Layout for Holder { type Out = Inner; }`
+    // and `pub type TargetAlias = Inner;` in `src/types.rs` to `Other` must invalidate untouched
+    // `src/caller.rs` and rebind both `pos_trait_impl_self_out_ret` and `pos_alias_assoc_bound`
+    // cleanly to `Other::run`.
+    let updated_types = types_rs
+        .replace("pub type TargetAlias = Inner;", "pub type TargetAlias = Other;")
+        .replace(
+            "impl Layout for Holder {\n    type Out = Inner;\n    fn make(&self) -> Self::Out {\n        Inner\n    }\n}",
+            "impl Layout for Holder {\n    type Out = Other;\n    fn make(&self) -> Self::Out {\n        Other\n    }\n}",
+        );
+    assert_ne!(updated_types, types_rs);
+    fs::write(fixture.repo.join("src/types.rs"), &updated_types).unwrap();
+    commit_tree(&fixture.repo, "rebind Holder::Out and TargetAlias to Other");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    for (fn_name, needle) in [
+        ("pos_trait_impl_self_out_ret", "h.make().run()"),
+        ("pos_alias_assoc_bound", "x.run()"),
+    ] {
+        let def2 = code
+            .definition(&call_sel(fn_name, needle, "run"), &rev2)
+            .unwrap();
         assert_eq!(
             bound(&def2),
             other_run,
