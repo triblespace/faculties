@@ -30,7 +30,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "relations_list",
         description: "List people and visible profile/lifecycle forks. Filter retired people explicitly.",
-        input_schema: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":50},"filter":{"type":"string","enum":["active","all","retired"],"default":"active"}},"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":50,"description":"Maximum people to show (default 50; 0 means unlimited)."},"filter":{"type":"string","enum":["active","all","retired"],"default":"active"}},"additionalProperties":false}"#,
     },
     Tool {
         name: "relations_show",
@@ -110,7 +110,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "relations_org_list",
         description: "List organisations and visible profile/lifecycle forks.",
-        input_schema: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":200},"filter":{"type":"string","enum":["active","all","retired"],"default":"active"}},"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":200,"description":"Maximum organisations to show (default 200; 0 means unlimited)."},"filter":{"type":"string","enum":["active","all","retired"],"default":"active"}},"additionalProperties":false}"#,
     },
     Tool {
         name: "relations_org_show",

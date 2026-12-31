@@ -977,17 +977,29 @@ fn list_entries(
             ));
         }
         rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        if rows.is_empty() {
+        let total = rows.len();
+        let take_count = if limit == 0 { total } else { limit.min(total) };
+        if total == 0 {
             match kind {
                 EntryKind::Person => writeln!(&mut output, "No people.")?,
                 EntryKind::Organisation => writeln!(&mut output, "No organisations.")?,
             }
         }
-        for (_, person, label, marker, lifecycle) in rows.into_iter().take(limit) {
+        for (_, person, label, marker, lifecycle) in rows.into_iter().take(take_count) {
             writeln!(
                 &mut output,
                 "[{}] {label}{marker}{lifecycle}",
                 fmt_id(person)
+            )?;
+        }
+        if take_count < total {
+            let noun = match kind {
+                EntryKind::Person => "people",
+                EntryKind::Organisation => "organisations",
+            };
+            writeln!(
+                &mut output,
+                "(showing {take_count} of {total} matching {noun}; pass limit=0 for all)"
             )?;
         }
         Ok(output)
@@ -2455,6 +2467,24 @@ mod tests {
         let listed = faculty.list(10, PeopleFilter::Active).unwrap();
         assert!(listed.contains("Ada") && listed.contains("Bob"), "{listed}");
         assert!(named(&listed.notes), "{:?}", listed.notes);
+        let listed_one = faculty.list(1, PeopleFilter::Active).unwrap();
+        assert!(
+            listed_one.contains("Ada")
+                && !listed_one.contains("Bob")
+                && listed_one.contains("(showing 1 of 2 matching people; pass limit=0 for all)"),
+            "{listed_one}"
+        );
+        assert!(named(&listed_one.notes), "{:?}", listed_one.notes);
+        for unlimited_or_exact in [2, 0] {
+            let full = faculty
+                .list(unlimited_or_exact, PeopleFilter::Active)
+                .unwrap();
+            assert!(
+                full.contains("Ada") && full.contains("Bob") && !full.contains("(showing "),
+                "{full}"
+            );
+            assert!(named(&full.notes), "{:?}", full.notes);
+        }
         assert!(named(&faculty.show("Ada").unwrap().notes));
         assert!(named(&faculty.ties("Ada").unwrap().notes));
         assert!(named(&faculty.group_list().unwrap().notes));

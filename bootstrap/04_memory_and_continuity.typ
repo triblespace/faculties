@@ -18,12 +18,13 @@ Whether you use the CLI (`memory`, `relations`) or the MCP tools
 
 Before assuming you are starting from zero in a personal workspace,
 check what already exists — and keep the limits of each read in mind:
-`relations_list` defaults to 50 active people and returns at most
-`limit` rows (`limit: 0` returns zero rows, not all rows). Use
-`relations_show` (with `person`) when you know an ID or label, or
-pass a positive `limit` with `filter: "all"` and enlarge `limit` if
-the result reaches the cap. `memory_context` is deliberately lossy
-and can omit entries. Neither a capped `relations_list` nor an empty
+`relations_list` defaults to 50 active people. Use `relations_show`
+(with `person`) when you know an ID or label, or pass a positive
+`limit` with `filter: "all"` and enlarge `limit` if the result reaches
+the cap (current nodes report truncation and treat `limit: 0` as
+unlimited; older nodes omit the cap notice and return zero rows for
+`limit: 0`). `memory_context` is deliberately lossy and can omit
+entries. Neither a capped `relations_list` nor an empty
 `memory_context` proves absence, and an ambiguous, retired, or
 partial read (missing foundations) is unresolved rather than proof
 of a first run.

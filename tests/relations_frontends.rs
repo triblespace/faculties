@@ -736,3 +736,98 @@ fn concurrent_dates_and_unseen_legacy_observations_survive_until_reconciled() ->
     assert!(relations::finished_at(&facts, id).is_empty());
     Ok(())
 }
+
+#[test]
+fn relations_list_and_org_list_report_truncation_and_treat_zero_as_unlimited() -> Result<()> {
+    let fixture = Fixture::new();
+    let mcp = fixture.mcp();
+
+    // Empty registry: limit=0 still reports empty cleanly with no truncation footer.
+    assert_eq!(
+        call(&mcp, "relations_list", json!({"limit": 0}))?,
+        "No people.\n"
+    );
+    assert_eq!(
+        call(&mcp, "relations_org_list", json!({"limit": 0}))?,
+        "No organisations.\n"
+    );
+
+    for label in ["Ada", "Bea", "Cid"] {
+        call(&mcp, "relations_add", json!({"label": label}))?;
+    }
+    call(&mcp, "relations_retire", json!({"person": "Cid"}))?;
+
+    // Filtered truncation counts matching active entries (2), not retired entries.
+    let active_one = call(&mcp, "relations_list", json!({"limit": 1}))?;
+    let active_lines: Vec<&str> = active_one.lines().collect();
+    assert_eq!(active_lines.len(), 2, "{active_one}");
+    assert!(active_lines[0].contains("Ada"), "{active_one}");
+    assert_eq!(
+        active_lines[1],
+        "(showing 1 of 2 matching people; pass limit=0 for all)"
+    );
+
+    // Exact fit omits the truncation footer.
+    let active_exact = call(&mcp, "relations_list", json!({"limit": 2}))?;
+    assert_eq!(active_exact.lines().count(), 2, "{active_exact}");
+    assert!(!active_exact.contains("(showing "), "{active_exact}");
+
+    // filter=all with limit=2 truncates 3 -> 2 and states the exact total.
+    let all_two = call(&mcp, "relations_list", json!({"filter": "all", "limit": 2}))?;
+    assert_eq!(all_two.lines().count(), 3, "{all_two}");
+    assert!(
+        all_two.ends_with("(showing 2 of 3 matching people; pass limit=0 for all)\n"),
+        "{all_two}"
+    );
+
+    // limit=0 returns every matching row with no footer.
+    let all_zero = call(&mcp, "relations_list", json!({"filter": "all", "limit": 0}))?;
+    assert_eq!(all_zero.lines().count(), 3, "{all_zero}");
+    assert!(
+        all_zero.contains("Ada") && all_zero.contains("Bea") && all_zero.contains("Cid"),
+        "{all_zero}"
+    );
+    assert!(!all_zero.contains("(showing "), "{all_zero}");
+
+    // Organisations follow the exact same scope and limit=0 contract.
+    for label in ["Alpha GmbH", "Beta AG", "Gamma eV"] {
+        call(&mcp, "relations_org_add", json!({"label": label}))?;
+    }
+    call(
+        &mcp,
+        "relations_org_retire",
+        json!({"organisation": "Gamma eV"}),
+    )?;
+
+    let org_capped = call(
+        &mcp,
+        "relations_org_list",
+        json!({"filter": "all", "limit": 2}),
+    )?;
+    assert_eq!(org_capped.lines().count(), 3, "{org_capped}");
+    assert!(
+        org_capped.ends_with("(showing 2 of 3 matching organisations; pass limit=0 for all)\n"),
+        "{org_capped}"
+    );
+
+    let org_active_one = call(&mcp, "relations_org_list", json!({"limit": 1}))?;
+    assert!(
+        org_active_one.ends_with("(showing 1 of 2 matching organisations; pass limit=0 for all)\n"),
+        "{org_active_one}"
+    );
+
+    let org_zero = call(
+        &mcp,
+        "relations_org_list",
+        json!({"filter": "all", "limit": 0}),
+    )?;
+    assert_eq!(org_zero.lines().count(), 3, "{org_zero}");
+    assert!(
+        org_zero.contains("Alpha GmbH")
+            && org_zero.contains("Beta AG")
+            && org_zero.contains("Gamma eV"),
+        "{org_zero}"
+    );
+    assert!(!org_zero.contains("(showing "), "{org_zero}");
+    Ok(())
+}
