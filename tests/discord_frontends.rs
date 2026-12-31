@@ -310,7 +310,7 @@ fn decoder_rejects_bad_ids_numeric_types_duplicates_and_host_fields_without_stor
     for (tool, args) in [
         ("discord_search", r#"{"query":"   "}"#),
         ("discord_search", r#"{"query":"hi","channel_id":"01"}"#),
-        ("discord_similar", r#"{"text":"hi","limit":0}"#),
+        ("discord_similar", r#"{"text":"hi","limit":-1}"#),
         ("discord_similar", r#"{"text":"hi","channel_id":"01"}"#),
         ("discord_read", r#"{"limit":-1}"#),
         ("discord_read", r#"{"limit":"2"}"#),

@@ -438,8 +438,16 @@ pub fn similar(
     }
     let mut ranked: Vec<(Id, f64)> = best.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    ranked.truncate(limit);
+    let total = ranked.len();
+    if limit > 0 {
+        ranked.truncate(limit);
+    }
     let mut notes = observation.notes.clone();
+    if limit > 0 && total > limit {
+        notes.push(format!(
+            "showing top {limit} of {total} similar mail projection(s); pass a larger limit or limit=0 for all"
+        ));
+    }
     notes.extend(scores.partial_note("Mail"));
     Ok(Noted {
         value: ranked

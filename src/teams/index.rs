@@ -561,10 +561,16 @@ pub fn similar(
                     .cmp(&entries[b.0].message_entity)
             })
     });
+    let total = ranked.len();
     if limit > 0 {
         ranked.truncate(limit);
     }
     let mut notes = observation.notes.clone();
+    if limit > 0 && total > limit {
+        notes.push(format!(
+            "showing top {limit} of {total} similar Teams message version(s); pass a larger limit or limit=0 for all"
+        ));
+    }
     notes.extend(scores.partial_note("Teams"));
     Ok(Noted {
         value: ranked

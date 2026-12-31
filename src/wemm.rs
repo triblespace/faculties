@@ -4192,6 +4192,46 @@ mod tests {
             "{:?}",
             found.value
         );
+        // Add an unindexed third mail so partial-index notes coexist with truncation.
+        // Parcel has both subject & body indexed and must still count as 1 projection (total = 2).
+        mail.observe_synthetic(
+            3,
+            &message("pending@example.test", "Pending unindexed", "Not yet embedded."),
+        )
+        .unwrap();
+        let capped = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || mail.similar("where is my package", 1))
+        })
+        .unwrap();
+        assert_eq!(capped.value.len(), 1);
+        assert!(
+            capped.notes.iter().any(|n| n
+                == "showing top 1 of 2 similar mail projection(s); pass a larger limit or limit=0 for all"),
+            "{:?}",
+            capped.notes
+        );
+        assert!(
+            capped.notes.iter().any(|n| n.starts_with("(partial: 1 Mail commit(s)")),
+            "{:?}",
+            capped.notes
+        );
+        for lim in [2usize, 0usize] {
+            let full = forbid_in_process_load(|| {
+                resident::with_wait(Duration::ZERO, || mail.similar("where is my package", lim))
+            })
+            .unwrap();
+            assert_eq!(full.value.len(), 2, "limit={lim}");
+            assert!(
+                !full.notes.iter().any(|n| n.contains("showing top ")),
+                "limit={lim}: {:?}",
+                full.notes
+            );
+            assert!(
+                full.notes.iter().any(|n| n.starts_with("(partial: 1 Mail commit(s)")),
+                "limit={lim}: {:?}",
+                full.notes
+            );
+        }
         fixture.storage.close().unwrap();
     }
 
@@ -4322,6 +4362,181 @@ mod tests {
             "{:?}",
             found.value
         );
+        // Add an indexed message in a second tenant (`other.example`) so we can
+        // verify tenant-scoped exact-fit prints no footer even when the collection-wide
+        // index holds more scored entries, plus an unindexed commit for partial_note.
+        let other_tenant = "other.example";
+        let other_src_frag = source_fragment(other_tenant);
+        let other_source = other_src_frag.root().unwrap();
+        let (other_obs_frag, other_obs) = observation_fragment(
+            other_tenant,
+            other_source,
+            MessageObservationInput {
+                chat_id: "chat-other".to_owned(),
+                message_id: "msg-other".to_owned(),
+                raw: std::collections::BTreeSet::from(["{\"id\":\"msg-other\"}".to_owned()]),
+                author_user_id: None,
+                author_name: Some("Dana".to_owned()),
+                content: Some("Second tenant courier update".to_owned()),
+                created_at: Some(point(2.5)),
+                modified_at: point(2.5),
+                deleted_at: None,
+                etag: "e-other".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mut other_frag = other_src_frag;
+        other_frag += other_obs_frag;
+        other_frag += coverage_fragment(
+            other_source,
+            1,
+            [],
+            "https://graph.example/other-delta-1",
+            "https://graph.example/other-delta-1",
+            "delta",
+            [other_obs],
+        )
+        .unwrap();
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::teams::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, other_frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::teams::DEFAULT_SCOPE_ID,
+                crate::teams::index::text_attributes().to_vec(),
+            )],
+        );
+
+        let (frag3, obs3) = observation_fragment(
+            tenant,
+            source,
+            MessageObservationInput {
+                chat_id: "chat-ops".to_owned(),
+                message_id: "msg-pending".to_owned(),
+                raw: std::collections::BTreeSet::from(["{\"id\":\"msg-pending\"}".to_owned()]),
+                author_user_id: None,
+                author_name: Some("Carol".to_owned()),
+                content: Some("Pending unindexed Teams message".to_owned()),
+                created_at: Some(point(3.0)),
+                modified_at: point(3.0),
+                deleted_at: None,
+                etag: "e3".to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        let mut pending_frag = frag3;
+        pending_frag += coverage_fragment(
+            source,
+            2,
+            [],
+            "https://graph.example/delta-2",
+            "https://graph.example/delta-2",
+            "delta",
+            [obs3],
+        )
+        .unwrap();
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::teams::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, pending_frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+
+        // Unfiltered across both tenants: 3 indexed versions.
+        let capped = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || teams.similar("did the delivery leave", 1))
+        })
+        .unwrap();
+        assert_eq!(capped.value.len(), 1);
+        assert!(
+            capped.notes.iter().any(|n| n
+                == "showing top 1 of 3 similar Teams message version(s); pass a larger limit or limit=0 for all"),
+            "{:?}",
+            capped.notes
+        );
+        assert!(
+            capped.notes.iter().any(|n| n.starts_with("(partial: 1 Teams commit(s)")),
+            "{:?}",
+            capped.notes
+        );
+
+        // Tenant-filtered `tenant.example`: 2 indexed versions -> limit=1 warns 1 of 2.
+        let t1_teams = Teams::with_storage(fixture.storage.clone())
+            .with_tenant(Some(tenant.to_owned()));
+        let t1_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || {
+                t1_teams.similar("did the delivery leave", 1)
+            })
+        })
+        .unwrap();
+        assert_eq!(t1_one.value.len(), 1);
+        assert!(
+            t1_one.notes.iter().any(|n| n
+                == "showing top 1 of 2 similar Teams message version(s); pass a larger limit or limit=0 for all"),
+            "{:?}",
+            t1_one.notes
+        );
+
+        // Tenant-filtered `other.example`: 1 indexed version -> limit=1 is an exact fit
+        // (NO truncation footer even though the collection-wide index holds 3 entries).
+        let t2_teams = Teams::with_storage(fixture.storage.clone())
+            .with_tenant(Some(other_tenant.to_owned()));
+        let t2_exact = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || {
+                t2_teams.similar("did the delivery leave", 1)
+            })
+        })
+        .unwrap();
+        assert_eq!(t2_exact.value.len(), 1);
+        assert_eq!(t2_exact.value[0].message, "msg-other");
+        assert!(
+            !t2_exact.notes.iter().any(|n| n.contains("showing top ")),
+            "{:?}",
+            t2_exact.notes
+        );
+
+        for lim in [3usize, 0usize] {
+            let full = forbid_in_process_load(|| {
+                resident::with_wait(Duration::ZERO, || {
+                    teams.similar("did the delivery leave", lim)
+                })
+            })
+            .unwrap();
+            assert_eq!(full.value.len(), 3, "limit={lim}");
+            assert!(
+                !full.notes.iter().any(|n| n.contains("showing top ")),
+                "limit={lim}: {:?}",
+                full.notes
+            );
+            assert!(
+                full.notes.iter().any(|n| n.starts_with("(partial: 1 Teams commit(s)")),
+                "limit={lim}: {:?}",
+                full.notes
+            );
+        }
         fixture.storage.close().unwrap();
     }
 
@@ -4438,6 +4653,142 @@ mod tests {
             "{:?}",
             found.value
         );
+        // Add an indexed message in a second channel (100000000000000020) and an
+        // unindexed message in the first channel so we test global (3), per-channel
+        // (2 and 1), limit=0 unlimited, and partial-index preservation side-by-side.
+        let make_in = |ch_raw: &str, msg: &str, body: &str, created: f64| {
+            let mut f = message_anchor_fragment(msg).unwrap();
+            let anchor = f.root().unwrap();
+            let ch = channel_fragment(ch_raw).unwrap();
+            let ch_id = ch.root().unwrap();
+            f += ch;
+            let u = user_fragment("100000000000000001").unwrap();
+            let u_id = u.root().unwrap();
+            f += u;
+            f += entity! { _ @
+                metadata::tag: archive::kind_message,
+                schema::message: anchor,
+                schema::channel: ch_id,
+                archive::author: u_id,
+                archive::content: body.to_owned(),
+                metadata::created_at: point(created),
+            };
+            f
+        };
+        let ch2_frag = make_in(
+            "100000000000000020",
+            "300000000000000003",
+            "Second channel delivery note",
+            3.0,
+        );
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::discord::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, ch2_frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+        seed_synthetic_wemm(
+            &fixture.storage,
+            fixture.identity,
+            vec![(
+                crate::schemas::discord::DEFAULT_SCOPE_ID,
+                crate::discord::index::text_attributes().to_vec(),
+            )],
+        );
+        let unindexed_frag = make_in(
+            "100000000000000010",
+            "300000000000000004",
+            "Pending unindexed Discord message",
+            4.0,
+        );
+        fixture
+            .storage
+            .with_store(|store, signer, runtime| {
+                let col = fixture.storage.open_collection_write(
+                    store,
+                    crate::schemas::discord::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                store.commit(col, signer, unindexed_frag)?;
+                runtime.block_on(crate::storage::ensure_downstream(store, col, signer))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+
+        let global_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || {
+                discord.similar(None, "did the courier arrive", 1)
+            })
+        })
+        .unwrap();
+        assert_eq!(global_one.value.len(), 1);
+        assert!(
+            global_one.notes.iter().any(|n| n
+                == "showing top 1 of 3 similar Discord message version(s); pass a larger limit or limit=0 for all"),
+            "{:?}",
+            global_one.notes
+        );
+        assert!(
+            global_one.notes.iter().any(|n| n.starts_with("(partial: 1 Discord commit(s)")),
+            "{:?}",
+            global_one.notes
+        );
+
+        let ch1_one = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || {
+                discord.similar(Some("100000000000000010"), "did the courier arrive", 1)
+            })
+        })
+        .unwrap();
+        assert_eq!(ch1_one.value.len(), 1);
+        assert!(
+            ch1_one.notes.iter().any(|n| n
+                == "showing top 1 of 2 similar Discord message version(s); pass a larger limit or limit=0 for all"),
+            "{:?}",
+            ch1_one.notes
+        );
+
+        let ch2_exact = forbid_in_process_load(|| {
+            resident::with_wait(Duration::ZERO, || {
+                discord.similar(Some("100000000000000020"), "did the courier arrive", 1)
+            })
+        })
+        .unwrap();
+        assert_eq!(ch2_exact.value.len(), 1);
+        assert!(
+            !ch2_exact.notes.iter().any(|n| n.contains("showing top ")),
+            "{:?}",
+            ch2_exact.notes
+        );
+
+        for lim in [3usize, 0usize] {
+            let full = forbid_in_process_load(|| {
+                resident::with_wait(Duration::ZERO, || {
+                    discord.similar(None, "did the courier arrive", lim)
+                })
+            })
+            .unwrap();
+            assert_eq!(full.value.len(), 3, "limit={lim}");
+            assert!(
+                !full.notes.iter().any(|n| n.contains("showing top ")),
+                "limit={lim}: {:?}",
+                full.notes
+            );
+            assert!(
+                full.notes.iter().any(|n| n.starts_with("(partial: 1 Discord commit(s)")),
+                "limit={lim}: {:?}",
+                full.notes
+            );
+        }
         fixture.storage.close().unwrap();
     }
 

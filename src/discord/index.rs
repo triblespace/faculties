@@ -510,10 +510,16 @@ pub fn similar(
             .then_with(|| entries[a.0].anchor.cmp(&entries[b.0].anchor))
             .then_with(|| entries[a.0].variant_index.cmp(&entries[b.0].variant_index))
     });
+    let total = ranked.len();
     if limit > 0 {
         ranked.truncate(limit);
     }
     let mut notes = observation.notes.clone();
+    if limit > 0 && total > limit {
+        notes.push(format!(
+            "showing top {limit} of {total} similar Discord message version(s); pass a larger limit or limit=0 for all"
+        ));
+    }
     notes.extend(scores.partial_note("Discord"));
     Ok(Noted {
         value: ranked

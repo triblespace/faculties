@@ -229,6 +229,7 @@ enum CommandMode {
         /// Restrict results to one channel id (global Discord snowflake).
         #[arg(long)]
         channel_id: Option<String>,
+        /// Maximum number of hits to return (0 = no limit).
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },

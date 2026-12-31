@@ -30,8 +30,8 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"# },
     Tool { name: "discord_search", description: "Search resident live Discord messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Includes text messages, exclusive voice messages, and spoken utterance transcripts; excludes superseded pre-edit versions and empty presence notices. No network access.",
         input_schema: r#"{"type":"object","properties":{"query":{"type":"string","minLength":1},"channel_id":{"type":"string","description":"Optional Discord channel snowflake to restrict hits to."},"literal":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":0,"default":20,"description":"Maximum hits (0 = unlimited)."}},"required":["query"],"additionalProperties":false}"# },
-    Tool { name: "discord_similar", description: "Rank resident live Discord messages by meaning to a text in the WeMM space. Scores are reconstructed cosines, not calibrated relevance. Requires the wemm build; the query is embedded by the resident `faculties maintain` (this process loads no model) and that maintainer derives the rows in the background; a partial index says so.",
-        input_schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1},"channel_id":{"type":"string","description":"Optional Discord channel snowflake to restrict hits to."},"limit":{"type":"integer","minimum":1,"default":10}},"required":["text"],"additionalProperties":false}"# },
+    Tool { name: "discord_similar", description: "Rank resident live Discord messages by meaning to a text in the WeMM space. Scores are reconstructed cosines, not calibrated relevance. Requires the wemm build; the query is embedded by the resident `faculties maintain` (this process loads no model) and that maintainer derives the rows in the background; a partial index says so. Reports truncation when capped; limit=0 returns all scored messages.",
+        input_schema: r#"{"type":"object","properties":{"text":{"type":"string","minLength":1},"channel_id":{"type":"string","description":"Optional Discord channel snowflake to restrict hits to."},"limit":{"type":"integer","minimum":0,"default":10,"description":"Maximum hits (0 = unlimited)."}},"required":["text"],"additionalProperties":false}"# },
 ];
 fn similar_limit() -> usize {
     10
@@ -373,9 +373,6 @@ impl Faculty for Discord {
                 let args: Similar = decode_arguments(arguments)?;
                 if args.text.trim().is_empty() {
                     return Err(invalid_arguments("text must be non-empty"));
-                }
-                if args.limit == 0 {
-                    return Err(invalid_arguments("limit must be at least 1"));
                 }
                 if let Some(channel_id) = &args.channel_id {
                     super::validate_snowflake(channel_id).map_err(invalid_arguments)?;

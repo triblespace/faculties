@@ -21,7 +21,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "mail_show", description: "Display every resident parser projection for one wire message, without marking it read or fetching mail.", input_schema: r#"{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}"# },
     Tool { name: "mail_attachments", description: "List the attachments of one wire message: ordinal, original filename, media type, size, BLAKE3 content handle and occurrence id, or what is not resident. Returns no bytes and records nothing; the host CLI `mail attachments --save <dir>` writes the files.", input_schema: r#"{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}"# },
     Tool { name: "mail_search", description: "Search resident projected subjects/bodies; does not fetch or mark read. By default ranks by BM25 word tokens (subject 1.0, body 0.5). literal=true instead returns every message whose subject or body contains the query as a case-insensitive substring (invoice numbers, address fragments, parts of compound words), unranked.", input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"literal":{"type":"boolean","default":false}},"required":["query"],"additionalProperties":false}"# },
-    Tool { name: "mail_similar", description: "Rank resident messages by meaning to a text in the WeMM space, over parsed subjects and bodies. Scores are reconstructed cosines, not calibrated relevance. Requires the wemm build; the query is embedded by the resident `faculties maintain` (this process loads no model) and that maintainer derives the rows in the background; a partial index says so.", input_schema: r#"{"type":"object","properties":{"text":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":10}},"required":["text"],"additionalProperties":false}"# },
+    Tool { name: "mail_similar", description: "Rank resident messages by meaning to a text in the WeMM space, over parsed subjects and bodies. Scores are reconstructed cosines, not calibrated relevance. Requires the wemm build; the query is embedded by the resident `faculties maintain` (this process loads no model) and that maintainer derives the rows in the background; a partial index says so. Reports truncation when capped; limit=0 returns all scored messages.", input_schema: r#"{"type":"object","properties":{"text":{"type":"string"},"limit":{"type":"integer","minimum":0,"default":10,"description":"Maximum hits (0 = unlimited)."}},"required":["text"],"additionalProperties":false}"# },
 ];
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -378,7 +378,6 @@ impl Faculty for Mail {
             "mail_similar" => {
                 let args: Similar = decode_arguments(arguments)?;
                 text(&args.text, "text")?;
-                anyhow::ensure!(args.limit > 0, "limit must be positive");
                 render::search(&self.operations.similar(&args.text, args.limit)?, out)
             }
             _ => bail!("unknown Mail MCP tool {name:?}"),
