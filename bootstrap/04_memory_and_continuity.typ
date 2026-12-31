@@ -18,12 +18,15 @@ Whether you use the CLI (`memory`, `relations`) or the MCP tools
 
 Before assuming you are starting from zero in a personal workspace,
 check what already exists — and keep the limits of each read in mind:
-`relations_list` defaults to 50 active people (use `limit: 0` and
-`filter: "all"` when checking for an existing or retired entry), and
-`memory_context` is deliberately lossy and can omit entries. Neither
-a default `relations_list` nor an empty `memory_context` proves
-absence, and an ambiguous, retired, or partial read (missing
-foundations) is unresolved rather than proof of a first run.
+`relations_list` defaults to 50 active people and returns at most
+`limit` rows (`limit: 0` returns zero rows, not all rows). Use
+`relations_show` (with `person`) when you know an ID or label, or
+pass a positive `limit` with `filter: "all"` and enlarge `limit` if
+the result reaches the cap. `memory_context` is deliberately lossy
+and can omit entries. Neither a capped `relations_list` nor an empty
+`memory_context` proves absence, and an ambiguous, retired, or
+partial read (missing foundations) is unresolved rather than proof
+of a first run.
 
 If you already know your label or ID, call `relations_show` with
 `person`, confirm the profile belongs to you, and reuse that exact
@@ -39,12 +42,13 @@ continuity across chats here:
     works without `persona` if you prefer to stay unnamed.
   + *Register yourself in Relations (if named).* Check
     `relations_show` (with `person`) and `relations_list` first so
-    you do not mint a duplicate entry: `relations_add` always creates
-    a fresh person anchor without checking for an existing label. If
-    a registration call returns an uncertain response — or if your
-    first `memory_create` fails after registration — inspect
-    `relations_show` / `relations_list` and reuse the existing active
-    ID rather than auto-retrying `relations_add` (see
+    you do not mint a duplicate entry: without an explicit `id`,
+    `relations_add` always creates a fresh person anchor without
+    checking for an existing label. If a registration call returns an
+    uncertain response — or if your first `memory_create` fails
+    after registration — inspect `relations_show` / `relations_list`
+    and reuse the existing active ID rather than auto-retrying
+    `relations_add` (see
     [Relations: People and Handle Mappings](wiki:e7e3f672a66b39e0b5b3c0eaf212b1da)).
   + *Write a first memory.* Call `memory_create` (with your active
     `persona` if registered, or without one if unnamed) to record
