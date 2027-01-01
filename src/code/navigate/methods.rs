@@ -1,28 +1,28 @@
-//! Syntactic Rust method-call resolution via fourteen weakly-acyclic positive
-//! Avalanche rules (`triblespace::core::reactive`) over already-parsed
-//! `syn::File` ASTs (`RESOLVER_RUST_NAV_V2`).
+//! Syntactic Rust method-call resolution via weakly-acyclic pure Copy-only
+//! positive Avalanche rules (`triblespace::core::reactive`, 1 stratum,
+//! `max_construct_rank = 0`, verified `TerminationVerdict::WeaklyAcyclic` via
+//! `reactive::analysis::analyze`) over already-parsed `syn::File` ASTs
+//! (`RESOLVER_RUST_NAV_V2`).
 //!
 //! Pure over parsed syntax: names no `Pile`, `Storage`, or `Collection` in any
 //! signature. Consumes the exact [`Parsed`] trees and [`Resolver`] path/scope
 //! resolution already memoised during ingest — zero second `syn::parse_file`
 //! pass and zero bare short-name type/alias collisions across modules.
 //!
-//! Fourteen positive rules (1 stratum, `max_construct_rank = 0`, verified
-//! `TerminationVerdict::WeaklyAcyclic` via `reactive::analysis::analyze`):
-//! 1. `local_type` — local binding copy propagation (`let y = x;`),
-//! 2. `field_type` — struct, tuple-struct, and tuple field/element propagation (`base.field`, `base.0`, `let (a, b) = base;`, `let S { f, .. } = s;`, `let W(a, _) = w;`),
-//! 3. `unwrap` — owned `Option`/`Result` inner type propagation (`?`, inherent by-value `.unwrap()`/`.expect(msg)`/`.unwrap_or_default()`/`.unwrap_unchecked()`),
-//! 4. `iter_elem` — language-level `for x in coll` / `coll[i]` element type propagation,
-//! 5. `method_resolve` — `(canonical_recv_type, call_kind:method/arity)` -> in-revision `impl` method declaration,
-//! 6. `method_ret` — return-type propagation across chained method calls (`a.b().c()`),
-//! 7. `branch_both` — pure Copy-only branch intersection across non-diverging `if`/`match` arms,
-//! 8. `result_ok` — inherent by-value `Result::ok()` converts owned `@Result<T>` -> owned `@Option<T>`,
-//! 9. `ref_of` — `&expr` demotes owned wrappers/collections/tuples structurally via `demote_borrowed` and never forwards `@Future`,
-//! 10. `match_unwrap` — `Some(x)`/`Ok(x)` pattern matching unwraps both owned and borrowed `Option`/`Result`,
-//! 11. `await_of` — `.await` unwraps `@Future<T>` produced by `async fn` / `async` impl methods, never exposing `T` before `.await` or passing through non-future `IntoFuture` types,
-//! 12. `async_body_await` — `.await` unwraps a return/macro-free `async { ... }` block's body type without collapsing nested future layers,
-//! 13. `async_body_copy` — local copy propagation of `async { ... }` block futures (`let g = f; g.await`),
-//! 14. `synth_field_type` — populates synthetic tuple-literal slot field types from each element expression (`(a, b)`).
+//! Rule families (`R1`–`R26`):
+//! - `R1`–`R2c` / `R14`: local bindings, owned/borrowed/`Box` struct fields, and tuple/synthetic tuple slots;
+//! - `R3` / `R8` / `R10` / `R15`–`R18`: owned `Option`/`Result` unwrapping, combinators, closure propagation (turbofish-gated), and `&`/`&&` match ergonomics;
+//! - `R4` / `R19`–`R20`: iteration, positive scalar/range/std-key `Expr::Index`, and strict both-operand `usize` arithmetic;
+//! - `R5` / `R5a`–`R5c` / `R6`: method resolution on exact `Named`, single-ref `&T`/`&mut T`, non-intercepted smart-pointer `DerefWrapper`/multi-`Ref` autoderef, and non-`Clone` guard `.clone()` (stopping cleanly at `Arc`/`Rc`/`Box`/`Pin`/`Cow`/`ManuallyDrop`/`&&T`/`&Ref`/`&MutexGuard`);
+//! - `R7`: pure Copy-only branch intersection across non-diverging `if`/`match` arms;
+//! - `R9` / `R9m`: explicit `&expr` and `&mut expr` reference wrapping (never forwarding `@Future`);
+//! - `R11`–`R13`: `.await` over `@Future<T>` and return/macro-free `async { ... }` blocks;
+//! - `R21`–`R26`: explicit unary `*expr` one-step deref (custom user `impl Deref` remains opaque), trait-unhijackable inherent std methods (`(&RefCell)::borrow`/`borrow_mut`, owned `RefCell::into_inner`, `(&Pin<P>)::as_ref`, `(&[T])::get_unchecked`, `(&mut [T])::get_unchecked_mut`), inherent associated constructors/clones (`Box`/`Arc`/`Rc`/`RefCell`/`Pin`/`ManuallyDrop::new`, `Arc`/`Rc`/`Ref::clone`, `ManuallyDrop::into_inner`).
+//!
+//! Scope notes: `Cow::into_owned`/`to_mut` abstain (`ToOwned::Owned` need not
+//! equal `T`), `&mut RefCell` / `&mut Pin` / `&mut [T]::get_unchecked` abstain
+//! against by-value local traits, and in-revision blanket traits on wrappers
+//! (`impl<T> Trait for Arc<T>`) are outside this syntactic `Named`-impl model.
 //!
 //! Each derived positive candidate carries its exact causal [`Prov`] (every
 //! participating AST file plus every cross-file [`Dep`] read through
@@ -41,7 +41,7 @@ use syn::{
     BinOp, Expr, ExprCall, ExprField, ExprIf, ExprLet, ExprMethodCall, ExprPath, ExprStruct,
     ExprTry, Fields, FnArg, GenericArgument, GenericParam, Generics, ImplItem, ItemFn, ItemImpl,
     ItemMod, ItemStruct, ItemTrait, ItemType, Lit, Local, Pat, PathArguments, ReturnType, Stmt,
-    TraitBound, TraitBoundModifier, Type, TypeParamBound, WherePredicate,
+    TraitBound, TraitBoundModifier, Type, TypeParamBound, UnOp, WherePredicate,
 };
 use triblespace::core::id::{Id, ufoid};
 use triblespace::core::reactive::analysis::{TerminationVerdict, analyze};
@@ -121,6 +121,131 @@ const ATTR_INDEX_BASE: Id = id_hex!("71412510E2374F1F7F29D54E657C5691");
 const ATTR_INDEX_KEY: Id = id_hex!("3B28E40B9424AC5FDE352D2391DB0BE2");
 const ATTR_USIZE_BIN_A: Id = id_hex!("1610D714C483A2F88D69CB3C964BD4D2");
 const ATTR_USIZE_BIN_B: Id = id_hex!("21E949FB3D7674D45DB88A825441BB4E");
+/// Ephemeral Avalanche attribute IDs for explicit smart-pointer `DerefWrapper`,
+/// `Ref`, unary `*e`, `RefCell`, `Pin::as_ref`, `slice::get_unchecked*`, and
+/// wrapper method-interception soundness (`R2b`/`R2c`, `R5a`–`R5c`, `R9m`,
+/// `R21`–`R27`), minted with `trible genid` on 2027-01-01.
+const ATTR_REF_MUT_OF: Id = id_hex!("332EE208185BCA5672383622549BDE76");
+const ATTR_BORROWED_MUT_TYPE: Id = id_hex!("C4CA69CE2F7F86727953859B5A04E636");
+const ATTR_DEREF_OF: Id = id_hex!("BAD073108015754DEA80CDD9FCB81EF0");
+const ATTR_DEREF_TARGET: Id = id_hex!("7AA6132846A9AAE10F117F4DD7D1E969");
+const ATTR_CALL_ALLOWS_WRAPPER_DEREF: Id = id_hex!("0D2CD98F7DCE76DC1CA57344E07040B5");
+const ATTR_CALL_IS_CLONE_0: Id = id_hex!("F50B9CFF4ADA3E110B0761E0E5619685");
+const ATTR_SINGLE_REF_TARGET: Id = id_hex!("B16DE2F20B2175E52D61CC3F608A2204");
+const ATTR_WRAPPER_DEREF_TARGET: Id = id_hex!("5452400FD40C22E6C1735C42C95E335E");
+const ATTR_CLONE_DEREF_TARGET: Id = id_hex!("587EBE69C4CFE08EC1746E686400CA4F");
+const ATTR_BORROWED_FIELD_OWNER: Id = id_hex!("DCD60D04AC7A807CCE3EF17C6E9AE693");
+const ATTR_OWNED_FIELD_OWNER: Id = id_hex!("5F03A24DA71C7055906464C8397A5B81");
+const ATTR_FIELD_PLACE_TYPE: Id = id_hex!("EFFB7053E42DA48A05E459EF6C08F76B");
+const ATTR_REFCELL_BORROW_OF: Id = id_hex!("B081D5D28ECC42474FDBE676744B65FE");
+const ATTR_REFCELL_BORROW_OUT: Id = id_hex!("05946C74AB8162B17C4FC16DF2666479");
+const ATTR_REFCELL_BORROW_MUT_OF: Id = id_hex!("17E3A5597BF3BB5C4F8848C350AF46AF");
+const ATTR_REFCELL_BORROW_MUT_OUT: Id = id_hex!("1E87ED12CACCBB6C4696009B00D62585");
+const ATTR_REFCELL_INTO_INNER_OF: Id = id_hex!("F8FACF1DB64B03BFEA23F1B6F6B9C5FE");
+const ATTR_REFCELL_INTO_INNER_OUT: Id = id_hex!("C0257AE6D27DC8CC6C9F642383375532");
+const ATTR_PIN_AS_REF_OF: Id = id_hex!("4859E41AD53A46A26F03EE2D0F2DC770");
+const ATTR_PIN_AS_REF_OUT: Id = id_hex!("5156CC9533520B3C69D932E67A258809");
+const ATTR_SLICE_GET_UNCHECKED_BASE: Id = id_hex!("4BABD1BC9E3A9429E1755E479D978956");
+const ATTR_SLICE_GET_UNCHECKED_KEY: Id = id_hex!("73B7BEE2F7A138184CBCE868A110FD8E");
+const ATTR_SLICE_GET_UNCHECKED_ELEM: Id = id_hex!("C63B2C0899F7D0FE3C940AD68202A59D");
+const ATTR_SLICE_GET_UNCHECKED_SLICE: Id = id_hex!("C302AAB0633126F2709395D9710E7869");
+const ATTR_SLICE_GET_UNCHECKED_MUT_BASE: Id = id_hex!("A67E63637E169A1E0F241237D1FF5DF7");
+const ATTR_SLICE_GET_UNCHECKED_MUT_KEY: Id = id_hex!("25A0D388D6CA5E88A70D039739D0B8D8");
+const ATTR_SLICE_GET_UNCHECKED_MUT_ELEM: Id = id_hex!("ECA882C64088A883F613DFEEB4102389");
+const ATTR_SLICE_GET_UNCHECKED_MUT_SLICE: Id = id_hex!("5E1F481C47C3C5E3D14E4EF4B3F3A7EC");
+const ATTR_ARC_CLONE_OF: Id = id_hex!("EC5979A79ECA629982D8EAE5F2FF8C3E");
+const ATTR_ARC_CLONE_OUT: Id = id_hex!("504B790C10BBD64A4FC887102BDA550A");
+const ATTR_RC_CLONE_OF: Id = id_hex!("569B4C3AE42DCBD1E52A4AA0583F19A1");
+const ATTR_RC_CLONE_OUT: Id = id_hex!("813920BAD4560C989B94E94A4B377612");
+const ATTR_REF_CLONE_OF: Id = id_hex!("2781D6B14117633A5484AC6DF68C9E49");
+const ATTR_REF_CLONE_OUT: Id = id_hex!("7F1C9EC4FD2210DE7D4A24956BD61B1C");
+const ATTR_MANUALLY_DROP_INTO_INNER_OF: Id = id_hex!("2A6CA54B74F8D3135EA611F513D97814");
+const ATTR_MANUALLY_DROP_INNER: Id = id_hex!("57954458A9C852ADE1A006256301CEA7");
+const ATTR_DEREF_PLACE: Id = id_hex!("D9DA4BF72C7F06073D13BE08F00C0789");
+const ATTR_WRAPPER_DEREF_OR_SELF: Id = id_hex!("D604578127E1C9B7ABE391338BC1ABE6");
+const ATTR_CLONE_DEREF_OR_SELF: Id = id_hex!("777E8F980AD489A8BCEA974A770D887B");
+const ATTR_OWNED_FIELD_OR_SELF: Id = id_hex!("CEA4258B44E52A0CC98FCF853E66DD3B");
+const ATTR_SYNTH_BOX_FROM: Id = id_hex!("B1664EB594E28CE19EA7860D3AEF8DF9");
+const ATTR_SYNTH_SHARED_WRAP_FROM: Id = id_hex!("97ABC2B2FEABBD743726A19AB1750FD1");
+const ATTR_SYNTH_GUARD_FROM: Id = id_hex!("57423F1862847084C73D6FAAFA4CD1CB");
+const ATTR_SYNTH_REFCELL_FROM: Id = id_hex!("2B3CBC20E259752D5F68C57D88FD2181");
+const ATTR_SYNTH_PIN_FROM: Id = id_hex!("E1A01415AE5F3E4B63CBA8F9B3279F17");
+const ATTR_SYNTH_MD_FROM: Id = id_hex!("11A1765453DD6104AB764993442500AB");
+const ATTR_BORROWED_FIELD_OR_SELF: Id = id_hex!("72570D2E02859E65FDEE7F9AFD4B7D6E");
+
+/// Method names implemented inherently or by std/prelude traits on smart
+/// pointers (`Box`, `Arc`, `Rc`, `Pin`, `Ref`, `RefMut`, `MutexGuard`,
+/// `RwLock*Guard`, `Cow`, `ManuallyDrop`) or double references (`&&T`,
+/// `&&mut T`). Dot-calls with these names never blindly autoderef through a
+/// wrapper to an inner type's method of the same name.
+const STD_WRAPPER_INTERCEPTED_METHODS: &[&str] = &[
+    "clone",
+    "clone_from",
+    "as_ref",
+    "as_mut",
+    "borrow",
+    "borrow_mut",
+    "deref",
+    "deref_mut",
+    "to_owned",
+    "to_string",
+    "into",
+    "try_into",
+    "from",
+    "try_from",
+    "default",
+    "drop",
+    "eq",
+    "ne",
+    "partial_cmp",
+    "cmp",
+    "max",
+    "min",
+    "clamp",
+    "hash",
+    "fmt",
+    "type_id",
+    "into_inner",
+    "into_owned",
+    "to_mut",
+    "is_borrowed",
+    "is_owned",
+    "as_deref",
+    "as_deref_mut",
+    "get_ref",
+    "get_mut",
+    "into_ref",
+    "set",
+    "map_unchecked",
+    "map_unchecked_mut",
+    "as_ptr",
+    "into_raw",
+    "from_raw",
+    "downgrade",
+    "strong_count",
+    "weak_count",
+    "ptr_eq",
+    "make_mut",
+    "try_unwrap",
+    "unwrap_or_clone",
+    "leak",
+    "into_pin",
+    "downcast",
+    "downcast_ref",
+    "downcast_mut",
+    "is",
+    "take",
+    "poll",
+    "next",
+    "read",
+    "write",
+    "flush",
+    "write_str",
+    "write_char",
+    "write_fmt",
+    "index",
+    "index_mut",
+];
 
 /// Causal provenance of one positive `rust-nav-v2` derivation.
 ///
@@ -217,13 +342,76 @@ pub struct MethodResolution {
 ///
 /// Every [`TypeRef::Named`] key is a canonical in-revision target key
 /// (`"{file}::{module}::{declared}"`), never a bare short type name.
+/// Canonical std/core/alloc smart-pointer deref wrapper kind.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum DerefKind {
+    Box,
+    BorrowedBox,
+    Arc,
+    Rc,
+    Pin,
+    Ref,
+    RefMut,
+    MutexGuard,
+    RwLockReadGuard,
+    RwLockWriteGuard,
+    Cow,
+    ManuallyDrop,
+}
+
+impl DerefKind {
+    fn tag(self) -> &'static str {
+        match self {
+            DerefKind::Box => "Box",
+            DerefKind::BorrowedBox => "BorrowedBox",
+            DerefKind::Arc => "Arc",
+            DerefKind::Rc => "Rc",
+            DerefKind::Pin => "Pin",
+            DerefKind::Ref => "Ref",
+            DerefKind::RefMut => "RefMut",
+            DerefKind::MutexGuard => "MutexGuard",
+            DerefKind::RwLockReadGuard => "RwLockReadGuard",
+            DerefKind::RwLockWriteGuard => "RwLockWriteGuard",
+            DerefKind::Cow => "Cow",
+            DerefKind::ManuallyDrop => "ManuallyDrop",
+        }
+    }
+
+    /// True for guard wrappers that do NOT implement `Clone` (`Ref`, `RefMut`,
+    /// `MutexGuard`, `RwLockReadGuard`, `RwLockWriteGuard`), so `.clone()` on an
+    /// owned or `&mut` guard autoderefs to the inner value.
+    fn is_non_clone_guard(self) -> bool {
+        matches!(
+            self,
+            DerefKind::Ref
+                | DerefKind::RefMut
+                | DerefKind::MutexGuard
+                | DerefKind::RwLockReadGuard
+                | DerefKind::RwLockWriteGuard
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StdWrapperPath {
+    Deref(DerefKind),
+    RefCell,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TypeRef {
     Named(String),
+    Ref {
+        mutable: bool,
+        inner: Box<TypeRef>,
+    },
+    DerefWrapper {
+        kind: DerefKind,
+        inner: Box<TypeRef>,
+    },
+    RefCell(Box<TypeRef>),
     Option(Box<TypeRef>),
-    BorrowedOption(Box<TypeRef>),
     Result(Box<TypeRef>),
-    BorrowedResult(Box<TypeRef>),
     Collection {
         kind: &'static str,
         elem: Box<TypeRef>,
@@ -234,14 +422,11 @@ pub(crate) enum TypeRef {
         val: Box<TypeRef>,
     },
     Tuple {
-        borrowed: bool,
         elems: Vec<Option<TypeRef>>,
     },
     Future(Box<TypeRef>),
     Usize,
-    BorrowedUsize,
     Range,
-    BorrowedRange,
     StdStr,
 }
 
@@ -253,24 +438,27 @@ impl TypeRef {
         }
     }
 
+    fn ref_depth(&self) -> usize {
+        match self {
+            TypeRef::Ref { inner, .. } => 1 + inner.ref_depth(),
+            _ => 0,
+        }
+    }
+
     fn depth(&self) -> usize {
         match self {
-            TypeRef::Named(_)
-            | TypeRef::Usize
-            | TypeRef::BorrowedUsize
-            | TypeRef::Range
-            | TypeRef::BorrowedRange
-            | TypeRef::StdStr => 1,
+            TypeRef::Named(_) | TypeRef::Usize | TypeRef::Range | TypeRef::StdStr => 1,
             TypeRef::Map { key, val, .. } => {
                 1 + key.as_deref().map_or(0, TypeRef::depth).max(val.depth())
             }
-            TypeRef::Option(inner)
-            | TypeRef::BorrowedOption(inner)
+            TypeRef::Ref { inner, .. }
+            | TypeRef::DerefWrapper { inner, .. }
+            | TypeRef::RefCell(inner)
+            | TypeRef::Option(inner)
             | TypeRef::Result(inner)
-            | TypeRef::BorrowedResult(inner)
             | TypeRef::Collection { elem: inner, .. }
             | TypeRef::Future(inner) => 1 + inner.depth(),
-            TypeRef::Tuple { elems, .. } => {
+            TypeRef::Tuple { elems } => {
                 1 + elems
                     .iter()
                     .flatten()
@@ -284,10 +472,16 @@ impl TypeRef {
     fn canonical_key(&self) -> String {
         match self {
             TypeRef::Named(key) => key.clone(),
+            TypeRef::Ref { mutable, inner } => {
+                let prefix = if *mutable { "@&mut " } else { "@&" };
+                format!("{prefix}{}", inner.canonical_key())
+            }
+            TypeRef::DerefWrapper { kind, inner } => {
+                format!("@{}<{}>", kind.tag(), inner.canonical_key())
+            }
+            TypeRef::RefCell(inner) => format!("@RefCell<{}>", inner.canonical_key()),
             TypeRef::Option(inner) => format!("@Option<{}>", inner.canonical_key()),
-            TypeRef::BorrowedOption(inner) => format!("@&Option<{}>", inner.canonical_key()),
             TypeRef::Result(inner) => format!("@Result<{}>", inner.canonical_key()),
-            TypeRef::BorrowedResult(inner) => format!("@&Result<{}>", inner.canonical_key()),
             TypeRef::Collection { kind, elem } => format!("@{kind}[{}]", elem.canonical_key()),
             TypeRef::Map { kind, key, val } => {
                 let k = key
@@ -296,12 +490,9 @@ impl TypeRef {
                 format!("@{kind}[{k},{}]", val.canonical_key())
             }
             TypeRef::Usize => "@usize".to_owned(),
-            TypeRef::BorrowedUsize => "@&usize".to_owned(),
             TypeRef::Range => "@Range".to_owned(),
-            TypeRef::BorrowedRange => "@&Range".to_owned(),
             TypeRef::StdStr => "@&str".to_owned(),
-            TypeRef::Tuple { borrowed, elems } => {
-                let prefix = if *borrowed { "@&Tuple" } else { "@Tuple" };
+            TypeRef::Tuple { elems } => {
                 let parts: Vec<String> = elems
                     .iter()
                     .map(|e| {
@@ -309,58 +500,231 @@ impl TypeRef {
                             .map_or_else(|| "_".to_owned(), TypeRef::canonical_key)
                     })
                     .collect();
-                format!("{prefix}<{}>", parts.join(","))
+                format!("@Tuple<{}>", parts.join(","))
             }
             TypeRef::Future(inner) => format!("@Future<{}>", inner.canonical_key()),
         }
     }
 
-    /// Structurally demote a type under `&T` / `ref` / borrowed iteration:
-    /// - concrete `Named` types stay transparent for `&self` method dispatch,
-    /// - `Option`/`Result` become borrowed and recursively demote their payload
-    ///   (so `&Option<Option<A>>` yields `&Option<A>` under `if let Some(y)`),
-    /// - collections demote their element type (so `&Vec<Option<A>>` and `&[Option<A>]`
-    ///   yield `&Option<A>` in `for` loops),
-    /// - tuples become borrowed and demote every element (match ergonomics on `&(Option<A>, B)`),
-    /// - `Future` returns `None` (`&F` does not implement `Future` / `IntoFuture`).
-    fn demote_borrowed(&self) -> Option<TypeRef> {
-        match self {
-            TypeRef::Named(key) => Some(TypeRef::Named(key.clone())),
-            TypeRef::Option(inner) | TypeRef::BorrowedOption(inner) => {
-                Some(TypeRef::BorrowedOption(Box::new(inner.demote_borrowed()?)))
-            }
-            TypeRef::Result(inner) | TypeRef::BorrowedResult(inner) => {
-                Some(TypeRef::BorrowedResult(Box::new(inner.demote_borrowed()?)))
-            }
-            TypeRef::Collection { kind, elem } => Some(TypeRef::Collection {
-                kind,
-                elem: Box::new(elem.demote_borrowed()?),
-            }),
-            TypeRef::Map { kind, key, val } => Some(TypeRef::Map {
-                kind,
-                key: key
-                    .as_deref()
-                    .and_then(|k| k.demote_borrowed().map(Box::new)),
-                val: Box::new(val.demote_borrowed()?),
-            }),
-            TypeRef::Usize | TypeRef::BorrowedUsize => Some(TypeRef::BorrowedUsize),
-            TypeRef::Range | TypeRef::BorrowedRange => Some(TypeRef::BorrowedRange),
-            TypeRef::StdStr => Some(TypeRef::StdStr),
-            TypeRef::Tuple { elems, .. } => {
-                let demoted: Vec<Option<TypeRef>> = elems
-                    .iter()
-                    .map(|e| e.as_ref().and_then(TypeRef::demote_borrowed))
-                    .collect();
-                if demoted.iter().any(Option::is_some) {
-                    Some(TypeRef::Tuple {
-                        borrowed: true,
-                        elems: demoted,
-                    })
-                } else {
-                    None
+    /// Borrowed representation under `&T` / `&mut T` (`ref` patterns, `&expr`).
+    /// `Future` returns `None` (`&F` does not implement `Future` / `IntoFuture`).
+    /// Depth is capped cleanly at 2 reference layers for register termination.
+    fn wrap_ref(&self, mutable: bool) -> Option<TypeRef> {
+        if matches!(self, TypeRef::Future(_)) {
+            return None;
+        }
+        if self.ref_depth() >= 2 {
+            match self {
+                TypeRef::Ref { mutable: false, .. } => Some(self.clone()),
+                TypeRef::Ref {
+                    mutable: true,
+                    inner,
+                } => {
+                    if mutable {
+                        Some(self.clone())
+                    } else {
+                        Some(TypeRef::Ref {
+                            mutable: false,
+                            inner: Box::new(TypeRef::Ref {
+                                mutable: false,
+                                inner: inner.clone(),
+                            }),
+                        })
+                    }
                 }
+                _ => Some(self.clone()),
+            }
+        } else {
+            Some(TypeRef::Ref {
+                mutable,
+                inner: Box::new(self.clone()),
+            })
+        }
+    }
+
+    /// Place representation when dereferencing a shared pointer/guard (`*r`, `*arc`,
+    /// `v[0]`, or field access on `&S`): preserves `Named`, `Usize` (`Copy`),
+    /// `StdStr`, `Ref`, `RefCell` (crucially unreferenced, so `self.cell.borrow()`
+    /// never masquerades as `&RefCell`), `Collection`, `Map`; converts owned
+    /// `Box<T>` -> `BorrowedBox<T>` (so `(**r_box_opt).unwrap()` cannot bypass
+    /// E0507); and wraps movable `Option`/`Result`/`Range`/`Tuple` in
+    /// `Ref { mutable: false, .. }` so by-value `unwrap()`/`ok()`/`Index<Range>`
+    /// stay cleanly blocked.
+    fn deref_place(&self) -> Option<TypeRef> {
+        match self {
+            TypeRef::Named(_)
+            | TypeRef::Usize
+            | TypeRef::StdStr
+            | TypeRef::Ref { .. }
+            | TypeRef::RefCell(_)
+            | TypeRef::Collection { .. }
+            | TypeRef::Map { .. } => Some(self.clone()),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Box,
+                inner,
+            } => Some(TypeRef::DerefWrapper {
+                kind: DerefKind::BorrowedBox,
+                inner: inner.clone(),
+            }),
+            TypeRef::DerefWrapper { .. } => Some(self.clone()),
+            TypeRef::Option(_) | TypeRef::Result(_) | TypeRef::Range | TypeRef::Tuple { .. } => {
+                Some(TypeRef::Ref {
+                    mutable: false,
+                    inner: Box::new(self.clone()),
+                })
             }
             TypeRef::Future(_) => None,
+        }
+    }
+
+    /// Struct-field place representation when accessing `s.field` through a
+    /// borrowed/shared struct (`&S`, `Arc<S>`): preserves `Option`/`Result`
+    /// (since `s.opt.unwrap()` takes `Option<T>` by value and never dispatches
+    /// to a `&Option<T>` trait impl, while `let Slot(a) = &s` still demotes
+    /// explicitly in `Pat::TupleStruct`) and keeps `RefCell<T>` unreferenced
+    /// (since `self.cell.borrow()` checks by-value traits on `RefCell<T>` first),
+    /// while converting `Box<T>` -> `BorrowedBox<T>` and rejecting `Future`.
+    fn struct_field_place(&self) -> Option<TypeRef> {
+        match self {
+            TypeRef::Future(_) => None,
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Box,
+                inner,
+            } => Some(TypeRef::DerefWrapper {
+                kind: DerefKind::BorrowedBox,
+                inner: inner.clone(),
+            }),
+            other => Some(other.clone()),
+        }
+    }
+
+    /// One-step explicit `*e` deref target (`ATTR_DEREF_TARGET`).
+    fn one_step_deref(&self) -> Option<TypeRef> {
+        match self {
+            TypeRef::Ref { inner, .. } => inner.deref_place(),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Box,
+                inner,
+            } => Some((**inner).clone()),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Pin,
+                inner,
+            } => inner.pin_deref_target(),
+            TypeRef::DerefWrapper { inner, .. } => inner.deref_place(),
+            TypeRef::Collection { kind: "Vec", elem } => Some(TypeRef::Collection {
+                kind: "Slice",
+                elem: elem.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Target of `<Pin<P> as Deref>::Target` = `<P as Deref>::Target` (shared place).
+    /// Returns `None` when `P` is a `Named` user type (custom `impl Deref`),
+    /// preventing `Pin<CustomPtr>` from falsely dereferencing to `CustomPtr`.
+    fn pin_deref_target(&self) -> Option<TypeRef> {
+        match self {
+            TypeRef::Ref { inner, .. } => inner.deref_place(),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Pin,
+                inner,
+            } => inner.pin_deref_target(),
+            TypeRef::DerefWrapper { inner, .. } => inner.deref_place(),
+            _ => None,
+        }
+    }
+
+    /// Unwrap `Ref`/`DerefWrapper` chain to an underlying `Named` type for
+    /// non-intercepted dot-method autoderef (`R5b`) or field access (`R2b`).
+    fn autoderef_named(&self) -> Option<&str> {
+        match self {
+            TypeRef::Named(k) => Some(k.as_str()),
+            TypeRef::Ref { inner, .. } => inner.autoderef_named(),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Pin,
+                inner,
+            } => inner.pin_autoderef_named(),
+            TypeRef::DerefWrapper { inner, .. } => inner.autoderef_named(),
+            _ => None,
+        }
+    }
+
+    fn pin_autoderef_named(&self) -> Option<&str> {
+        match self {
+            TypeRef::Ref { inner, .. } => inner.autoderef_named(),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Pin,
+                inner,
+            } => inner.pin_autoderef_named(),
+            TypeRef::DerefWrapper { inner, .. } => inner.autoderef_named(),
+            _ => None,
+        }
+    }
+
+    /// Autoderef target for `.clone()` (0-arg) per `rustc 1.97.1`:
+    /// - `Named(A)` -> `A`
+    /// - `&Named(A)` (single shared ref directly on `Named`) -> `A`
+    /// - `&mut T` -> recurses into `T` (`&mut` never implements `Clone`)
+    /// - non-`Clone` guard (`Ref`, `RefMut`, `MutexGuard`, `RwLock*Guard`) -> recurses into `inner`
+    /// - `&<non-Named>` (including `&&A`, `&&mut A`, `&Ref<A>`, `&MutexGuard<A>`, `&Arc<A>`) -> `None`!
+    /// - `Box`, `BorrowedBox`, `Arc`, `Rc`, `Pin`, `Cow`, `ManuallyDrop` -> `None`!
+    fn clone_autoderef_named(&self) -> Option<&str> {
+        match self {
+            TypeRef::Named(k) => Some(k.as_str()),
+            TypeRef::Ref {
+                mutable: false,
+                inner,
+            } => match inner.as_ref() {
+                TypeRef::Named(k) => Some(k.as_str()),
+                _ => None,
+            },
+            TypeRef::Ref {
+                mutable: true,
+                inner,
+            } => inner.clone_autoderef_named(),
+            TypeRef::DerefWrapper { kind, inner } if kind.is_non_clone_guard() => {
+                inner.clone_autoderef_named()
+            }
+            _ => None,
+        }
+    }
+
+    /// Unwrap `Ref`/`DerefWrapper` chain to an underlying `Collection` or `Map`
+    /// for `Expr::Index` autoderef.
+    fn peel_to_indexable(&self) -> Option<&TypeRef> {
+        match self {
+            TypeRef::Collection { .. } | TypeRef::Map { .. } => Some(self),
+            TypeRef::Ref { inner, .. } => inner.peel_to_indexable(),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Pin,
+                inner,
+            } => inner.pin_peel_to_indexable(),
+            TypeRef::DerefWrapper { inner, .. } => inner.peel_to_indexable(),
+            _ => None,
+        }
+    }
+
+    fn pin_peel_to_indexable(&self) -> Option<&TypeRef> {
+        match self {
+            TypeRef::Ref { inner, .. } => inner.peel_to_indexable(),
+            TypeRef::DerefWrapper {
+                kind: DerefKind::Pin,
+                inner,
+            } => inner.pin_peel_to_indexable(),
+            TypeRef::DerefWrapper { inner, .. } => inner.peel_to_indexable(),
+            _ => None,
+        }
+    }
+
+    /// Peel arbitrary `&`/`&mut` layers for `match` ergonomics (`if let Some(x) = &&opt`)
+    /// or `Tuple` field access on `&(A, B)` / `&&(A, B)`.
+    fn peel_refs(&self) -> (&TypeRef, bool) {
+        match self {
+            TypeRef::Ref { mutable, inner } => {
+                let (base, inner_mut) = inner.peel_refs();
+                (base, *mutable && inner_mut)
+            }
+            other => (other, true),
         }
     }
 }
@@ -874,7 +1238,7 @@ fn resolve_type(
     match ty {
         Type::Reference(r) => {
             let (tr, prov) = resolve_type(&r.elem, file, module, scope, aliases, resolver)?;
-            Some((tr.demote_borrowed()?, prov))
+            Some((tr.wrap_ref(r.mutability.is_some())?, prov))
         }
         Type::Group(g) => resolve_type(&g.elem, file, module, scope, aliases, resolver),
         Type::Paren(p) => resolve_type(&p.elem, file, module, scope, aliases, resolver),
@@ -922,13 +1286,7 @@ fn resolve_type(
                 }
             }
             if elems.iter().any(Option::is_some) {
-                Some((
-                    TypeRef::Tuple {
-                        borrowed: false,
-                        elems,
-                    },
-                    prov,
-                ))
+                Some((TypeRef::Tuple { elems }, prov))
             } else {
                 None
             }
@@ -1047,48 +1405,42 @@ fn resolve_type(
                 return None;
             }
 
-            // Not an in-revision type: allow std/external transparent smart pointers,
-            // Option/Result wrappers, and standard collections ONLY when their inner
-            // type resolves to a canonical in-revision type (keeping `outer_deps`
-            // so a later shadowing declaration invalidates the binding).
-            if matches!(
-                raw.as_str(),
-                "Box"
-                    | "Arc"
-                    | "Rc"
-                    | "Pin"
-                    | "Ref"
-                    | "RefMut"
-                    | "MutexGuard"
-                    | "RwLockReadGuard"
-                    | "RwLockWriteGuard"
-                    | "Cow"
-                    | "ManuallyDrop"
-            ) {
-                if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                    for arg in &ab.args {
-                        if let GenericArgument::Type(inner) = arg {
-                            if let Some((res, inner_prov)) =
-                                resolve_type(inner, file, module, scope, aliases, resolver)
-                            {
-                                let demoted = res.demote_borrowed()?;
-                                prov.merge(&inner_prov);
-                                return Some((demoted, prov));
-                            }
-                        }
-                    }
-                }
-                return None;
-            }
-            // Primitive `usize` and `str` / `String`, plus canonical std `Range*` types,
-            // strictly guarded against direct `use ... as <name>` shadowing via `outer_deps`
-            // (Astra cd185773 `use std::ops::Range as usize;` / Pisib 76610366).
+            // Canonical std/core/alloc path segments for strict std-wrapper,
+            // primitive, and Range* recognition with `use`-alias shadow guards.
             let path_segs: Vec<String> = tp
                 .path
                 .segments
                 .iter()
                 .map(|s| s.ident.to_string())
                 .collect();
+            if let Some(wrapper_kind) =
+                canonical_std_wrapper_path(&path_segs, leading, &all_deps)
+            {
+                if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    for arg in &ab.args {
+                        if let GenericArgument::Type(inner) = arg {
+                            if let Some((res, inner_prov)) =
+                                resolve_type(inner, file, module, scope, aliases, resolver)
+                            {
+                                prov.merge(&inner_prov);
+                                let wrapped = match wrapper_kind {
+                                    StdWrapperPath::Deref(kind) => TypeRef::DerefWrapper {
+                                        kind,
+                                        inner: Box::new(res),
+                                    },
+                                    StdWrapperPath::RefCell => TypeRef::RefCell(Box::new(res)),
+                                };
+                                return Some((wrapped, prov));
+                            }
+                            return None;
+                        }
+                    }
+                }
+                return None;
+            }
+            // Primitive `usize` and `str` / `String`, plus canonical std `Range*` types,
+            // strictly guarded against direct `use ... as <name>` shadowing via `all_deps`
+            // (Astra cd185773 `use std::ops::Range as usize;` / Pisib 76610366).
             if matches!(seg.arguments, PathArguments::None) {
                 let is_canonical_usize = (path_segs.len() == 1
                     && !leading
@@ -1222,14 +1574,15 @@ fn resolve_type(
                         ));
                     }
                     "Iter" | "IterMut" => {
-                        let kind: &'static str = if raw == "Iter" { "Iter" } else { "IterMut" };
+                        let is_mut = raw == "IterMut";
+                        let kind: &'static str = if is_mut { "IterMut" } else { "Iter" };
                         let (elem, inner_prov) = first_ty?;
-                        let demoted = elem.demote_borrowed()?;
+                        let wrapped = elem.wrap_ref(is_mut)?;
                         prov.merge(&inner_prov);
                         return Some((
                             TypeRef::Collection {
                                 kind,
-                                elem: Box::new(demoted),
+                                elem: Box::new(wrapped),
                             },
                             prov,
                         ));
@@ -1285,6 +1638,170 @@ fn is_canonical_std_range_path(segs: &[String], leading: bool, deps: &BTreeSet<D
     }
 }
 
+fn canonical_std_wrapper_path(
+    segs: &[String],
+    leading: bool,
+    deps: &BTreeSet<Dep>,
+) -> Option<StdWrapperPath> {
+    let last = segs.last()?.as_str();
+    let (kind, modules): (StdWrapperPath, &[(&str, &str)]) = match last {
+        "Box" => (
+            StdWrapperPath::Deref(DerefKind::Box),
+            &[("std", "boxed"), ("alloc", "boxed")],
+        ),
+        "Arc" => (
+            StdWrapperPath::Deref(DerefKind::Arc),
+            &[("std", "sync"), ("alloc", "sync")],
+        ),
+        "Rc" => (
+            StdWrapperPath::Deref(DerefKind::Rc),
+            &[("std", "rc"), ("alloc", "rc")],
+        ),
+        "Pin" => (
+            StdWrapperPath::Deref(DerefKind::Pin),
+            &[("std", "pin"), ("core", "pin")],
+        ),
+        "Ref" => (
+            StdWrapperPath::Deref(DerefKind::Ref),
+            &[("std", "cell"), ("core", "cell")],
+        ),
+        "RefMut" => (
+            StdWrapperPath::Deref(DerefKind::RefMut),
+            &[("std", "cell"), ("core", "cell")],
+        ),
+        "RefCell" => (
+            StdWrapperPath::RefCell,
+            &[("std", "cell"), ("core", "cell")],
+        ),
+        "MutexGuard" => (
+            StdWrapperPath::Deref(DerefKind::MutexGuard),
+            &[("std", "sync")],
+        ),
+        "RwLockReadGuard" => (
+            StdWrapperPath::Deref(DerefKind::RwLockReadGuard),
+            &[("std", "sync")],
+        ),
+        "RwLockWriteGuard" => (
+            StdWrapperPath::Deref(DerefKind::RwLockWriteGuard),
+            &[("std", "sync")],
+        ),
+        "Cow" => (
+            StdWrapperPath::Deref(DerefKind::Cow),
+            &[("std", "borrow"), ("alloc", "borrow")],
+        ),
+        "ManuallyDrop" => (
+            StdWrapperPath::Deref(DerefKind::ManuallyDrop),
+            &[("std", "mem"), ("core", "mem")],
+        ),
+        _ => return None,
+    };
+    if segs.len() == 1 && !leading {
+        let mut allowed = Vec::with_capacity(modules.len() * 2);
+        for &(root, sub) in modules {
+            allowed.push(format!("use:{root}::{sub}::{last}"));
+            allowed.push(format!("use:::{root}::{sub}::{last}"));
+        }
+        let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        if !is_shadowed_by_use_dep(deps, last, &allowed_refs) {
+            return Some(kind);
+        }
+        return None;
+    }
+    if segs.len() == 3
+        && modules
+            .iter()
+            .any(|&(root, sub)| segs[0] == root && segs[1] == sub)
+    {
+        return Some(kind);
+    }
+    None
+}
+
+fn register_ref_edges(
+    facts: &mut TribleSet,
+    type_intern: &mut Interner,
+    name_intern: &mut Interner,
+    field_provs: &mut HashMap<(Id, Id, Id), Prov>,
+    tr: &TypeRef,
+    tid: Id,
+) {
+    if let Some(btr) = tr.wrap_ref(false) {
+        let btid = if btr == *tr {
+            tid
+        } else {
+            register_type_ref(facts, type_intern, name_intern, field_provs, &btr)
+        };
+        insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+    }
+    if let Some(mtr) = tr.wrap_ref(true) {
+        let mtid = if mtr == *tr {
+            tid
+        } else {
+            register_type_ref(facts, type_intern, name_intern, field_provs, &mtr)
+        };
+        insert_edge(facts, tid, ATTR_BORROWED_MUT_TYPE, mtid);
+    }
+    if let Some(ptr) = tr.deref_place() {
+        let ptid = if ptr == *tr {
+            tid
+        } else {
+            register_type_ref(facts, type_intern, name_intern, field_provs, &ptr)
+        };
+        insert_edge(facts, tid, ATTR_DEREF_PLACE, ptid);
+    }
+    if let Some(fptr) = tr.struct_field_place() {
+        let fptid = if fptr == *tr {
+            tid
+        } else {
+            register_type_ref(facts, type_intern, name_intern, field_provs, &fptr)
+        };
+        insert_edge(facts, tid, ATTR_FIELD_PLACE_TYPE, fptid);
+    }
+}
+
+fn register_index_edges(
+    facts: &mut TribleSet,
+    type_intern: &mut Interner,
+    name_intern: &mut Interner,
+    field_provs: &mut HashMap<(Id, Id, Id), Prov>,
+    tr: &TypeRef,
+    tid: Id,
+) {
+    let Some(idx_target) = tr.peel_to_indexable() else {
+        return;
+    };
+    match idx_target {
+        TypeRef::Collection { kind, elem } => {
+            if matches!(
+                *kind,
+                "Vec" | "VecDeque" | "Slice" | "Array" | "SmallVec" | "IndexSet"
+            ) {
+                if let Some(pe) = elem.deref_place() {
+                    let eid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, &pe);
+                    insert_edge(facts, tid, ATTR_SCALAR_INDEX_ELEM, eid);
+                }
+            }
+            if matches!(*kind, "Vec" | "Slice" | "Array" | "SmallVec") {
+                let slice_tr = TypeRef::Collection {
+                    kind: "Slice",
+                    elem: elem.clone(),
+                };
+                let stid =
+                    register_type_ref(facts, type_intern, name_intern, field_provs, &slice_tr);
+                insert_edge(facts, tid, ATTR_SLICE_INDEX_TYPE, stid);
+            }
+        }
+        TypeRef::Map { val, .. } => {
+            if let Some(pv) = val.deref_place() {
+                let vid = register_type_ref(facts, type_intern, name_intern, field_provs, &pv);
+                insert_edge(facts, tid, ATTR_MAP_INDEX_VAL, vid);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn register_type_ref(
     facts: &mut TribleSet,
     type_intern: &mut Interner,
@@ -1299,7 +1816,249 @@ fn register_type_ref(
     }
     match tr {
         TypeRef::Named(_) => {
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            insert_edge(facts, tid, ATTR_WRAPPER_DEREF_OR_SELF, tid);
+            insert_edge(facts, tid, ATTR_CLONE_DEREF_OR_SELF, tid);
+            insert_edge(facts, tid, ATTR_OWNED_FIELD_OR_SELF, tid);
+            insert_edge(facts, tid, ATTR_BORROWED_FIELD_OR_SELF, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+        }
+        TypeRef::Ref { mutable, inner } => {
+            let _iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+            if let Some(dtr) = tr.one_step_deref() {
+                let dtid = register_type_ref(facts, type_intern, name_intern, field_provs, &dtr);
+                insert_edge(facts, tid, ATTR_DEREF_TARGET, dtid);
+            }
+            if let TypeRef::Named(k) = inner.as_ref() {
+                let ntid = register_type_ref(
+                    facts,
+                    type_intern,
+                    name_intern,
+                    field_provs,
+                    &TypeRef::Named(k.clone()),
+                );
+                insert_edge(facts, tid, ATTR_SINGLE_REF_TARGET, ntid);
+                insert_edge(facts, tid, ATTR_WRAPPER_DEREF_OR_SELF, ntid);
+                insert_edge(facts, tid, ATTR_CLONE_DEREF_OR_SELF, ntid);
+                insert_edge(facts, tid, ATTR_BORROWED_FIELD_OWNER, ntid);
+                insert_edge(facts, tid, ATTR_BORROWED_FIELD_OR_SELF, ntid);
+            } else {
+                if let Some(k) = tr.autoderef_named() {
+                    let ntid = register_type_ref(
+                        facts,
+                        type_intern,
+                        name_intern,
+                        field_provs,
+                        &TypeRef::Named(k.to_owned()),
+                    );
+                    insert_edge(facts, tid, ATTR_WRAPPER_DEREF_TARGET, ntid);
+                    insert_edge(facts, tid, ATTR_WRAPPER_DEREF_OR_SELF, ntid);
+                    insert_edge(facts, tid, ATTR_BORROWED_FIELD_OWNER, ntid);
+                    insert_edge(facts, tid, ATTR_BORROWED_FIELD_OR_SELF, ntid);
+                }
+                if let Some(k) = tr.clone_autoderef_named() {
+                    let ntid = register_type_ref(
+                        facts,
+                        type_intern,
+                        name_intern,
+                        field_provs,
+                        &TypeRef::Named(k.to_owned()),
+                    );
+                    insert_edge(facts, tid, ATTR_CLONE_DEREF_TARGET, ntid);
+                    insert_edge(facts, tid, ATTR_CLONE_DEREF_OR_SELF, ntid);
+                }
+            }
+            // Match ergonomics through `&`/`&&`/`&mut` on Option/Result and borrowed Tuple fields
+            let (base, all_mut) = tr.peel_refs();
+            match base {
+                TypeRef::Option(x) | TypeRef::Result(x) => {
+                    if let Some(w) = x.wrap_ref(all_mut) {
+                        let wtid =
+                            register_type_ref(facts, type_intern, name_intern, field_provs, &w);
+                        insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, wtid);
+                    }
+                }
+                TypeRef::Tuple { elems } => {
+                    for (idx, elem_opt) in elems.iter().enumerate() {
+                        if let Some(elem_tr) = elem_opt {
+                            if let Some(w) = elem_tr.wrap_ref(all_mut) {
+                                let etid = register_type_ref(
+                                    facts,
+                                    type_intern,
+                                    name_intern,
+                                    field_provs,
+                                    &w,
+                                );
+                                let fn_id = name_intern.intern(&idx.to_string());
+                                let fld_id = type_intern.intern(&format!("@tfld:{key}:{idx}"));
+                                insert_edge(facts, tid, ATTR_HAS_FIELD, fld_id);
+                                insert_edge(facts, fld_id, ATTR_FIELD_NAME, fn_id);
+                                insert_edge(facts, fld_id, ATTR_FIELD_TYPE, etid);
+                                field_provs.entry((tid, fn_id, etid)).or_default();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // Direct single-ref semantics for std types (`&usize`, `&Range`, `&[T]`,
+            // `&mut [T]`, `&Vec<T>`, `&Map`, `&RefCell<T>`, `&Pin<P>`, `&Arc<T>`, `&Rc<T>`, `&Ref<T>`)
+            match inner.as_ref() {
+                TypeRef::Usize | TypeRef::Range | TypeRef::StdStr => {
+                    insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
+                }
+                TypeRef::Collection { kind, elem } => {
+                    if let Some(w) = elem.wrap_ref(*mutable) {
+                        let etid =
+                            register_type_ref(facts, type_intern, name_intern, field_provs, &w);
+                        insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, etid);
+                        if *kind == "Slice" {
+                            if *mutable {
+                                insert_edge(facts, tid, ATTR_SLICE_GET_UNCHECKED_MUT_ELEM, etid);
+                                insert_edge(facts, tid, ATTR_SLICE_GET_UNCHECKED_MUT_SLICE, tid);
+                            } else {
+                                insert_edge(facts, tid, ATTR_SLICE_GET_UNCHECKED_ELEM, etid);
+                                insert_edge(facts, tid, ATTR_SLICE_GET_UNCHECKED_SLICE, tid);
+                            }
+                        }
+                    }
+                }
+                TypeRef::Map { key: mk, val, .. } => {
+                    let entry_tr = TypeRef::Tuple {
+                        elems: vec![
+                            mk.as_deref().and_then(|k| k.wrap_ref(false)),
+                            val.wrap_ref(*mutable),
+                        ],
+                    };
+                    let etid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, &entry_tr);
+                    insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, etid);
+                }
+                TypeRef::RefCell(x) if !*mutable => {
+                    // Inherent `&RefCell<T>::borrow(&self)` / `borrow_mut(&self)` beat
+                    // every local trait; `&mut RefCell<T>` is intentionally excluded
+                    // (Astra 30ceae60).
+                    let r_tid = register_type_ref(
+                        facts,
+                        type_intern,
+                        name_intern,
+                        field_provs,
+                        &TypeRef::DerefWrapper {
+                            kind: DerefKind::Ref,
+                            inner: x.clone(),
+                        },
+                    );
+                    let rm_tid = register_type_ref(
+                        facts,
+                        type_intern,
+                        name_intern,
+                        field_provs,
+                        &TypeRef::DerefWrapper {
+                            kind: DerefKind::RefMut,
+                            inner: x.clone(),
+                        },
+                    );
+                    insert_edge(facts, tid, ATTR_REFCELL_BORROW_OUT, r_tid);
+                    insert_edge(facts, tid, ATTR_REFCELL_BORROW_MUT_OUT, rm_tid);
+                }
+                TypeRef::DerefWrapper {
+                    kind: DerefKind::Pin,
+                    inner: p,
+                } if !*mutable => {
+                    // Inherent `&Pin<P>::as_ref(&self) -> Pin<&P::Target>` beats every
+                    // local trait; `&mut Pin<P>` is intentionally excluded (Astra 30ceae60).
+                    if let Some(target) = p.pin_deref_target() {
+                        let out_tr = TypeRef::DerefWrapper {
+                            kind: DerefKind::Pin,
+                            inner: Box::new(TypeRef::Ref {
+                                mutable: false,
+                                inner: Box::new(target),
+                            }),
+                        };
+                        let otid = register_type_ref(
+                            facts,
+                            type_intern,
+                            name_intern,
+                            field_provs,
+                            &out_tr,
+                        );
+                        insert_edge(facts, tid, ATTR_PIN_AS_REF_OUT, otid);
+                    }
+                }
+                TypeRef::DerefWrapper {
+                    kind: DerefKind::Arc,
+                    ..
+                } => {
+                    let otid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+                    insert_edge(facts, tid, ATTR_ARC_CLONE_OUT, otid);
+                }
+                TypeRef::DerefWrapper {
+                    kind: DerefKind::Rc,
+                    ..
+                } => {
+                    let otid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+                    insert_edge(facts, tid, ATTR_RC_CLONE_OUT, otid);
+                }
+                TypeRef::DerefWrapper {
+                    kind: DerefKind::Ref,
+                    ..
+                } => {
+                    let otid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+                    insert_edge(facts, tid, ATTR_REF_CLONE_OUT, otid);
+                }
+                _ => {}
+            }
+            register_index_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+        }
+        TypeRef::DerefWrapper { kind, inner } => {
+            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+            if let Some(dtr) = tr.one_step_deref() {
+                let dtid = register_type_ref(facts, type_intern, name_intern, field_provs, &dtr);
+                insert_edge(facts, tid, ATTR_DEREF_TARGET, dtid);
+            }
+            if let Some(k) = tr.autoderef_named() {
+                let ntid = register_type_ref(
+                    facts,
+                    type_intern,
+                    name_intern,
+                    field_provs,
+                    &TypeRef::Named(k.to_owned()),
+                );
+                insert_edge(facts, tid, ATTR_WRAPPER_DEREF_TARGET, ntid);
+                insert_edge(facts, tid, ATTR_WRAPPER_DEREF_OR_SELF, ntid);
+                if *kind == DerefKind::Box {
+                    insert_edge(facts, tid, ATTR_OWNED_FIELD_OWNER, ntid);
+                    insert_edge(facts, tid, ATTR_OWNED_FIELD_OR_SELF, ntid);
+                    insert_edge(facts, tid, ATTR_BORROWED_FIELD_OR_SELF, ntid);
+                } else {
+                    insert_edge(facts, tid, ATTR_BORROWED_FIELD_OWNER, ntid);
+                    insert_edge(facts, tid, ATTR_BORROWED_FIELD_OR_SELF, ntid);
+                }
+            }
+            if let Some(k) = tr.clone_autoderef_named() {
+                let ntid = register_type_ref(
+                    facts,
+                    type_intern,
+                    name_intern,
+                    field_provs,
+                    &TypeRef::Named(k.to_owned()),
+                );
+                insert_edge(facts, tid, ATTR_CLONE_DEREF_TARGET, ntid);
+                insert_edge(facts, tid, ATTR_CLONE_DEREF_OR_SELF, ntid);
+            }
+            if *kind == DerefKind::ManuallyDrop {
+                insert_edge(facts, tid, ATTR_MANUALLY_DROP_INNER, iid);
+            }
+            register_index_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+        }
+        TypeRef::RefCell(inner) => {
+            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
+            insert_edge(facts, tid, ATTR_REFCELL_INTO_INNER_OUT, iid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::Option(inner) => {
             let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
@@ -1314,15 +2073,7 @@ fn register_type_ref(
                 &TypeRef::Result(inner.clone()),
             );
             insert_edge(facts, tid, ATTR_OPTION_TO_RESULT, res_tid);
-            if let Some(btr) = tr.demote_borrowed() {
-                let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
-                insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-            }
-        }
-        TypeRef::BorrowedOption(inner) => {
-            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
-            insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::Result(inner) => {
             let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
@@ -1337,100 +2088,47 @@ fn register_type_ref(
                 &TypeRef::Option(inner.clone()),
             );
             insert_edge(facts, tid, ATTR_RESULT_TO_OPTION, opt_tid);
-            if let Some(btr) = tr.demote_borrowed() {
-                let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
-                insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-            }
-        }
-        TypeRef::BorrowedResult(inner) => {
-            let iid = register_type_ref(facts, type_intern, name_intern, field_provs, inner);
-            insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::Collection { kind, elem } => {
             let eid = register_type_ref(facts, type_intern, name_intern, field_provs, elem);
             insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, eid);
-            if matches!(
-                *kind,
-                "Vec" | "VecDeque" | "Slice" | "Array" | "SmallVec" | "IndexSet"
-            ) {
-                insert_edge(facts, tid, ATTR_SCALAR_INDEX_ELEM, eid);
-            }
-            if matches!(*kind, "Vec" | "Slice" | "Array" | "SmallVec") {
+            if *kind == "Vec" {
                 let slice_tr = TypeRef::Collection {
                     kind: "Slice",
                     elem: elem.clone(),
                 };
                 let stid =
                     register_type_ref(facts, type_intern, name_intern, field_provs, &slice_tr);
-                insert_edge(facts, tid, ATTR_SLICE_INDEX_TYPE, stid);
+                insert_edge(facts, tid, ATTR_DEREF_TARGET, stid);
             }
-            if let Some(btr) = tr.demote_borrowed() {
-                if btr == *tr {
-                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
-                } else {
-                    let btid =
-                        register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
-                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-                }
-            }
+            register_index_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
-        TypeRef::Map { key, val, .. } => {
-            let vid = register_type_ref(facts, type_intern, name_intern, field_provs, val);
-            insert_edge(facts, tid, ATTR_MAP_INDEX_VAL, vid);
+        TypeRef::Map { key: mk, val, .. } => {
             let entry_tr = TypeRef::Tuple {
-                borrowed: false,
-                elems: vec![key.as_deref().cloned(), Some((**val).clone())],
+                elems: vec![mk.as_deref().cloned(), Some((**val).clone())],
             };
             let etid = register_type_ref(facts, type_intern, name_intern, field_provs, &entry_tr);
             insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, etid);
-            if let Some(btr) = tr.demote_borrowed() {
-                if btr == *tr {
-                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
-                } else {
-                    let btid =
-                        register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
-                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-                }
-            }
+            register_index_edges(facts, type_intern, name_intern, field_provs, tr, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::Usize => {
             insert_edge(facts, tid, ATTR_IS_USIZE, OWNED_MARKER_ID);
             insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
-            let btid = register_type_ref(
-                facts,
-                type_intern,
-                name_intern,
-                field_provs,
-                &TypeRef::BorrowedUsize,
-            );
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-        }
-        TypeRef::BorrowedUsize => {
-            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::Range => {
             insert_edge(facts, tid, ATTR_IS_RANGE, OWNED_MARKER_ID);
             insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
-            let btid = register_type_ref(
-                facts,
-                type_intern,
-                name_intern,
-                field_provs,
-                &TypeRef::BorrowedRange,
-            );
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-        }
-        TypeRef::BorrowedRange => {
-            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::StdStr => {
             insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
-            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
-        TypeRef::Tuple { borrowed, elems } => {
+        TypeRef::Tuple { elems } => {
             for (idx, elem_opt) in elems.iter().enumerate() {
                 if let Some(elem_tr) = elem_opt {
                     let etid =
@@ -1443,12 +2141,7 @@ fn register_type_ref(
                     field_provs.entry((tid, fn_id, etid)).or_default();
                 }
             }
-            if *borrowed {
-                insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
-            } else if let Some(btr) = tr.demote_borrowed() {
-                let btid = register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
-                insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
-            }
+            register_ref_edges(facts, type_intern, name_intern, field_provs, tr, tid);
         }
         TypeRef::Future(inner) => {
             // Keep `@Future<T>` distinct from `T` and unborrowed (`&F` does not
@@ -1921,6 +2614,7 @@ fn type_is_transparent_infer(ty: &Type, scope: &TypeScope) -> bool {
                     | "Pin"
                     | "Ref"
                     | "RefMut"
+                    | "RefCell"
                     | "MutexGuard"
                     | "RwLockReadGuard"
                     | "RwLockWriteGuard"
@@ -2085,6 +2779,21 @@ struct ExprGraph {
     index_of: HashMap<Id, Vec<(Id, Id)>>,
     usize_bin: HashMap<Id, Vec<(Id, Id)>>,
     ref_of: HashMap<Id, Vec<Id>>,
+    ref_mut_of: HashMap<Id, Vec<Id>>,
+    deref_of: HashMap<Id, Vec<Id>>,
+    refcell_borrow_of: HashMap<Id, Vec<Id>>,
+    refcell_borrow_mut_of: HashMap<Id, Vec<Id>>,
+    refcell_into_inner_of: HashMap<Id, Vec<Id>>,
+    pin_as_ref_of: HashMap<Id, Vec<Id>>,
+    slice_get_unchecked: HashMap<Id, Vec<(Id, Id)>>,
+    slice_get_unchecked_mut: HashMap<Id, Vec<(Id, Id)>>,
+    arc_clone_of: HashMap<Id, Vec<(Id, Prov)>>,
+    rc_clone_of: HashMap<Id, Vec<(Id, Prov)>>,
+    ref_clone_of: HashMap<Id, Vec<(Id, Prov)>>,
+    manually_drop_into_inner_of: HashMap<Id, Vec<(Id, Prov)>>,
+    synth_wrap_from: HashMap<Id, (Id, Prov)>,
+    call_allows_wrapper_deref: HashSet<Id>,
+    call_is_clone_0: HashSet<Id>,
     await_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
     synth_field_src: HashMap<(Id, Id), Id>,
@@ -2308,6 +3017,104 @@ impl BodyExtractor<'_, '_> {
         self.graph.ref_of.entry(dst).or_default().push(src);
     }
 
+    fn add_ref_mut(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_REF_MUT_OF, src);
+        self.graph.ref_mut_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_deref(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_DEREF_OF, src);
+        self.graph.deref_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_refcell_borrow(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_REFCELL_BORROW_OF, src);
+        self.graph
+            .refcell_borrow_of
+            .entry(dst)
+            .or_default()
+            .push(src);
+    }
+
+    fn add_refcell_borrow_mut(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_REFCELL_BORROW_MUT_OF, src);
+        self.graph
+            .refcell_borrow_mut_of
+            .entry(dst)
+            .or_default()
+            .push(src);
+    }
+
+    fn add_refcell_into_inner(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_REFCELL_INTO_INNER_OF, src);
+        self.graph
+            .refcell_into_inner_of
+            .entry(dst)
+            .or_default()
+            .push(src);
+    }
+
+    fn add_pin_as_ref(&mut self, dst: Id, src: Id) {
+        insert_edge(self.facts, dst, ATTR_PIN_AS_REF_OF, src);
+        self.graph.pin_as_ref_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_slice_get_unchecked(&mut self, dst: Id, base: Id, key: Id) {
+        insert_edge(self.facts, dst, ATTR_SLICE_GET_UNCHECKED_BASE, base);
+        insert_edge(self.facts, dst, ATTR_SLICE_GET_UNCHECKED_KEY, key);
+        self.graph
+            .slice_get_unchecked
+            .entry(dst)
+            .or_default()
+            .push((base, key));
+    }
+
+    fn add_slice_get_unchecked_mut(&mut self, dst: Id, base: Id, key: Id) {
+        insert_edge(self.facts, dst, ATTR_SLICE_GET_UNCHECKED_MUT_BASE, base);
+        insert_edge(self.facts, dst, ATTR_SLICE_GET_UNCHECKED_MUT_KEY, key);
+        self.graph
+            .slice_get_unchecked_mut
+            .entry(dst)
+            .or_default()
+            .push((base, key));
+    }
+
+    fn add_arc_clone(&mut self, dst: Id, src: Id, prov: Prov) {
+        insert_edge(self.facts, dst, ATTR_ARC_CLONE_OF, src);
+        self.graph
+            .arc_clone_of
+            .entry(dst)
+            .or_default()
+            .push((src, prov));
+    }
+
+    fn add_rc_clone(&mut self, dst: Id, src: Id, prov: Prov) {
+        insert_edge(self.facts, dst, ATTR_RC_CLONE_OF, src);
+        self.graph
+            .rc_clone_of
+            .entry(dst)
+            .or_default()
+            .push((src, prov));
+    }
+
+    fn add_ref_clone(&mut self, dst: Id, src: Id, prov: Prov) {
+        insert_edge(self.facts, dst, ATTR_REF_CLONE_OF, src);
+        self.graph
+            .ref_clone_of
+            .entry(dst)
+            .or_default()
+            .push((src, prov));
+    }
+
+    fn add_manually_drop_into_inner(&mut self, dst: Id, src: Id, prov: Prov) {
+        insert_edge(self.facts, dst, ATTR_MANUALLY_DROP_INTO_INNER_OF, src);
+        self.graph
+            .manually_drop_into_inner_of
+            .entry(dst)
+            .or_default()
+            .push((src, prov));
+    }
+
     fn add_await(&mut self, dst: Id, src: Id) {
         insert_edge(self.facts, dst, ATTR_AWAIT_OF, src);
         self.graph.await_of.entry(dst).or_default().push(src);
@@ -2507,7 +3314,7 @@ impl BodyExtractor<'_, '_> {
                             sub_ty_src = Some(sub_id);
                         }
                         let resolved = if is_by_ref {
-                            tr.demote_borrowed()
+                            tr.wrap_ref(pi.mutability.is_some())
                         } else {
                             Some(tr)
                         };
@@ -2750,16 +3557,28 @@ impl BodyExtractor<'_, '_> {
             Expr::Reference(r) => {
                 let inner = self.eval_expr(&r.expr);
                 let out = *ufoid();
-                self.add_ref(out, inner);
+                if r.mutability.is_some() {
+                    self.add_ref_mut(out, inner);
+                } else {
+                    self.add_ref(out, inner);
+                }
                 out
             }
             Expr::Paren(p) => self.eval_expr(&p.expr),
             Expr::Group(g) => self.eval_expr(&g.expr),
-            // Unary `*`, `!`, `-` can invoke user `Deref`, `Not`, or `Neg` returning
-            // another type; evaluate the operand for nested calls but stay opaque.
+            // Unary `*` peels one layer of canonical `&`/`&mut`/std smart pointer
+            // via R21 (`ATTR_DEREF_TARGET`); user `Named` types carry no
+            // `ATTR_DEREF_TARGET` edge so custom `impl Deref` stays opaque.
+            // Unary `!` and `-` can invoke user `Not`/`Neg` and remain opaque.
             Expr::Unary(u) => {
-                self.eval_expr(&u.expr);
-                *ufoid()
+                let inner = self.eval_expr(&u.expr);
+                if matches!(u.op, UnOp::Deref(_)) {
+                    let out = *ufoid();
+                    self.add_deref(out, inner);
+                    out
+                } else {
+                    *ufoid()
+                }
             }
             Expr::Await(a) => {
                 let base = self.eval_expr(&a.base);
@@ -2794,6 +3613,7 @@ impl BodyExtractor<'_, '_> {
                     tail.unwrap_or_else(|| *ufoid())
                 }
             }
+            Expr::Unsafe(eu) => self.eval_block_stmts(&eu.block).unwrap_or_else(|| *ufoid()),
             Expr::If(ei) => self.eval_if(ei),
             Expr::Let(el) => self.eval_let(el),
             Expr::ForLoop(fl) => {
@@ -3131,9 +3951,7 @@ impl BodyExtractor<'_, '_> {
     }
 
     fn eval_call(&mut self, ec: &ExprCall) -> Id {
-        for arg in &ec.args {
-            self.eval_expr(arg);
-        }
+        let arg_ids: Vec<Id> = ec.args.iter().map(|arg| self.eval_expr(arg)).collect();
         let id = *ufoid();
         if let Expr::Path(ep) = &*ec.func {
             if ep.qself.is_some() {
@@ -3273,6 +4091,345 @@ impl BodyExtractor<'_, '_> {
                     // empty block) or fallible constructor can return another type.
                     // In-revision associated methods propagate their declared
                     // return type via R5 + R6.
+                } else if arg_ids.len() == 1
+                    && !(!leading && self.type_scope.is_shadowed_type(&prefix[0]))
+                    && !ep.path.segments.iter().any(|s| match &s.arguments {
+                        PathArguments::None => false,
+                        PathArguments::AngleBracketed(ab) => ab.args.iter().any(|a| match a {
+                            GenericArgument::Type(t) => !matches!(t, Type::Infer(_)),
+                            _ => false,
+                        }),
+                        PathArguments::Parenthesized(_) => true,
+                    })
+                {
+                    let (prefix_target, cross_deps, all_deps) =
+                        self.resolver.resolve_segments_target_with_all_deps(
+                            self.path,
+                            &self.module,
+                            prefix,
+                            leading,
+                            Role::Type,
+                        );
+                    if prefix_target.is_none() {
+                        if let Some(std_w) =
+                            canonical_std_wrapper_path(prefix, leading, &all_deps)
+                        {
+                            let prov = Prov {
+                                units: BTreeSet::new(),
+                                deps: cross_deps,
+                            };
+                            let arg_id = arg_ids[0];
+                            match (std_w, fn_seg.as_str()) {
+                                (StdWrapperPath::Deref(DerefKind::Arc), "clone") => {
+                                    self.add_arc_clone(id, arg_id, prov);
+                                }
+                                (StdWrapperPath::Deref(DerefKind::Rc), "clone") => {
+                                    self.add_rc_clone(id, arg_id, prov);
+                                }
+                                (StdWrapperPath::Deref(DerefKind::Ref), "clone") => {
+                                    self.add_ref_clone(id, arg_id, prov);
+                                }
+                                (
+                                    StdWrapperPath::Deref(DerefKind::ManuallyDrop),
+                                    "into_inner",
+                                ) => {
+                                    self.add_manually_drop_into_inner(id, arg_id, prov);
+                                }
+                                (StdWrapperPath::Deref(DerefKind::Box), "new") => {
+                                    let synth_box = *ufoid();
+                                    let synth_ref_box = *ufoid();
+                                    let synth_borrowed_box = *ufoid();
+                                    self.seed_expr(id, synth_box, prov.clone());
+                                    insert_edge(self.facts, synth_box, ATTR_SYNTH_BOX_FROM, arg_id);
+                                    insert_edge(
+                                        self.facts,
+                                        synth_box,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_box,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_box,
+                                        ATTR_BORROWED_MUT_TYPE,
+                                        synth_ref_box,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_box,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_box,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_box,
+                                        ATTR_DEREF_TARGET,
+                                        synth_borrowed_box,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_box,
+                                        ATTR_SYNTH_SHARED_WRAP_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_borrowed_box,
+                                        ATTR_SYNTH_SHARED_WRAP_FROM,
+                                        arg_id,
+                                    );
+                                    self.graph
+                                        .synth_wrap_from
+                                        .insert(synth_box, (arg_id, prov.clone()));
+                                    self.graph
+                                        .synth_wrap_from
+                                        .insert(synth_ref_box, (arg_id, prov.clone()));
+                                    self.graph
+                                        .synth_wrap_from
+                                        .insert(synth_borrowed_box, (arg_id, prov));
+                                }
+                                (
+                                    StdWrapperPath::Deref(
+                                        kind @ (DerefKind::Arc
+                                        | DerefKind::Rc
+                                        | DerefKind::ManuallyDrop),
+                                    ),
+                                    "new",
+                                ) => {
+                                    let synth_w = *ufoid();
+                                    let synth_ref_w = *ufoid();
+                                    self.seed_expr(id, synth_w, prov.clone());
+                                    insert_edge(
+                                        self.facts,
+                                        synth_w,
+                                        ATTR_SYNTH_SHARED_WRAP_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_w,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_w,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_w,
+                                        ATTR_BORROWED_MUT_TYPE,
+                                        synth_ref_w,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_w,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_w,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_w,
+                                        ATTR_DEREF_TARGET,
+                                        synth_w,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_w,
+                                        ATTR_SYNTH_SHARED_WRAP_FROM,
+                                        arg_id,
+                                    );
+                                    match kind {
+                                        DerefKind::Arc => {
+                                            insert_edge(
+                                                self.facts,
+                                                synth_ref_w,
+                                                ATTR_ARC_CLONE_OUT,
+                                                synth_w,
+                                            );
+                                        }
+                                        DerefKind::Rc => {
+                                            insert_edge(
+                                                self.facts,
+                                                synth_ref_w,
+                                                ATTR_RC_CLONE_OUT,
+                                                synth_w,
+                                            );
+                                        }
+                                        DerefKind::ManuallyDrop => {
+                                            insert_edge(
+                                                self.facts,
+                                                synth_w,
+                                                ATTR_SYNTH_MD_FROM,
+                                                arg_id,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    self.graph
+                                        .synth_wrap_from
+                                        .insert(synth_w, (arg_id, prov.clone()));
+                                    self.graph
+                                        .synth_wrap_from
+                                        .insert(synth_ref_w, (arg_id, prov));
+                                }
+                                (StdWrapperPath::RefCell, "new") => {
+                                    let synth_rc = *ufoid();
+                                    let synth_ref_rc = *ufoid();
+                                    let synth_mut_rc = *ufoid();
+                                    let synth_guard = *ufoid();
+                                    let synth_ref_guard = *ufoid();
+                                    let synth_mut_guard = *ufoid();
+                                    self.seed_expr(id, synth_rc, prov.clone());
+                                    insert_edge(
+                                        self.facts,
+                                        synth_rc,
+                                        ATTR_SYNTH_REFCELL_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_rc,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_rc,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_rc,
+                                        ATTR_BORROWED_MUT_TYPE,
+                                        synth_mut_rc,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_rc,
+                                        ATTR_REFCELL_BORROW_OUT,
+                                        synth_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_rc,
+                                        ATTR_REFCELL_BORROW_MUT_OUT,
+                                        synth_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_guard,
+                                        ATTR_SYNTH_GUARD_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_guard,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_guard,
+                                        ATTR_BORROWED_MUT_TYPE,
+                                        synth_mut_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_guard,
+                                        ATTR_DEREF_TARGET,
+                                        synth_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_guard,
+                                        ATTR_REF_CLONE_OUT,
+                                        synth_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_guard,
+                                        ATTR_SYNTH_SHARED_WRAP_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_mut_guard,
+                                        ATTR_DEREF_TARGET,
+                                        synth_guard,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_mut_guard,
+                                        ATTR_SYNTH_GUARD_FROM,
+                                        arg_id,
+                                    );
+                                    for st in [
+                                        synth_rc,
+                                        synth_ref_rc,
+                                        synth_mut_rc,
+                                        synth_guard,
+                                        synth_ref_guard,
+                                        synth_mut_guard,
+                                    ] {
+                                        self.graph
+                                            .synth_wrap_from
+                                            .insert(st, (arg_id, prov.clone()));
+                                    }
+                                }
+                                (StdWrapperPath::Deref(DerefKind::Pin), "new") => {
+                                    let synth_pin = *ufoid();
+                                    let synth_ref_pin = *ufoid();
+                                    let synth_mut_pin = *ufoid();
+                                    let synth_pin_as_ref = *ufoid();
+                                    self.seed_expr(id, synth_pin, prov.clone());
+                                    insert_edge(
+                                        self.facts,
+                                        synth_pin,
+                                        ATTR_SYNTH_PIN_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_pin,
+                                        ATTR_BORROWED_TYPE,
+                                        synth_ref_pin,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_pin,
+                                        ATTR_BORROWED_MUT_TYPE,
+                                        synth_mut_pin,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_pin,
+                                        ATTR_PIN_AS_REF_OUT,
+                                        synth_pin_as_ref,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_pin,
+                                        ATTR_DEREF_TARGET,
+                                        synth_pin,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_ref_pin,
+                                        ATTR_SYNTH_PIN_FROM,
+                                        arg_id,
+                                    );
+                                    insert_edge(
+                                        self.facts,
+                                        synth_pin_as_ref,
+                                        ATTR_SYNTH_PIN_FROM,
+                                        arg_id,
+                                    );
+                                    for st in [
+                                        synth_pin,
+                                        synth_ref_pin,
+                                        synth_mut_pin,
+                                        synth_pin_as_ref,
+                                    ] {
+                                        self.graph
+                                            .synth_wrap_from
+                                            .insert(st, (arg_id, prov.clone()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -3309,6 +4466,19 @@ impl BodyExtractor<'_, '_> {
             .intern(&format!("dot:{method_name}/{}", mc.args.len()));
         insert_edge(self.facts, call_id, ATTR_CALL_RECV, recv_id);
         insert_edge(self.facts, call_id, ATTR_CALL_METHOD, mn_id);
+        if !STD_WRAPPER_INTERCEPTED_METHODS.contains(&method_name.as_str()) {
+            insert_edge(
+                self.facts,
+                call_id,
+                ATTR_CALL_ALLOWS_WRAPPER_DEREF,
+                OWNED_MARKER_ID,
+            );
+            self.graph.call_allows_wrapper_deref.insert(call_id);
+        }
+        if method_name == "clone" && mc.args.is_empty() {
+            insert_edge(self.facts, call_id, ATTR_CALL_IS_CLONE_0, OWNED_MARKER_ID);
+            self.graph.call_is_clone_0.insert(call_id);
+        }
         self.graph.call_recv.insert(call_id, recv_id);
 
         // Only propagate stdlib methods that are genuinely inherent by-value
@@ -3443,6 +4613,28 @@ impl BodyExtractor<'_, '_> {
                     }
                 }
             }
+            ("borrow", 0) => {
+                self.add_refcell_borrow(call_id, recv_id);
+            }
+            ("borrow_mut", 0) => {
+                self.add_refcell_borrow_mut(call_id, recv_id);
+            }
+            ("into_inner", 0) => {
+                self.add_refcell_into_inner(call_id, recv_id);
+            }
+            ("as_ref", 0) => {
+                self.add_pin_as_ref(call_id, recv_id);
+            }
+            ("get_unchecked", 1) => {
+                args_evaluated = true;
+                let key_id = self.eval_expr(&mc.args[0]);
+                self.add_slice_get_unchecked(call_id, recv_id, key_id);
+            }
+            ("get_unchecked_mut", 1) => {
+                args_evaluated = true;
+                let key_id = self.eval_expr(&mc.args[0]);
+                self.add_slice_get_unchecked_mut(call_id, recv_id, key_id);
+            }
             _ => {}
         }
         if !args_evaluated {
@@ -3529,12 +4721,47 @@ impl BodyExtractor<'_, '_> {
         self.push_scope();
         for inp in &sig.inputs {
             match inp {
-                FnArg::Receiver(_) => {
-                    if let Some((st, sprov)) = self.type_scope.self_ty.clone() {
+                FnArg::Receiver(r) => {
+                    if let Some((tr, prov)) = resolve_type(
+                        &r.ty,
+                        self.path,
+                        &self.module,
+                        &self.type_scope,
+                        self.aliases,
+                        self.resolver,
+                    ) {
                         let vid = *ufoid();
-                        let tid = self.type_intern.intern(&st);
-                        self.seed_expr(vid, tid, sprov);
+                        let tid = register_type_ref(
+                            self.facts,
+                            self.type_intern,
+                            self.name_intern,
+                            self.field_provs,
+                            &tr,
+                        );
+                        self.seed_expr(vid, tid, prov);
                         self.bind_var("self", vid);
+                    } else if r.colon_token.is_none() {
+                        if let Some((st, sprov)) = self.type_scope.self_ty.clone() {
+                            let vid = *ufoid();
+                            let base_tr = TypeRef::Named(st);
+                            let recv_tr = if r.reference.is_some() {
+                                TypeRef::Ref {
+                                    mutable: r.mutability.is_some(),
+                                    inner: Box::new(base_tr),
+                                }
+                            } else {
+                                base_tr
+                            };
+                            let tid = register_type_ref(
+                                self.facts,
+                                self.type_intern,
+                                self.name_intern,
+                                self.field_provs,
+                                &recv_tr,
+                            );
+                            self.seed_expr(vid, tid, sprov);
+                            self.bind_var("self", vid);
+                        }
                     }
                 }
                 FnArg::Typed(pt) => {
@@ -3693,11 +4920,73 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ("index_key", ATTR_INDEX_KEY),
         ("usize_bin_a", ATTR_USIZE_BIN_A),
         ("usize_bin_b", ATTR_USIZE_BIN_B),
+        ("ref_mut_of", ATTR_REF_MUT_OF),
+        ("borrowed_mut_type", ATTR_BORROWED_MUT_TYPE),
+        ("deref_of", ATTR_DEREF_OF),
+        ("deref_target", ATTR_DEREF_TARGET),
+        ("call_allows_wrapper_deref", ATTR_CALL_ALLOWS_WRAPPER_DEREF),
+        ("call_is_clone_0", ATTR_CALL_IS_CLONE_0),
+        ("single_ref_target", ATTR_SINGLE_REF_TARGET),
+        ("wrapper_deref_target", ATTR_WRAPPER_DEREF_TARGET),
+        ("clone_deref_target", ATTR_CLONE_DEREF_TARGET),
+        ("borrowed_field_owner", ATTR_BORROWED_FIELD_OWNER),
+        ("owned_field_owner", ATTR_OWNED_FIELD_OWNER),
+        ("field_place_type", ATTR_FIELD_PLACE_TYPE),
+        ("refcell_borrow_of", ATTR_REFCELL_BORROW_OF),
+        ("refcell_borrow_out", ATTR_REFCELL_BORROW_OUT),
+        ("refcell_borrow_mut_of", ATTR_REFCELL_BORROW_MUT_OF),
+        ("refcell_borrow_mut_out", ATTR_REFCELL_BORROW_MUT_OUT),
+        ("refcell_into_inner_of", ATTR_REFCELL_INTO_INNER_OF),
+        ("refcell_into_inner_out", ATTR_REFCELL_INTO_INNER_OUT),
+        ("pin_as_ref_of", ATTR_PIN_AS_REF_OF),
+        ("pin_as_ref_out", ATTR_PIN_AS_REF_OUT),
+        ("slice_get_unchecked_base", ATTR_SLICE_GET_UNCHECKED_BASE),
+        ("slice_get_unchecked_key", ATTR_SLICE_GET_UNCHECKED_KEY),
+        ("slice_get_unchecked_elem", ATTR_SLICE_GET_UNCHECKED_ELEM),
+        ("slice_get_unchecked_slice", ATTR_SLICE_GET_UNCHECKED_SLICE),
+        (
+            "slice_get_unchecked_mut_base",
+            ATTR_SLICE_GET_UNCHECKED_MUT_BASE,
+        ),
+        (
+            "slice_get_unchecked_mut_key",
+            ATTR_SLICE_GET_UNCHECKED_MUT_KEY,
+        ),
+        (
+            "slice_get_unchecked_mut_elem",
+            ATTR_SLICE_GET_UNCHECKED_MUT_ELEM,
+        ),
+        (
+            "slice_get_unchecked_mut_slice",
+            ATTR_SLICE_GET_UNCHECKED_MUT_SLICE,
+        ),
+        ("arc_clone_of", ATTR_ARC_CLONE_OF),
+        ("arc_clone_out", ATTR_ARC_CLONE_OUT),
+        ("rc_clone_of", ATTR_RC_CLONE_OF),
+        ("rc_clone_out", ATTR_RC_CLONE_OUT),
+        ("ref_clone_of", ATTR_REF_CLONE_OF),
+        ("ref_clone_out", ATTR_REF_CLONE_OUT),
+        (
+            "manually_drop_into_inner_of",
+            ATTR_MANUALLY_DROP_INTO_INNER_OF,
+        ),
+        ("manually_drop_inner", ATTR_MANUALLY_DROP_INNER),
+        ("deref_place", ATTR_DEREF_PLACE),
+        ("wrapper_deref_or_self", ATTR_WRAPPER_DEREF_OR_SELF),
+        ("clone_deref_or_self", ATTR_CLONE_DEREF_OR_SELF),
+        ("owned_field_or_self", ATTR_OWNED_FIELD_OR_SELF),
+        ("borrowed_field_or_self", ATTR_BORROWED_FIELD_OR_SELF),
+        ("synth_box_from", ATTR_SYNTH_BOX_FROM),
+        ("synth_shared_wrap_from", ATTR_SYNTH_SHARED_WRAP_FROM),
+        ("synth_guard_from", ATTR_SYNTH_GUARD_FROM),
+        ("synth_refcell_from", ATTR_SYNTH_REFCELL_FROM),
+        ("synth_pin_from", ATTR_SYNTH_PIN_FROM),
+        ("synth_md_from", ATTR_SYNTH_MD_FROM),
     ];
     for var in [
         "v", "e", "t", "fe", "base", "fn_nm", "fld", "ft", "u", "wt", "it", "call", "recv", "m",
         "im", "rt", "a", "b", "ot", "bt", "fut", "yes", "yes2", "key", "kt", "et", "st", "vt",
-        "ta", "tb",
+        "ta", "tb", "pft", "dt", "pt", "w", "arg", "owner",
     ] {
         aliases.push((var, *ufoid()));
     }
@@ -3980,6 +5269,313 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ],
         &["(?v @expr_type ?ta)"],
     );
+    // R2b: Borrowed/shared struct field access (`&S`, `Arc<S>`, `MutexGuard<S>`, `Pin<Box<S>>`)
+    emit_rule(
+        &[
+            "(?fe @field_of ?base)",
+            "(?fe @access_name ?fn_nm)",
+            "(?base @expr_type ?bt)",
+            "(?bt @borrowed_field_owner ?t)",
+            "(?t @has_field ?fld)",
+            "(?fld @field_name ?fn_nm)",
+            "(?fld @field_type ?ft)",
+            "(?ft @field_place_type ?pft)",
+        ],
+        &["(?fe @expr_type ?pft)"],
+    );
+    // R2c: Owned `Box<S>` deref-move field access
+    emit_rule(
+        &[
+            "(?fe @field_of ?base)",
+            "(?fe @access_name ?fn_nm)",
+            "(?base @expr_type ?bt)",
+            "(?bt @owned_field_owner ?t)",
+            "(?t @has_field ?fld)",
+            "(?fld @field_name ?fn_nm)",
+            "(?fld @field_type ?ft)",
+        ],
+        &["(?fe @expr_type ?ft)"],
+    );
+    // R5a: Single-reference `&Named(T)` / `&mut Named(T)` method dispatch
+    emit_rule(
+        &[
+            "(?call @call_recv ?recv)",
+            "(?call @call_method ?m)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @single_ref_target ?t)",
+            "(?im @method_on ?t)",
+            "(?im @method_name ?m)",
+        ],
+        &["(?call @resolves_to ?im)"],
+    );
+    // R5b: Non-intercepted method autoderef through `DerefWrapper` / multi-`Ref`
+    emit_rule(
+        &[
+            "(?call @call_recv ?recv)",
+            "(?call @call_method ?m)",
+            "(?call @call_allows_wrapper_deref ?yes)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @wrapper_deref_target ?t)",
+            "(?im @method_on ?t)",
+            "(?im @method_name ?m)",
+        ],
+        &["(?call @resolves_to ?im)"],
+    );
+    // R5c: 0-arg `.clone()` through non-`Clone` guards (`Ref`, `RefMut`, `MutexGuard`, `RwLock*Guard`) / `&mut`
+    emit_rule(
+        &[
+            "(?call @call_recv ?recv)",
+            "(?call @call_method ?m)",
+            "(?call @call_is_clone_0 ?yes)",
+            "(?recv @expr_type ?wt)",
+            "(?wt @clone_deref_target ?t)",
+            "(?im @method_on ?t)",
+            "(?im @method_name ?m)",
+        ],
+        &["(?call @resolves_to ?im)"],
+    );
+    // R9m: `&mut expr` wraps in `TypeRef::Ref { mutable: true, .. }`
+    emit_rule(
+        &[
+            "(?v @ref_mut_of ?e)",
+            "(?e @expr_type ?t)",
+            "(?t @borrowed_mut_type ?bt)",
+        ],
+        &["(?v @expr_type ?bt)"],
+    );
+    // R21: Explicit unary `*expr` peels one layer via `@deref_target`
+    emit_rule(
+        &[
+            "(?v @deref_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @deref_target ?dt)",
+        ],
+        &["(?v @expr_type ?dt)"],
+    );
+    // R22a/b/c: Unbeatable inherent `RefCell` methods (`(&RefCell)::borrow`/`borrow_mut`, owned `into_inner`)
+    emit_rule(
+        &[
+            "(?v @refcell_borrow_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @refcell_borrow_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    emit_rule(
+        &[
+            "(?v @refcell_borrow_mut_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @refcell_borrow_mut_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    emit_rule(
+        &[
+            "(?v @refcell_into_inner_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @refcell_into_inner_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    // R23: Unbeatable inherent `(&Pin<P>)::as_ref() -> Pin<&P::Target>`
+    emit_rule(
+        &[
+            "(?v @pin_as_ref_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @pin_as_ref_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    // R24a/b/c/d: Unbeatable inherent `(&[T])::get_unchecked` & `(&mut [T])::get_unchecked_mut`
+    emit_rule(
+        &[
+            "(?v @slice_get_unchecked_base ?base)",
+            "(?v @slice_get_unchecked_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @slice_get_unchecked_elem ?et)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_usize ?yes)",
+        ],
+        &["(?v @expr_type ?et)"],
+    );
+    emit_rule(
+        &[
+            "(?v @slice_get_unchecked_base ?base)",
+            "(?v @slice_get_unchecked_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @slice_get_unchecked_slice ?st)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_range ?yes)",
+        ],
+        &["(?v @expr_type ?st)"],
+    );
+    emit_rule(
+        &[
+            "(?v @slice_get_unchecked_mut_base ?base)",
+            "(?v @slice_get_unchecked_mut_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @slice_get_unchecked_mut_elem ?et)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_usize ?yes)",
+        ],
+        &["(?v @expr_type ?et)"],
+    );
+    emit_rule(
+        &[
+            "(?v @slice_get_unchecked_mut_base ?base)",
+            "(?v @slice_get_unchecked_mut_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @slice_get_unchecked_mut_slice ?st)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_range ?yes)",
+        ],
+        &["(?v @expr_type ?st)"],
+    );
+    // R25a/b/c/d: Unbeatable inherent associated `Arc::clone`, `Rc::clone`, `Ref::clone`, `ManuallyDrop::into_inner`
+    emit_rule(
+        &[
+            "(?v @arc_clone_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @arc_clone_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    emit_rule(
+        &[
+            "(?v @rc_clone_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @rc_clone_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    emit_rule(
+        &[
+            "(?v @ref_clone_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @ref_clone_out ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    emit_rule(
+        &[
+            "(?v @manually_drop_into_inner_of ?e)",
+            "(?e @expr_type ?wt)",
+            "(?wt @manually_drop_inner ?ot)",
+        ],
+        &["(?v @expr_type ?ot)"],
+    );
+    // R26: Synthetic std wrapper constructors (`Box::new`, `Arc::new`, `Rc::new`, `RefCell::new`, `Pin::new`, `ManuallyDrop::new`)
+    emit_rule(
+        &["(?w @synth_box_from ?arg)", "(?arg @expr_type ?t)"],
+        &["(?w @deref_target ?t)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_box_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @wrapper_deref_or_self ?owner)",
+        ],
+        &["(?w @wrapper_deref_target ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_box_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @owned_field_or_self ?owner)",
+        ],
+        &["(?w @owned_field_owner ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_shared_wrap_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @deref_place ?dt)",
+        ],
+        &["(?w @deref_target ?dt)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_shared_wrap_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @wrapper_deref_or_self ?owner)",
+        ],
+        &["(?w @wrapper_deref_target ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_shared_wrap_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @borrowed_field_or_self ?owner)",
+        ],
+        &["(?w @borrowed_field_owner ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_guard_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @deref_place ?dt)",
+        ],
+        &["(?w @deref_target ?dt)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_guard_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @wrapper_deref_or_self ?owner)",
+        ],
+        &["(?w @wrapper_deref_target ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_guard_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @clone_deref_or_self ?owner)",
+        ],
+        &["(?w @clone_deref_target ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_guard_from ?arg)",
+            "(?arg @expr_type ?t)",
+            "(?t @borrowed_field_or_self ?owner)",
+        ],
+        &["(?w @borrowed_field_owner ?owner)"],
+    );
+    emit_rule(
+        &["(?w @synth_refcell_from ?arg)", "(?arg @expr_type ?t)"],
+        &["(?w @refcell_into_inner_out ?t)"],
+    );
+    emit_rule(
+        &["(?w @synth_md_from ?arg)", "(?arg @expr_type ?t)"],
+        &["(?w @manually_drop_inner ?t)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_pin_from ?arg)",
+            "(?arg @expr_type ?pt)",
+            "(?pt @deref_target ?t)",
+            "(?t @deref_place ?dt)",
+        ],
+        &["(?w @deref_target ?dt)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_pin_from ?arg)",
+            "(?arg @expr_type ?pt)",
+            "(?pt @deref_target ?t)",
+            "(?t @wrapper_deref_or_self ?owner)",
+        ],
+        &["(?w @wrapper_deref_target ?owner)"],
+    );
+    emit_rule(
+        &[
+            "(?w @synth_pin_from ?arg)",
+            "(?arg @expr_type ?pt)",
+            "(?pt @deref_target ?t)",
+            "(?t @borrowed_field_or_self ?owner)",
+        ],
+        &["(?w @borrowed_field_owner ?owner)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -4009,6 +5605,26 @@ struct ProvWalkCtx<'a> {
     slice_index_type_rev: &'a HashMap<Id, Vec<Id>>,
     map_index_val_rev: &'a HashMap<Id, Vec<Id>>,
     borrowed_rev: &'a HashMap<Id, Vec<Id>>,
+    borrowed_mut_rev: &'a HashMap<Id, Vec<Id>>,
+    deref_target_rev: &'a HashMap<Id, Vec<Id>>,
+    single_ref_target_rev: &'a HashMap<Id, Vec<Id>>,
+    wrapper_deref_target_rev: &'a HashMap<Id, Vec<Id>>,
+    clone_deref_target_rev: &'a HashMap<Id, Vec<Id>>,
+    borrowed_field_owner_map: &'a HashMap<Id, Vec<Id>>,
+    owned_field_owner_map: &'a HashMap<Id, Vec<Id>>,
+    field_place_rev: &'a HashMap<Id, Vec<Id>>,
+    refcell_borrow_rev: &'a HashMap<Id, Vec<Id>>,
+    refcell_borrow_mut_rev: &'a HashMap<Id, Vec<Id>>,
+    refcell_into_inner_rev: &'a HashMap<Id, Vec<Id>>,
+    pin_as_ref_rev: &'a HashMap<Id, Vec<Id>>,
+    slice_get_unchecked_elem_rev: &'a HashMap<Id, Vec<Id>>,
+    slice_get_unchecked_slice_rev: &'a HashMap<Id, Vec<Id>>,
+    slice_get_unchecked_mut_elem_rev: &'a HashMap<Id, Vec<Id>>,
+    slice_get_unchecked_mut_slice_rev: &'a HashMap<Id, Vec<Id>>,
+    arc_clone_rev: &'a HashMap<Id, Vec<Id>>,
+    rc_clone_rev: &'a HashMap<Id, Vec<Id>>,
+    ref_clone_rev: &'a HashMap<Id, Vec<Id>>,
+    manually_drop_inner_rev: &'a HashMap<Id, Vec<Id>>,
     future_output_rev: &'a HashMap<Id, Vec<Id>>,
     async_bodies: &'a HashMap<Id, HashSet<Id>>,
     field_provs: &'a HashMap<(Id, Id, Id), Prov>,
@@ -4063,6 +5679,14 @@ impl ProvWalkCtx<'_> {
                 }
             }
         }
+        if let Some((arg_expr, wprov)) = self.graph.synth_wrap_from.get(&tid) {
+            out.merge(wprov);
+            if let Some(arg_tids) = self.expr_types.get(arg_expr) {
+                for &at in arg_tids {
+                    self.collect_expr_prov(*arg_expr, at, visited, out);
+                }
+            }
+        }
         if let Some(fields) = self.graph.field_of.get(&expr_id) {
             for &(base, fname_id) in fields {
                 if let Some(base_tids) = self.expr_types.get(&base) {
@@ -4070,6 +5694,30 @@ impl ProvWalkCtx<'_> {
                         if let Some(fprov) = self.field_provs.get(&(base_tid, fname_id, tid)) {
                             out.merge(fprov);
                             self.collect_expr_prov(base, base_tid, visited, out);
+                        }
+                        if let Some(owners) = self.owned_field_owner_map.get(&base_tid) {
+                            for &owner_tid in owners {
+                                if let Some(fprov) =
+                                    self.field_provs.get(&(owner_tid, fname_id, tid))
+                                {
+                                    out.merge(fprov);
+                                    self.collect_expr_prov(base, base_tid, visited, out);
+                                }
+                            }
+                        }
+                        if let Some(owners) = self.borrowed_field_owner_map.get(&base_tid) {
+                            if let Some(raw_fts) = self.field_place_rev.get(&tid) {
+                                for &owner_tid in owners {
+                                    for &raw_ft in raw_fts {
+                                        if let Some(fprov) =
+                                            self.field_provs.get(&(owner_tid, fname_id, raw_ft))
+                                        {
+                                            out.merge(fprov);
+                                            self.collect_expr_prov(base, base_tid, visited, out);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if let Some(&elem_expr) =
                             self.graph.synth_field_src.get(&(base_tid, fname_id))
@@ -4378,18 +6026,272 @@ impl ProvWalkCtx<'_> {
                 }
             }
         }
+        if let Some(srcs) = self.graph.ref_mut_of.get(&expr_id) {
+            if let Some(src_types) = self.borrowed_mut_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &st in src_types {
+                            if src_tids.contains(&st) {
+                                self.collect_expr_prov(src, st, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.deref_of.get(&expr_id) {
+            if let Some(wrappers) = self.deref_target_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.refcell_borrow_of.get(&expr_id) {
+            if let Some(wrappers) = self.refcell_borrow_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.refcell_borrow_mut_of.get(&expr_id) {
+            if let Some(wrappers) = self.refcell_borrow_mut_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.refcell_into_inner_of.get(&expr_id) {
+            if let Some(wrappers) = self.refcell_into_inner_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(srcs) = self.graph.pin_as_ref_of.get(&expr_id) {
+            if let Some(wrappers) = self.pin_as_ref_rev.get(&tid) {
+                for &src in srcs {
+                    if let Some(src_tids) = self.expr_types.get(&src) {
+                        for &wt in wrappers {
+                            if src_tids.contains(&wt) {
+                                self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = self.graph.slice_get_unchecked.get(&expr_id) {
+            for &(base, key) in pairs {
+                let key_tids = self.expr_types.get(&key);
+                if let Some(wrappers) = self.slice_get_unchecked_elem_rev.get(&tid) {
+                    if let Some(ktids) = key_tids {
+                        let matching_ks: Vec<Id> = ktids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.usize_types.contains(kt))
+                            .collect();
+                        if !matching_ks.is_empty() {
+                            if let Some(btids) = self.expr_types.get(&base) {
+                                let mut matched = false;
+                                for &wt in wrappers {
+                                    if btids.contains(&wt) {
+                                        matched = true;
+                                        self.collect_expr_prov(base, wt, visited, out);
+                                    }
+                                }
+                                if matched {
+                                    for kt in matching_ks {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(wrappers) = self.slice_get_unchecked_slice_rev.get(&tid) {
+                    if let Some(ktids) = key_tids {
+                        let matching_ks: Vec<Id> = ktids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.range_types.contains(kt))
+                            .collect();
+                        if !matching_ks.is_empty() {
+                            if let Some(btids) = self.expr_types.get(&base) {
+                                let mut matched = false;
+                                for &wt in wrappers {
+                                    if btids.contains(&wt) {
+                                        matched = true;
+                                        self.collect_expr_prov(base, wt, visited, out);
+                                    }
+                                }
+                                if matched {
+                                    for kt in matching_ks {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = self.graph.slice_get_unchecked_mut.get(&expr_id) {
+            for &(base, key) in pairs {
+                let key_tids = self.expr_types.get(&key);
+                if let Some(wrappers) = self.slice_get_unchecked_mut_elem_rev.get(&tid) {
+                    if let Some(ktids) = key_tids {
+                        let matching_ks: Vec<Id> = ktids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.usize_types.contains(kt))
+                            .collect();
+                        if !matching_ks.is_empty() {
+                            if let Some(btids) = self.expr_types.get(&base) {
+                                let mut matched = false;
+                                for &wt in wrappers {
+                                    if btids.contains(&wt) {
+                                        matched = true;
+                                        self.collect_expr_prov(base, wt, visited, out);
+                                    }
+                                }
+                                if matched {
+                                    for kt in matching_ks {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(wrappers) = self.slice_get_unchecked_mut_slice_rev.get(&tid) {
+                    if let Some(ktids) = key_tids {
+                        let matching_ks: Vec<Id> = ktids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.range_types.contains(kt))
+                            .collect();
+                        if !matching_ks.is_empty() {
+                            if let Some(btids) = self.expr_types.get(&base) {
+                                let mut matched = false;
+                                for &wt in wrappers {
+                                    if btids.contains(&wt) {
+                                        matched = true;
+                                        self.collect_expr_prov(base, wt, visited, out);
+                                    }
+                                }
+                                if matched {
+                                    for kt in matching_ks {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (entries, rev_map) in [
+            (self.graph.arc_clone_of.get(&expr_id), self.arc_clone_rev),
+            (self.graph.rc_clone_of.get(&expr_id), self.rc_clone_rev),
+            (self.graph.ref_clone_of.get(&expr_id), self.ref_clone_rev),
+            (
+                self.graph.manually_drop_into_inner_of.get(&expr_id),
+                self.manually_drop_inner_rev,
+            ),
+        ] {
+            if let Some(srcs) = entries {
+                if let Some(wrappers) = rev_map.get(&tid) {
+                    for (src, cprov) in srcs {
+                        if let Some(src_tids) = self.expr_types.get(src) {
+                            for &wt in wrappers {
+                                if src_tids.contains(&wt) {
+                                    out.merge(cprov);
+                                    self.collect_expr_prov(*src, wt, visited, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(sub_cands) = self.call_resolves.get(&expr_id) {
             for &sub_idx in sub_cands {
                 if self.method_ret_tids[sub_idx] == Some(tid) {
                     out.merge(&self.methods[sub_idx].self_prov);
                     out.merge(&self.methods[sub_idx].ret_prov);
                     if let Some(&sub_recv) = self.graph.call_recv.get(&expr_id) {
-                        self.collect_expr_prov(
+                        self.collect_call_recv_prov(
+                            expr_id,
                             sub_recv,
                             self.method_owner_tids[sub_idx],
                             visited,
                             out,
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_call_recv_prov(
+        &self,
+        call_id: Id,
+        recv_id: Id,
+        owner_tid: Id,
+        visited: &mut HashSet<(Id, Id)>,
+        out: &mut Prov,
+    ) {
+        let Some(recv_tids) = self.expr_types.get(&recv_id) else {
+            return;
+        };
+        if recv_tids.contains(&owner_tid) {
+            self.collect_expr_prov(recv_id, owner_tid, visited, out);
+        }
+        if let Some(sr) = self.single_ref_target_rev.get(&owner_tid) {
+            for &rt in sr {
+                if recv_tids.contains(&rt) {
+                    self.collect_expr_prov(recv_id, rt, visited, out);
+                }
+            }
+        }
+        if self.graph.call_allows_wrapper_deref.contains(&call_id) {
+            if let Some(wr) = self.wrapper_deref_target_rev.get(&owner_tid) {
+                for &rt in wr {
+                    if recv_tids.contains(&rt) {
+                        self.collect_expr_prov(recv_id, rt, visited, out);
+                    }
+                }
+            }
+        }
+        if self.graph.call_is_clone_0.contains(&call_id) {
+            if let Some(cr) = self.clone_deref_target_rev.get(&owner_tid) {
+                for &rt in cr {
+                    if recv_tids.contains(&rt) {
+                        self.collect_expr_prov(recv_id, rt, visited, out);
                     }
                 }
             }
@@ -4565,15 +6467,24 @@ pub(crate) fn resolve_methods(
         be.visit_file(&parsed.file);
     }
 
-    // Every concrete struct/enum/union type (non-`@` interned key, including
-    // `self` / `eval_struct` seeds interned outside `register_type_ref`) is
-    // transparent across `&expr`. All `@`-prefixed wrappers (`Option`, `Result`,
-    // `Collection`, `Tuple`, `Future`) emit their exact `ATTR_BORROWED_TYPE`
-    // edges structurally inside `register_type_ref`.
-    for (key, &tid) in &type_intern.by_str {
-        if !key.starts_with('@') {
-            insert_edge(&mut facts, tid, ATTR_BORROWED_TYPE, tid);
-        }
+    // Register every concrete struct/enum/union type (non-`@` interned key,
+    // including `eval_struct` / `eval_path` / method owner seeds interned
+    // outside `register_type_ref`) so all `@borrowed_type`, `@borrowed_mut_type`,
+    // `@single_ref_target`, and place-type edges are present uniformly.
+    let named_keys: Vec<String> = type_intern
+        .by_str
+        .keys()
+        .filter(|k| !k.starts_with('@'))
+        .cloned()
+        .collect();
+    for key in named_keys {
+        register_type_ref(
+            &mut facts,
+            &mut type_intern,
+            &mut name_intern,
+            &mut field_provs,
+            &TypeRef::Named(key),
+        );
     }
 
     // Analyze & execute the 14 positive Avalanche rules to quiescence.
@@ -4622,6 +6533,26 @@ pub(crate) fn resolve_methods(
     let mut slice_index_type_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut map_index_val_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut borrowed_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut borrowed_mut_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut deref_target_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut single_ref_target_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut wrapper_deref_target_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut clone_deref_target_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut borrowed_field_owner_map: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut owned_field_owner_map: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut field_place_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut refcell_borrow_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut refcell_borrow_mut_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut refcell_into_inner_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut pin_as_ref_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut slice_get_unchecked_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut slice_get_unchecked_slice_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut slice_get_unchecked_mut_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut slice_get_unchecked_mut_slice_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut arc_clone_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut rc_clone_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut ref_clone_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut manually_drop_inner_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut future_output_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut async_bodies: HashMap<Id, HashSet<Id>> = HashMap::new();
     for trible in derived.iter() {
@@ -4675,6 +6606,82 @@ pub(crate) fn resolve_methods(
             map_index_val_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_BORROWED_TYPE {
             borrowed_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_BORROWED_MUT_TYPE {
+            borrowed_mut_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_DEREF_TARGET {
+            deref_target_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_SINGLE_REF_TARGET {
+            single_ref_target_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_WRAPPER_DEREF_TARGET {
+            wrapper_deref_target_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_CLONE_DEREF_TARGET {
+            clone_deref_target_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_BORROWED_FIELD_OWNER {
+            borrowed_field_owner_map
+                .entry(*trible.e())
+                .or_default()
+                .push(obj);
+        } else if a == ATTR_OWNED_FIELD_OWNER {
+            owned_field_owner_map
+                .entry(*trible.e())
+                .or_default()
+                .push(obj);
+        } else if a == ATTR_FIELD_PLACE_TYPE {
+            field_place_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_REFCELL_BORROW_OUT {
+            refcell_borrow_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_REFCELL_BORROW_MUT_OUT {
+            refcell_borrow_mut_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_REFCELL_INTO_INNER_OUT {
+            refcell_into_inner_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_PIN_AS_REF_OUT {
+            pin_as_ref_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_SLICE_GET_UNCHECKED_ELEM {
+            slice_get_unchecked_elem_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_SLICE_GET_UNCHECKED_SLICE {
+            slice_get_unchecked_slice_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_SLICE_GET_UNCHECKED_MUT_ELEM {
+            slice_get_unchecked_mut_elem_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_SLICE_GET_UNCHECKED_MUT_SLICE {
+            slice_get_unchecked_mut_slice_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_ARC_CLONE_OUT {
+            arc_clone_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_RC_CLONE_OUT {
+            rc_clone_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_REF_CLONE_OUT {
+            ref_clone_rev.entry(obj).or_default().push(*trible.e());
+        } else if a == ATTR_MANUALLY_DROP_INNER {
+            manually_drop_inner_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
         } else if a == ATTR_FUTURE_OUTPUT_TYPE {
             future_output_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_ASYNC_BODY {
@@ -4699,6 +6706,26 @@ pub(crate) fn resolve_methods(
         slice_index_type_rev: &slice_index_type_rev,
         map_index_val_rev: &map_index_val_rev,
         borrowed_rev: &borrowed_rev,
+        borrowed_mut_rev: &borrowed_mut_rev,
+        deref_target_rev: &deref_target_rev,
+        single_ref_target_rev: &single_ref_target_rev,
+        wrapper_deref_target_rev: &wrapper_deref_target_rev,
+        clone_deref_target_rev: &clone_deref_target_rev,
+        borrowed_field_owner_map: &borrowed_field_owner_map,
+        owned_field_owner_map: &owned_field_owner_map,
+        field_place_rev: &field_place_rev,
+        refcell_borrow_rev: &refcell_borrow_rev,
+        refcell_borrow_mut_rev: &refcell_borrow_mut_rev,
+        refcell_into_inner_rev: &refcell_into_inner_rev,
+        pin_as_ref_rev: &pin_as_ref_rev,
+        slice_get_unchecked_elem_rev: &slice_get_unchecked_elem_rev,
+        slice_get_unchecked_slice_rev: &slice_get_unchecked_slice_rev,
+        slice_get_unchecked_mut_elem_rev: &slice_get_unchecked_mut_elem_rev,
+        slice_get_unchecked_mut_slice_rev: &slice_get_unchecked_mut_slice_rev,
+        arc_clone_rev: &arc_clone_rev,
+        rc_clone_rev: &rc_clone_rev,
+        ref_clone_rev: &ref_clone_rev,
+        manually_drop_inner_rev: &manually_drop_inner_rev,
         future_output_rev: &future_output_rev,
         async_bodies: &async_bodies,
         field_provs: &field_provs,
@@ -4716,7 +6743,8 @@ pub(crate) fn resolve_methods(
                 let mut prov = Prov::default();
                 prov.merge(&methods[m_idx].self_prov);
                 let mut visited = HashSet::new();
-                walk_ctx.collect_expr_prov(
+                walk_ctx.collect_call_recv_prov(
+                    rec.call_id,
                     rec.recv_id,
                     method_owner_tids[m_idx],
                     &mut visited,

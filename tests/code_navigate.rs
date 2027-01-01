@@ -3583,6 +3583,10 @@ pub async fn into_future_concrete_await() -> usize {
 }
 
 pub fn unary_deref_custom_target(dw: &DerefWrap) -> usize {
+    (**dw).run()
+}
+
+pub fn unary_deref_ref_peel_to_deref_wrap(dw: &DerefWrap) -> usize {
     (*dw).run()
 }
 
@@ -3746,7 +3750,7 @@ pub mod caller;
             "into_future_concrete_await",
             "make_into_future().await.run()",
         ),
-        ("unary_deref_custom_target", "(*dw).run()"),
+        ("unary_deref_custom_target", "(**dw).run()"),
         ("unary_not_custom_output", "(!nw).run()"),
         ("unary_neg_custom_output", "(-gw).run()"),
     ] {
@@ -3761,7 +3765,19 @@ pub mod caller;
         );
     }
 
-    // All 12 positive controls MUST bind uniquely to <Inner as Runner>::run or NotWrap::prep:
+    // All 13 positive controls MUST bind uniquely to <Inner as Runner>::run, NotWrap::prep, or DerefWrap::run:
+    let deref_wrap_run = find_site("impl DerefWrap", "run");
+    assert_eq!(
+        bound(
+            &code
+                .definition(
+                    &call_sel("unary_deref_ref_peel_to_deref_wrap", "(*dw).run()", "run"),
+                    &rev
+                )
+                .unwrap()
+        ),
+        deref_wrap_run
+    );
     assert_eq!(
         bound(
             &code
@@ -6540,5 +6556,701 @@ pub mod shadow_rangefull_glob {
         "method",
         "after changing idx::offset() to Range<usize>, v[idx::offset()].len() must invalidate and abstain, got {:?}",
         def2.answers
+    );
+}
+
+
+#[test]
+fn code_navigate_sound_smart_pointers_deref_refcell_and_interception() {
+    let reexport_rs = r#"use std::sync::Arc;
+use crate::types::Inner;
+
+pub use std::sync::Arc as SharedArc;
+
+pub fn make_arc() -> Arc<Inner> {
+    Arc::new(Inner)
+}
+"#;
+    let types_rs = r#"use std::borrow::{Borrow, Cow};
+use std::cell::{Ref, RefCell};
+use std::ops::{Deref, Range};
+use std::pin::Pin;
+use std::sync::{Arc, MutexGuard};
+
+pub trait Do {
+    fn ping(&self) -> u8;
+}
+
+pub struct Out;
+impl Out {
+    pub fn tag(&self) -> u8 {
+        42
+    }
+}
+
+pub struct Inner;
+impl Inner {
+    pub fn clone(&self) -> Out {
+        Out
+    }
+    pub fn as_ref(&self) -> Out {
+        Out
+    }
+}
+impl Do for Inner {
+    fn ping(&self) -> u8 {
+        1
+    }
+}
+
+pub struct Alt;
+impl Alt {
+    pub fn ping(&self) -> u8 {
+        99
+    }
+}
+
+// Astra 30ceae60 / Pisib 1cf85ac7: Cow<'_, CowA>::into_owned() -> CowB, NOT CowA!
+pub struct CowA;
+pub struct CowB(pub CowA);
+impl Borrow<CowA> for CowB {
+    fn borrow(&self) -> &CowA {
+        &self.0
+    }
+}
+impl ToOwned for CowA {
+    type Owned = CowB;
+    fn to_owned(&self) -> CowB {
+        CowB(CowA)
+    }
+}
+impl CowA {
+    pub fn ping(&self) -> u8 {
+        1
+    }
+}
+impl CowB {
+    pub fn ping(&self) -> u8 {
+        2
+    }
+}
+
+pub struct CustomPtr(pub Alt);
+impl CustomPtr {
+    pub fn ping(&self) -> u8 {
+        77
+    }
+}
+impl Deref for CustomPtr {
+    type Target = Alt;
+    fn deref(&self) -> &Alt {
+        &self.0
+    }
+}
+
+pub trait HijackOwnedRefCell {
+    fn borrow(self) -> Alt;
+    fn borrow_mut(self) -> Alt;
+}
+impl HijackOwnedRefCell for RefCell<Inner> {
+    fn borrow(self) -> Alt {
+        Alt
+    }
+    fn borrow_mut(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackMutRefCell {
+    fn borrow(self) -> Alt;
+    fn borrow_mut(self) -> Alt;
+}
+impl HijackMutRefCell for &mut RefCell<Inner> {
+    fn borrow(self) -> Alt {
+        Alt
+    }
+    fn borrow_mut(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackImmutRefCell {
+    fn borrow(self) -> Alt;
+    fn borrow_mut(self) -> Alt;
+}
+impl HijackImmutRefCell for &RefCell<Inner> {
+    fn borrow(self) -> Alt {
+        Alt
+    }
+    fn borrow_mut(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackOwnedPin {
+    fn as_ref(self) -> Alt;
+}
+impl HijackOwnedPin for Pin<Arc<Inner>> {
+    fn as_ref(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackMutPin {
+    fn as_ref(self) -> Alt;
+}
+impl HijackMutPin for &mut Pin<Arc<Inner>> {
+    fn as_ref(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackImmutPin {
+    fn as_ref(self) -> Alt;
+}
+impl HijackImmutPin for &Pin<Arc<Inner>> {
+    fn as_ref(self) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackMutSliceUnchecked {
+    unsafe fn get_unchecked(self, i: usize) -> Alt;
+}
+impl HijackMutSliceUnchecked for &mut [Inner] {
+    unsafe fn get_unchecked(self, _i: usize) -> Alt {
+        Alt
+    }
+}
+
+pub trait HijackImmutSliceUnchecked {
+    unsafe fn get_unchecked(self, i: usize) -> Alt;
+}
+impl HijackImmutSliceUnchecked for &[Inner] {
+    unsafe fn get_unchecked(self, _i: usize) -> Alt {
+        Alt
+    }
+}
+
+pub trait BorrowedOptUnwrap {
+    fn unwrap(self) -> Alt;
+}
+impl BorrowedOptUnwrap for &Option<Inner> {
+    fn unwrap(self) -> Alt {
+        Alt
+    }
+}
+
+pub struct CellHolder {
+    pub cell: RefCell<Inner>,
+    pub inner: Inner,
+}
+
+impl CellHolder {
+    pub fn field_borrow_hijacked(&self) -> u8 {
+        self.cell.borrow().ping()
+    }
+    pub fn field_ref_borrow_safe(&self) -> u8 {
+        (&self.cell).borrow().ping()
+    }
+    pub fn field_direct(&self) -> u8 {
+        self.inner.ping()
+    }
+}
+
+pub struct SelfWrap {
+    pub inner: Inner,
+}
+impl SelfWrap {
+    pub fn ping(&self) -> u8 {
+        self.inner.ping()
+    }
+    pub fn clone(&self) -> Out {
+        Out
+    }
+    pub fn via_arc_self(self: Arc<Self>) -> u8 {
+        let _c = self.clone();
+        self.ping()
+    }
+}
+
+pub fn _keep_types(
+    _: Ref<'_, Inner>,
+    _: MutexGuard<'_, Inner>,
+    _: Cow<'_, CowA>,
+    _: Range<usize>,
+) {
+}
+"#;
+
+    let shadow_rs = r#"use crate::types::Alt;
+
+pub struct Arc<T>(pub T);
+impl<T> Arc<T> {
+    pub fn new(v: T) -> Self {
+        Self(v)
+    }
+    pub fn ping(&self) -> u8 {
+        Alt.ping()
+    }
+}
+"#;
+
+    let caller_rs = r#"use std::borrow::Cow;
+use std::cell::{Ref, RefCell};
+use std::mem::ManuallyDrop;
+use std::ops::Range;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::{Arc, MutexGuard};
+
+use crate::reexport::{SharedArc, make_arc};
+#[allow(unused_imports)]
+use crate::types::{
+    Alt, BorrowedOptUnwrap, CellHolder, CowA, CustomPtr, Do, HijackImmutPin, HijackImmutRefCell,
+    HijackImmutSliceUnchecked, HijackMutPin, HijackMutRefCell, HijackMutSliceUnchecked,
+    HijackOwnedPin, HijackOwnedRefCell, Inner, Out,
+};
+
+// --- Cow controls (Astra 30ceae60 / Pisib 1cf85ac7) ---
+pub fn pos_cow_deref(x: Cow<'_, CowA>) -> u8 {
+    let a = x.ping();
+    let b = (*x).ping();
+    a + b
+}
+pub fn neg_cow_into_owned(x: Cow<'_, CowA>) -> u8 {
+    x.into_owned().ping()
+}
+pub fn neg_cow_to_mut(mut x: Cow<'_, CowA>) -> u8 {
+    x.to_mut().ping()
+}
+
+// --- Borrowed non-Clone guard controls (Pisib 35e03863) ---
+pub fn pos_ref_guard_direct_clone(x: Ref<'_, Inner>) -> u8 {
+    x.clone().tag()
+}
+pub fn neg_ref_guard_borrowed_clone<'a>(x: &'a Ref<'_, Inner>) -> &'a Ref<'a, Inner> {
+    x.clone()
+}
+pub fn pos_ref_guard_peeled_clone(x: &Ref<'_, Inner>) -> u8 {
+    (*x).clone().tag()
+}
+pub fn pos_ref_guard_mut_clone(x: &mut Ref<'_, Inner>) -> u8 {
+    x.clone().tag()
+}
+pub fn pos_mutex_guard_clone(x: MutexGuard<'_, Inner>) -> u8 {
+    x.clone().tag()
+}
+pub fn neg_mutex_guard_borrowed_clone<'a>(
+    x: &'a MutexGuard<'_, Inner>,
+) -> &'a MutexGuard<'a, Inner> {
+    x.clone()
+}
+pub fn neg_mutex_guard_arc_clone(x: MutexGuard<'_, Arc<Inner>>) -> Arc<Inner> {
+    x.clone()
+}
+
+// --- RefCell & Pin hijack controls (Astra 30ceae60) ---
+pub fn pos_immut_refcell_borrow(c: &RefCell<Inner>) -> u8 {
+    let a = c.borrow().ping();
+    let b = c.borrow_mut().ping();
+    a + b
+}
+pub fn neg_mut_refcell_borrow(c: &mut RefCell<Inner>) -> u8 {
+    c.borrow().ping()
+}
+pub fn neg_mut_refcell_borrow_mut(c: &mut RefCell<Inner>) -> u8 {
+    c.borrow_mut().ping()
+}
+pub fn neg_owned_refcell_borrow(c: RefCell<Inner>) -> u8 {
+    c.borrow().ping()
+}
+pub fn pos_owned_refcell_into_inner(c: RefCell<Inner>) -> u8 {
+    c.into_inner().ping()
+}
+pub fn pos_immut_pin_as_ref(p: &Pin<Arc<Inner>>) -> u8 {
+    p.as_ref().ping()
+}
+pub fn neg_mut_pin_as_ref(p: &mut Pin<Arc<Inner>>) -> u8 {
+    p.as_ref().ping()
+}
+pub fn neg_owned_pin_as_ref(p: Pin<Arc<Inner>>) -> u8 {
+    p.as_ref().ping()
+}
+pub fn neg_pin_custom_ptr(p: Pin<CustomPtr>) -> u8 {
+    let a = p.ping();
+    let b = (*p).ping();
+    let c = (&p).as_ref().ping();
+    a + b + c
+}
+
+// --- Wrapper & double-ref clone/as_ref interception ---
+pub fn neg_arc_clone(a: Arc<Inner>) -> Arc<Inner> {
+    a.clone()
+}
+pub fn neg_rc_clone(r: Rc<Inner>) -> Rc<Inner> {
+    r.clone()
+}
+pub fn neg_box_clone(b: Box<Inner>) -> Out {
+    b.clone()
+}
+pub fn neg_arc_as_ref(a: Arc<Inner>) {
+    let _: &Inner = a.as_ref();
+}
+pub fn neg_box_as_ref(b: Box<Inner>) {
+    let _: &Inner = b.as_ref();
+}
+pub fn neg_double_ref_clone<'a>(rr: &'a &'a Inner) -> &'a Inner {
+    rr.clone()
+}
+pub fn neg_ref_mut_ref_clone<'a>(r: &'a &'a mut Inner) -> &'a &'a mut Inner {
+    r.clone()
+}
+pub fn pos_single_ref_clone(r: &Inner) -> u8 {
+    r.clone().tag()
+}
+pub fn pos_mut_ref_clone(r: &mut Inner) -> u8 {
+    r.clone().tag()
+}
+pub fn pos_mut_of_ref_clone(r: &mut &Inner) -> u8 {
+    r.clone().tag()
+}
+pub fn pos_deref_clone(a: Arc<Inner>, b: Box<Inner>, rr: &&Inner) -> u8 {
+    let x = (*a).clone().tag();
+    let y = (*b).clone().tag();
+    let z = (**rr).clone().tag();
+    x + y + z
+}
+pub fn pos_wrapper_domain_ping(
+    a: Arc<Inner>,
+    r: Rc<Inner>,
+    b: Box<Inner>,
+    p: Pin<Box<Inner>>,
+    md: ManuallyDrop<Inner>,
+    rr: &&Inner,
+) -> u8 {
+    a.ping() + r.ping() + b.ping() + p.ping() + md.ping() + rr.ping()
+}
+
+// --- Unary * deref-move vs borrowed place ---
+pub fn pos_box_opt_deref_unwrap(b: Box<Option<Inner>>) -> u8 {
+    (*b).unwrap().ping()
+}
+pub fn neg_ref_box_opt_unwrap(b: &Box<Option<Inner>>) -> u8 {
+    (&**b).unwrap().ping()
+}
+pub fn neg_arc_opt_unwrap(a: Arc<Option<Inner>>) -> u8 {
+    (&*a).unwrap().ping()
+}
+pub fn pos_arc_opt_match(a: Arc<Option<Inner>>) -> u8 {
+    if let Some(x) = &*a { x.ping() } else { 0 }
+}
+pub fn pos_ref_usize_deref_index(v: &[Inner], i: &usize) -> u8 {
+    v[*i].ping()
+}
+pub fn pos_vec_deref_slice_index(v: Vec<Inner>) -> u8 {
+    (&*v)[0].ping()
+}
+pub fn neg_custom_deref(w: CustomPtr) -> u8 {
+    (*w).ping()
+}
+
+// --- Constructors, associated clones, slice get_unchecked* ---
+pub fn pos_constructors_and_clones(
+    c: &RefCell<Inner>,
+    opt1: Option<Inner>,
+    opt2: Option<Inner>,
+    opt3: Option<Inner>,
+) -> u8 {
+    let a = Arc::new(Inner);
+    let a2 = Arc::clone(&a);
+    let r = Rc::new(Inner);
+    let r2 = Rc::clone(&r);
+    let b = Box::new(opt1);
+    let md = ManuallyDrop::new(opt2);
+    let rc = RefCell::new(opt3);
+    let rf = c.borrow();
+    let rf2 = Ref::clone(&rf);
+    let p = Pin::new(Box::new(Inner));
+    let x1 = a2.ping();
+    let x2 = r2.ping();
+    let x3 = (*b).unwrap().ping();
+    let x4 = ManuallyDrop::into_inner(md).unwrap().ping();
+    let x5 = rc.into_inner().unwrap().ping();
+    let x6 = rf2.ping();
+    let x7 = (&p).as_ref().ping();
+    x1 + x2 + x3 + x4 + x5 + x6 + x7
+}
+pub fn neg_box_turbofish_dyn(r: &Inner) -> u8 {
+    let b = Box::<&dyn Do>::new(r);
+    let b2: Box<dyn Do> = Box::new(Inner);
+    let x1 = b.ping();
+    let x2 = b2.ping();
+    x1 + x2
+}
+pub fn pos_slice_get_unchecked(sl: &[Inner], msl: &mut [Inner], r: Range<usize>) -> u8 {
+    unsafe {
+        let x1 = sl.get_unchecked(0).ping();
+        let x2 = sl.get_unchecked(0..1).get_unchecked(0).ping();
+        let x3 = msl.get_unchecked_mut(0).ping();
+        let x4 = msl.get_unchecked_mut(r).get_unchecked_mut(0).ping();
+        x1 + x2 + x3 + x4
+    }
+}
+pub fn neg_mut_slice_get_unchecked(msl: &mut [Inner]) -> u8 {
+    unsafe { msl.get_unchecked(0).ping() }
+}
+
+// --- Shadowed Arc (block-scoped & module-scoped) & cross-file reexport ---
+pub fn neg_shadowed_arc() -> u8 {
+    use crate::shadow::Arc;
+    let a = Arc::new(Inner);
+    a.ping()
+}
+pub mod shadowed_mod {
+    use crate::shadow::Arc;
+    use crate::types::Inner;
+    pub fn pos_module_shadowed_arc() -> u8 {
+        let a = Arc::new(Inner);
+        a.ping()
+    }
+}
+pub fn cross_file_reexport_arc(a: SharedArc<Inner>) -> u8 {
+    a.ping()
+}
+pub fn cross_file_arc_clone_chain() -> u8 {
+    let a = make_arc();
+    let b = Arc::clone(&a);
+    a.ping() + b.ping()
+}
+"#;
+
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        (
+            "src/lib.rs",
+            "pub mod reexport;\npub mod shadow;\npub mod types;\npub mod caller;\n".to_owned(),
+        ),
+        ("src/reexport.rs", reexport_rs.to_owned()),
+        ("src/shadow.rs", shadow_rs.to_owned()),
+        ("src/types.rs", types_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+    fixture.ingest();
+
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let call_sel_in = |file: &str, src: &str, fn_name: &str, needle: &str, method: &str| -> Selection {
+        let lines: Vec<&str> = src.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(&format!("fn {fn_name}")))
+            .unwrap_or_else(|| panic!("missing fn {fn_name} in {file}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if let Some(pos) = line.find(needle) {
+                let mrel = needle
+                    .rfind(&format!(".{method}("))
+                    .map(|p| p + 1)
+                    .unwrap_or_else(|| panic!("missing .{method}( in {needle}"));
+                let line_no = start + offset + 1;
+                let col = pos + mrel + 1;
+                return select(&format!("{file}:{line_no}:{col}"));
+            }
+        }
+        panic!("missing {needle} in {fn_name}");
+    };
+    let find_site = |file: &str, src: &str, marker: &str, method: &str| -> String {
+        let lines: Vec<&str> = src.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains(marker))
+            .unwrap_or_else(|| panic!("missing marker {marker} in {file}"));
+        for (offset, line) in lines[start..].iter().enumerate() {
+            if line.contains("fn ") && line.contains(method) {
+                let line_no = start + offset + 1;
+                let col = line.find(method).unwrap() + 1;
+                return format!("{file}:{line_no}:{col}-{line_no}:{}", col + method.len());
+            }
+        }
+        panic!("missing {method} after {marker} in {file}");
+    };
+
+    let inner_ping = find_site("src/types.rs", types_rs, "impl Do for Inner", "ping");
+    let inner_clone = find_site("src/types.rs", types_rs, "impl Inner", "clone");
+    let out_tag = find_site("src/types.rs", types_rs, "impl Out", "tag");
+    let cowa_ping = find_site("src/types.rs", types_rs, "impl CowA", "ping");
+    let self_wrap_ping = find_site("src/types.rs", types_rs, "impl SelfWrap", "ping");
+    let shadow_arc_ping = find_site("src/shadow.rs", shadow_rs, "impl<T> Arc<T>", "ping");
+
+    // 1. All negative / intercepted controls MUST stay unresolved ("method"), never falsely resolving to Inner/CowA/SelfWrap:
+    for (file, src, fn_name, needle, method) in [
+        ("src/caller.rs", caller_rs, "neg_cow_into_owned", "x.into_owned().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_cow_to_mut", "x.to_mut().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_ref_guard_borrowed_clone", "x.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_mutex_guard_borrowed_clone", "x.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_mutex_guard_arc_clone", "x.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_mut_refcell_borrow", "c.borrow().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_mut_refcell_borrow_mut", "c.borrow_mut().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_owned_refcell_borrow", "c.borrow().ping()", "ping"),
+        ("src/types.rs", types_rs, "field_borrow_hijacked", "self.cell.borrow().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_mut_pin_as_ref", "p.as_ref().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_owned_pin_as_ref", "p.as_ref().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_pin_custom_ptr", "p.ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_pin_custom_ptr", "(*p).ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_pin_custom_ptr", "(&p).as_ref().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_arc_clone", "a.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_rc_clone", "r.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_box_clone", "b.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_arc_as_ref", "a.as_ref()", "as_ref"),
+        ("src/caller.rs", caller_rs, "neg_box_as_ref", "b.as_ref()", "as_ref"),
+        ("src/caller.rs", caller_rs, "neg_double_ref_clone", "rr.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_ref_mut_ref_clone", "r.clone()", "clone"),
+        ("src/types.rs", types_rs, "via_arc_self", "self.clone()", "clone"),
+        ("src/caller.rs", caller_rs, "neg_ref_box_opt_unwrap", "(&**b).unwrap().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_arc_opt_unwrap", "(&*a).unwrap().ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_custom_deref", "(*w).ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_box_turbofish_dyn", "b.ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_box_turbofish_dyn", "b2.ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_mut_slice_get_unchecked", "msl.get_unchecked(0).ping()", "ping"),
+        ("src/caller.rs", caller_rs, "neg_shadowed_arc", "a.ping()", "ping"),
+    ] {
+        let sel = call_sel_in(file, src, fn_name, needle, method);
+        let def = code.definition(&sel, &rev).unwrap();
+        assert_eq!(
+            def.answers.len(),
+            1,
+            "{fn_name} ({needle}) at {sel:?} expected 1 answer, got {:?}",
+            def
+        );
+        assert_eq!(
+            unresolved(&def),
+            "method",
+            "{fn_name} ({needle}) must stay unresolved, got {:?}",
+            def.answers
+        );
+    }
+
+    // 2. All positive controls MUST bind uniquely to their exact rustc targets:
+    for (file, src, fn_name, needle, method, expected) in [
+        ("src/caller.rs", caller_rs, "pos_cow_deref", "x.ping()", "ping", &cowa_ping),
+        ("src/caller.rs", caller_rs, "pos_cow_deref", "(*x).ping()", "ping", &cowa_ping),
+        ("src/caller.rs", caller_rs, "pos_ref_guard_direct_clone", "x.clone()", "clone", &inner_clone),
+        ("src/caller.rs", caller_rs, "pos_ref_guard_direct_clone", "x.clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_ref_guard_peeled_clone", "(*x).clone()", "clone", &inner_clone),
+        ("src/caller.rs", caller_rs, "pos_ref_guard_peeled_clone", "(*x).clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_ref_guard_mut_clone", "x.clone()", "clone", &inner_clone),
+        ("src/caller.rs", caller_rs, "pos_ref_guard_mut_clone", "x.clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_mutex_guard_clone", "x.clone()", "clone", &inner_clone),
+        ("src/caller.rs", caller_rs, "pos_mutex_guard_clone", "x.clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_immut_refcell_borrow", "c.borrow().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_immut_refcell_borrow", "c.borrow_mut().ping()", "ping", &inner_ping),
+        ("src/types.rs", types_rs, "field_ref_borrow_safe", "(&self.cell).borrow().ping()", "ping", &inner_ping),
+        ("src/types.rs", types_rs, "field_direct", "self.inner.ping()", "ping", &inner_ping),
+        ("src/types.rs", types_rs, "via_arc_self", "self.ping()", "ping", &self_wrap_ping),
+        ("src/caller.rs", caller_rs, "pos_owned_refcell_into_inner", "c.into_inner().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_immut_pin_as_ref", "p.as_ref().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_single_ref_clone", "r.clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_mut_ref_clone", "r.clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_mut_of_ref_clone", "r.clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_deref_clone", "(*a).clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_deref_clone", "(*b).clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_deref_clone", "(**rr).clone().tag()", "tag", &out_tag),
+        ("src/caller.rs", caller_rs, "pos_wrapper_domain_ping", "a.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_wrapper_domain_ping", "r.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_wrapper_domain_ping", "b.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_wrapper_domain_ping", "p.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_wrapper_domain_ping", "md.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_wrapper_domain_ping", "rr.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_box_opt_deref_unwrap", "(*b).unwrap().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_arc_opt_match", "x.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_ref_usize_deref_index", "v[*i].ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_vec_deref_slice_index", "(&*v)[0].ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "a2.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "r2.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "(*b).unwrap().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "ManuallyDrop::into_inner(md).unwrap().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "rc.into_inner().unwrap().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "rf2.ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_constructors_and_clones", "(&p).as_ref().ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_slice_get_unchecked", "sl.get_unchecked(0).ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_slice_get_unchecked", "sl.get_unchecked(0..1).get_unchecked(0).ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_slice_get_unchecked", "msl.get_unchecked_mut(0).ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_slice_get_unchecked", "msl.get_unchecked_mut(r).get_unchecked_mut(0).ping()", "ping", &inner_ping),
+        ("src/caller.rs", caller_rs, "pos_module_shadowed_arc", "a.ping()", "ping", &shadow_arc_ping),
+    ] {
+        let sel = call_sel_in(file, src, fn_name, needle, method);
+        let def = code.definition(&sel, &rev).unwrap();
+        assert!(
+            matches!(def.answers.first().map(|a| &a.bound), Some(navigate::Bound::Declaration(_))),
+            "{fn_name} ({needle}) at {sel:?} expected Declaration({expected}), got {:?}",
+            def.answers
+        );
+        assert_eq!(
+            bound(&def),
+            *expected,
+            "{fn_name} ({needle}) should bind uniquely to {expected}, got {:?}",
+            def.answers
+        );
+    }
+
+    // 3. Cross-file incremental invalidation through `Arc<T>` & `Arc::clone(&a)`:
+    // (a) `make_arc().ping()` and `Arc::clone(&a).ping()` bind to `Inner::ping` in rev 1,
+    //     then rebind cleanly to `Alt::ping` on untouched `src/caller.rs` when `src/reexport.rs`
+    //     changes `make_arc() -> Arc<Alt>`;
+    // (b) `SharedArc` stays unresolved under `pub use std::sync::Arc as SharedArc`,
+    //     then rebinds cleanly to `shadow::Arc::ping` when `src/reexport.rs` repoints it.
+    let alt_ping = find_site("src/types.rs", types_rs, "impl Alt", "ping");
+    let make_arc_a_sel = call_sel_in(
+        "src/caller.rs",
+        caller_rs,
+        "cross_file_arc_clone_chain",
+        "a.ping()",
+        "ping",
+    );
+    let make_arc_b_sel = call_sel_in(
+        "src/caller.rs",
+        caller_rs,
+        "cross_file_arc_clone_chain",
+        "b.ping()",
+        "ping",
+    );
+    assert_eq!(bound(&code.definition(&make_arc_a_sel, &rev).unwrap()), inner_ping);
+    assert_eq!(bound(&code.definition(&make_arc_b_sel, &rev).unwrap()), inner_ping);
+
+    let reexport_sel = call_sel_in(
+        "src/caller.rs",
+        caller_rs,
+        "cross_file_reexport_arc",
+        "a.ping()",
+        "ping",
+    );
+    let before = code.definition(&reexport_sel, &rev).unwrap();
+    assert_eq!(unresolved(&before), "method");
+
+    fs::write(
+        fixture.repo.join("src/reexport.rs"),
+        "use std::sync::Arc;\nuse crate::types::Alt;\n\npub use crate::shadow::Arc as SharedArc;\n\npub fn make_arc() -> Arc<Alt> {\n    Arc::new(Alt)\n}\n",
+    )
+    .unwrap();
+    commit_tree(&fixture.repo, "repoint SharedArc to shadow::Arc and make_arc to Arc<Alt>");
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    let after = code.definition(&reexport_sel, &rev2).unwrap();
+    assert_eq!(
+        bound(&after),
+        shadow_arc_ping,
+        "after cross-file edit, SharedArc should rebind to shadow::Arc::ping, got {:?}",
+        after.answers
+    );
+    assert_eq!(
+        bound(&code.definition(&make_arc_a_sel, &rev2).unwrap()),
+        alt_ping,
+        "after cross-file edit, make_arc().ping() should rebind to Alt::ping"
+    );
+    assert_eq!(
+        bound(&code.definition(&make_arc_b_sel, &rev2).unwrap()),
+        alt_ping,
+        "after cross-file edit, Arc::clone(&a).ping() should rebind to Alt::ping"
     );
 }

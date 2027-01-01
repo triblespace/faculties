@@ -716,7 +716,6 @@ impl<'s> Resolver<'s> {
         )
     }
 
-    /// Like [`Self::resolve_path_target_scoped`], over explicit path segments.
     /// Like [`Self::resolve_path_target_scoped`], returning both cross-file
     /// dependencies (for incremental provenance storage) and all observed
     /// dependencies including same-file `Dep::Name` outcomes (for local
@@ -733,13 +732,31 @@ impl<'s> Resolver<'s> {
             .iter()
             .map(|s| s.ident.to_string())
             .collect();
+        self.resolve_segments_target_with_all_deps(
+            file,
+            module,
+            &segments,
+            syn_path.leading_colon.is_some(),
+            role,
+        )
+    }
+
+    /// Like [`Self::resolve_path_target_with_all_deps`], over explicit path segments.
+    pub(crate) fn resolve_segments_target_with_all_deps(
+        &mut self,
+        file: &str,
+        module: &[String],
+        segments: &[String],
+        leading_colon: bool,
+        role: Role,
+    ) -> (Option<Target>, BTreeSet<Dep>, BTreeSet<Dep>) {
         if segments.is_empty() {
             return (None, BTreeSet::new(), BTreeSet::new());
         }
         let occ = Occurrence {
             role,
-            segments,
-            leading_colon: syn_path.leading_colon.is_some(),
+            segments: segments.to_vec(),
+            leading_colon,
             site: Site {
                 path: file.to_owned(),
                 start: Pos { line: 1, column: 1 },
