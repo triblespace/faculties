@@ -25,11 +25,8 @@
 //! filter or page re-reads the history from the facts instead of holding
 //! a catalogue of it.
 //!
-//! v1 limits: no drill-down into the imported directory tree (the
-//! files CLI is the right tool for that), no MIME-type histogram
-//! across the whole pile (would require walking every KIND_FILE
-//! entity and on a pile with 50k files would dominate refresh
-//! time — left as a parking-lot polish item).
+//! A directory import unfolds in place. Only expanded folders read a
+//! page of child names. File bodies belong to the separate OPEN action.
 //!
 //! ```ignore
 //! let mut panel = FilesViewer::default();
@@ -90,12 +87,19 @@ struct ImportRow {
     imported_at: DateTime<Utc>,
     source_path: String,
     root: Id,
+    directory: bool,
     tags: Vec<String>,
     /// True when another import already exists for the same
     /// `source_path` — likely a re-ingest of the same artefact.
     /// Surfaced as a "RE-IMPORT" badge so the user can tell at a
     /// glance when a card is a refresh of an existing thing.
     is_reimport: bool,
+}
+
+impl ImportRow {
+    fn occurrence(&self) -> egui::Id {
+        egui::Id::new((self.id, self.imported_at, &self.source_path, self.root))
+    }
 }
 
 /// A source path as the facts name it. Equal paths have equal handles, so
@@ -309,6 +313,7 @@ impl FilesLive {
                     imported_at: reading.imported_at,
                     source_path: path.to_string(),
                     root: reading.root,
+                    directory: is_directory(dataset, reading.root),
                     tags: tags_of(dataset, reading.id, &mut unreadable_tags),
                     is_reimport: matches!(
                         paths.get(&reading.source_path.raw),
@@ -421,6 +426,8 @@ pub struct FilesViewer {
     /// The requested page, clamped by each refresh.
     page: usize,
     file_error: Option<String>,
+    /// Only UI state. Absence means closed. The host resets this viewer on selection.
+    folders: std::collections::HashMap<egui::Id, usize>,
 }
 
 impl FilesViewer {
@@ -441,12 +448,8 @@ impl FilesViewer {
         dataset: DatasetView<'_>,
         mut open: impl FnMut(Id) -> Result<(), String>,
     ) {
-        // Click-time action: open the import's root file/directory.
-        // The card's OPEN button only sets this request; the actual
-        // blob extraction happens after the section closure ends, when
-        // the immutable `live` borrow has been released and we can use
-        // the dataset reader for blob reads again.
-        let mut open_root: Option<Id> = None;
+        // Defer both root and nested file actions until after rendering.
+        let mut requested = None;
 
         // Nothing below runs while the section is collapsed: no read, no
         // page, no retained rows beyond the last page shown.
@@ -520,7 +523,15 @@ impl FilesViewer {
 
                 for import in &live.rows {
                     g.full(|ctx| {
-                        render_import_card(ctx.ui_mut(), import, now, &mut open_root);
+                        let key = import.occurrence();
+                        // A release after a refresh cannot activate a replacement row.
+                        ctx.ui_mut().push_id((dataset.revision, key), |ui| {
+                            render_import_card(ui, import, now, &mut FolderBrowser {
+                                dataset,
+                                pages: &mut self.folders,
+                                requested: &mut requested,
+                            });
+                        });
                     });
                 }
 
@@ -538,8 +549,8 @@ impl FilesViewer {
             });
         });
 
-        if let Some(root) = open_root {
-            self.file_error = open(root).err();
+        if let Some(entity) = requested {
+            self.file_error = open(entity).err();
         }
         if let Some(error) = &self.file_error {
             ctx.label(error);
@@ -778,13 +789,197 @@ fn pager_row(ui: &mut egui::Ui, live: &FilesLive, turn: &mut Option<usize>) {
     });
 }
 
+fn open_button(ui: &mut egui::Ui) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new("OPEN ↗").monospace().small().strong())
+            .min_size(egui::vec2(56.0, 18.0)),
+    )
+    .clicked()
+}
+
+const FOLDER_PAGE: usize = 32;
+const MAX_DEPTH: usize = 32;
+
+struct FolderBrowser<'a, 'view> {
+    dataset: DatasetView<'view>,
+    pages: &'a mut std::collections::HashMap<egui::Id, usize>,
+    requested: &'a mut Option<Id>,
+}
+
+fn is_directory(dataset: DatasetView<'_>, id: Id) -> bool {
+    exists!(pattern!(dataset.facts, [{ id @ metadata::tag: &KIND_DIRECTORY }]))
+}
+
+impl FolderBrowser<'_, '_> {
+    fn folder(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: egui::Id,
+        id: Id,
+        label: &str,
+        ancestors: &mut Vec<Id>,
+    ) {
+        let indent = |ui: &egui::Ui, depth: usize| {
+            ((depth * 12).min(84) as f32).min((ui.available_width() - 150.0).max(0.0))
+        };
+        let expanded = self.pages.contains_key(&key);
+        let arrow = if expanded { "▼" } else { "▶" };
+        let stop = if ancestors.contains(&id) {
+            Some("cycle")
+        } else if ancestors.len() >= MAX_DEPTH {
+            Some("depth limit")
+        } else {
+            None
+        };
+        let clicked = ui
+            .push_id(key, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent(ui, ancestors.len()));
+                    if let Some(reason) = stop {
+                        ui.add(egui::Label::new(format!("({reason}) {label}")).truncate());
+                        return false;
+                    }
+                    ui.add(egui::Button::new(format!("{arrow} {label}")).truncate())
+                        .on_hover_text(format!("{label}\n{id:x}"))
+                        .clicked()
+                })
+                .inner
+            })
+            .inner;
+        if stop.is_some() {
+            return;
+        }
+        if clicked {
+            if expanded {
+                self.pages.remove(&key);
+            } else {
+                self.pages.insert(key, 0);
+            }
+        }
+        let Some(page) = self.pages.get_mut(&key) else {
+            return;
+        };
+        let dataset = self.dataset;
+        #[cfg(test)]
+        FOLDER_READS.with(|count| count.set(count.get() + 1));
+
+        // A name join alone would silently drop children with no name.
+        // Order the immediate edges before paging regardless of query order.
+        // Only fetch text and kinds for this page, then sort it for display.
+        let mut unnamed = find!(
+            child: Id,
+            pattern!(dataset.facts, [{ id @ file::children: ?child }])
+        )
+        .collect::<BTreeSet<_>>();
+        let mut edges = find!(
+            (child: Id, name: NameHandle),
+            pattern!(dataset.facts, [
+                { id @ file::children: ?child },
+                { ?child @ file::name: ?name },
+            ])
+        )
+        .map(|(child, name)| {
+            unnamed.remove(&child);
+            (child, Some(name))
+        })
+        .collect::<Vec<_>>();
+        edges.extend(unnamed.into_iter().map(|child| (child, None)));
+        edges.sort_unstable();
+        edges.dedup();
+        *page = (*page).min(edges.len().saturating_sub(1) / FOLDER_PAGE);
+        let page = *page;
+        let more = edges.len() > (page + 1) * FOLDER_PAGE;
+        let mut entries = Vec::new();
+        for (child, handle) in edges.into_iter().skip(page * FOLDER_PAGE).take(FOLDER_PAGE) {
+            let name = handle.and_then(|h| {
+                let text: anybytes::View<str> = dataset.reader.get(h).ok()?;
+                Some(text.to_string())
+            });
+            entries.push((!is_directory(dataset, child), name, child, handle));
+        }
+        entries.sort();
+        if page > 0 || more {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(page > 0, egui::Button::new("Previous"))
+                    .clicked()
+                {
+                    self.pages.insert(key, page - 1);
+                }
+                ui.label(format!("Page {}", page + 1));
+                if ui.add_enabled(more, egui::Button::new("Next")).clicked() {
+                    self.pages.insert(key, page + 1);
+                }
+            });
+        }
+        if entries.is_empty() {
+            ui.weak(if dataset.notes.is_empty() {
+                "Empty folder"
+            } else {
+                "No children available in this partial view"
+            });
+        }
+        ancestors.push(id);
+        for (leaf, name, child, handle) in entries {
+            let occurrence = key.with((child, handle.map(|h| h.raw)));
+            let short = &id_hex(child)[..8];
+            let label = format!("{} · {short}", name.as_deref().unwrap_or("Missing name"));
+            if leaf {
+                ui.push_id(occurrence, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(indent(ui, ancestors.len()));
+                        self.file(ui, child, &label, name.is_some());
+                    });
+                });
+            } else {
+                self.folder(ui, occurrence, child, &label, ancestors);
+            }
+        }
+        ancestors.pop();
+    }
+
+    fn file(&mut self, ui: &mut egui::Ui, id: Id, label: &str, named: bool) {
+        // Inspect handles only. Entity OPEN cannot choose among several contents.
+        let count = find!(
+            content: ContentHandle,
+            pattern!(self.dataset.facts, [{
+                id @ metadata::tag: &KIND_FILE,
+                file::content: ?content,
+            }])
+        )
+        .take(2)
+        .count();
+        match count {
+            0 => {
+                ui.weak("Missing file");
+            }
+            1 if named => {
+                if open_button(ui) {
+                    *self.requested = Some(id);
+                }
+            }
+            1 => {}
+            _ => {
+                ui.weak("Multiple contents");
+            }
+        }
+        ui.add(egui::Label::new(label).truncate())
+            .on_hover_text(format!("{label}\n{id:x}"));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOLDER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // ── Import card ──────────────────────────────────────────────────────
 
 fn render_import_card(
     ui: &mut egui::Ui,
     row: &ImportRow,
     now: Option<DateTime<Utc>>,
-    open_root: &mut Option<Id>,
+    browser: &mut FolderBrowser<'_, '_>,
 ) {
     let bubble_fill = ui.visuals().window_fill;
     let accent = import_color(row.id);
@@ -821,7 +1016,10 @@ fn render_import_card(
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 2.0;
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if open_button(ui) {
+                            *browser.requested = Some(row.root);
+                        }
                         let header = format!(
                             "{} · {}",
                             format_date(row.imported_at.date_naive()),
@@ -853,27 +1051,6 @@ fn render_import_card(
                                     .color(text_on_accent),
                             );
                         }
-
-                        // OPEN — extracts the import's root file or
-                        // directory tree to $TMPDIR/faculties-files/ and
-                        // fires the platform opener, mirroring the
-                        // knowledge widget's files:-link behaviour.
-                        // `Align::Min` cross-axis: Center would feed
-                        // the frame-delayed cell-sizing loop.
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new("OPEN \u{2197}") // ↗
-                                        .monospace()
-                                        .small()
-                                        .strong(),
-                                )
-                                .min_size(egui::vec2(56.0, 18.0)),
-                            );
-                            if btn.clicked() {
-                                *open_root = Some(row.root);
-                            }
-                        });
                     });
 
                     // Source path is the most useful identifier for
@@ -918,6 +1095,11 @@ fn render_import_card(
                                 render_tag_chip(ui, tag);
                             }
                         });
+                    }
+
+                    if row.directory {
+                        ui.separator();
+                        browser.folder(ui, row.occurrence(), row.root, "Saved folder", &mut vec![]);
                     }
 
                     // Two ids at the bottom: the import entity itself
@@ -1152,6 +1334,33 @@ mod history_tests {
     const ORDINARY: usize = 62;
     const LEDGER: &str = "/archive/ledger-2025.pdf";
 
+    fn folder(name: &str, children: Fragment) -> Fragment {
+        let mut tree = Fragment::empty();
+        let name: NameHandle = tree.put(name.to_owned());
+        tree += entity! {
+            metadata::tag: &KIND_DIRECTORY,
+            file::name: name,
+            file::children*: children,
+        };
+        tree
+    }
+
+    fn document(name: &str, body: &str) -> Fragment {
+        crate::files::stage(body.as_bytes().to_vec(), name, "text/plain").unwrap()
+    }
+
+    fn saved(tree: Fragment, seconds: f64) -> Fragment {
+        let mut import = Fragment::empty();
+        let source: PathHandle = import.put("/archive/Rechnungen".to_owned());
+        import += entity! {
+            metadata::tag: &KIND_IMPORT,
+            file::root*: tree,
+            file::imported_at: at(seconds),
+            file::source_path: source,
+        };
+        import
+    }
+
     fn at(seconds: f64) -> Inline<NsTAIInterval> {
         let instant = Epoch::from_unix_seconds(seconds);
         (instant, instant).try_to_inline().unwrap()
@@ -1305,6 +1514,20 @@ mod history_tests {
             let (a, signer) = (self.a, self.signer.clone());
             self.pile().commit(a, &signer, fragment).unwrap();
             self.upkeep(a);
+        }
+
+        fn publish(&mut self, change: Fragment) -> Rc<WorkspaceObservation> {
+            let collection = self
+                .pile()
+                .collection(
+                    "saved-folders",
+                    CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+                )
+                .unwrap();
+            let signer = self.signer.clone();
+            self.pile().commit(collection, &signer, change).unwrap();
+            self.upkeep(collection);
+            self.observe(collection)
         }
     }
 
@@ -1572,17 +1795,32 @@ mod history_tests {
         }
 
         fn click(&mut self, label: &str) {
-            let texts = self.until(label);
-            let (_, rect) = texts.iter().find(|(text, _)| text == label).unwrap();
-            let pos = rect.center();
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            self.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
-            self.frame(vec![egui::Event::PointerMoved(pos), button(false)]);
+            self.click_at(label, 0);
+        }
+
+        fn position(&mut self, label: &str, index: usize) -> Pos2 {
+            let mut rows = self.until(label);
+            rows.retain(|(text, _)| text == label);
+            rows.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+            rows[index].1.center()
+        }
+
+        fn pointer(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+
+        fn click_at(&mut self, label: &str, index: usize) {
+            let pos = self.position(label, index);
+            self.pointer(pos, true);
+            self.pointer(pos, false);
             self.frame(vec![egui::Event::PointerMoved(pos)]);
         }
 
@@ -1599,6 +1837,159 @@ mod history_tests {
 
     fn refreshes() -> usize {
         REFRESHES.with(|count| count.get())
+    }
+
+    #[test]
+    fn saved_folders_expand_per_import_and_per_occurrence_and_open_exact_entities() {
+        let mut history = History::new();
+        let draft = document("invoice.txt", "draft");
+        let draft_id = draft.root().unwrap();
+        let final_copy = document("invoice.txt", "final");
+        let final_id = final_copy.root().unwrap();
+        let shared = folder("March", draft + final_copy);
+        let month = shared.root().unwrap();
+        let tree = folder("Rechnungen", shared);
+        let root = tree.root().unwrap();
+        let mut change = saved(tree.clone(), BASE) + saved(tree, BASE + HOUR);
+        let alias: NameHandle = change.put("Spring".to_owned());
+        change += entity! { ExclusiveId::force_ref(&month) @ file::name: alias };
+        let view = history.publish(change);
+        assert_eq!(page(&view, "invoice", 0).matched, 0);
+        let mut window = Window::new(view.clone(), true);
+        let reads = FOLDER_READS.with(|n| n.get());
+        window.until("2 IMPORTS");
+        assert!(!window.shows("March"));
+        assert_eq!(FOLDER_READS.with(|n| n.get()), reads);
+        window.click_at("▶ Saved folder", 1);
+        let march = format!("▶ March · {:.8}", id_hex(month));
+        let spring = format!("▶ Spring · {:.8}", id_hex(month));
+        let rows = window.until(&march);
+        assert_eq!(rows.iter().filter(|(s, _)| s == &march).count(), 1);
+        assert!(!window.shows("invoice.txt"));
+        window.click(&march);
+        let rows = window.until("invoice.txt");
+        assert_eq!(
+            rows.iter()
+                .filter(|(s, _)| s.starts_with("invoice.txt"))
+                .count(),
+            2
+        );
+        for id in [draft_id, final_id] {
+            assert!(window.shows(&format!("invoice.txt · {:.8}", id_hex(id))));
+        }
+        window.click_at("OPEN ↗", 1);
+        window.click_at("OPEN ↗", 2);
+        window.click_at("OPEN ↗", 3);
+        assert_eq!(
+            window.stage.borrow().actions,
+            [
+                HostAction::Entity(root),
+                HostAction::Entity(draft_id.min(final_id)),
+                HostAction::Entity(draft_id.max(final_id)),
+            ]
+        );
+        window.click(&spring);
+        let rows = window.frame(vec![]);
+        assert_eq!(
+            rows.iter()
+                .filter(|(s, _)| s.starts_with("invoice.txt"))
+                .count(),
+            4
+        );
+        window.click("▼ Saved folder");
+        assert!(!window.shows("March"));
+        window.click("▶ Saved folder");
+        window.until(&march);
+        assert!(!window.shows("invoice.txt"));
+        // Even a new selection with the same bytes starts with closed folders.
+        window.stage.borrow_mut().generation += 1;
+        window.frame(vec![]);
+        assert!(!window.shows("March"));
+    }
+
+    #[test]
+    fn saved_folder_distinguishes_empty_missing_and_cycle() {
+        let mut history = History::new();
+        let empty = folder("Empty", Fragment::empty());
+        let empty_id = empty.root().unwrap();
+        let tree = folder("Folder", empty);
+        let root = tree.root().unwrap();
+        let missing = genid();
+        let mut change = saved(tree, BASE);
+        change += entity! { ExclusiveId::force_ref(&root) @ file::children*: [root, missing.id] };
+        let mut window = Window::new(history.publish(change), true);
+        window.click("▶ Saved folder");
+        window.until("(cycle) Folder");
+        assert!(window.shows("Missing file"));
+        assert!(window.shows(&format!("Missing name · {:.8}", id_hex(missing.id))));
+        window.click(&format!("▶ Empty · {:.8}", id_hex(empty_id)));
+        window.until("Empty folder");
+        assert!(window.stage.borrow().actions.is_empty());
+    }
+
+    #[test]
+    fn nested_open_pressed_before_refresh_cannot_open_an_inserted_sibling() {
+        let mut history = History::new();
+        let old = document("old.txt", "old");
+        let month = folder("June", old);
+        let month_id = month.root().unwrap();
+        let tree = folder("Rechnungen", month);
+        let mut window = Window::new(history.publish(saved(tree, BASE)), true);
+        window.click("▶ Saved folder");
+        window.click(&format!("▶ June · {:.8}", id_hex(month_id)));
+        window.until("old.txt");
+        let pos = window.position("OPEN ↗", 1);
+        window.pointer(pos, true);
+        let added = document("added.txt", "new");
+        let added_id = added.root().unwrap();
+        let change = entity! { ExclusiveId::force_ref(&month_id) @ file::children*: added };
+        window.stage.borrow_mut().observation = history.publish(change);
+        window.until("added.txt");
+        assert_eq!(window.position("OPEN ↗", 1), pos);
+        window.pointer(pos, false);
+        assert!(window.stage.borrow().actions.is_empty());
+        window.click_at("OPEN ↗", 1);
+        assert_eq!(
+            window.stage.borrow().actions,
+            [HostAction::Entity(added_id)]
+        );
+    }
+
+    #[test]
+    fn wide_folder_pages_reach_every_child() {
+        let mut history = History::new();
+        let tree = folder("Wide", document("part-0.txt", "one"));
+        let root = tree.root().unwrap();
+        let first_view = history.publish(saved(tree, BASE));
+        let mut children = Fragment::empty();
+        for n in 1..=FOLDER_PAGE {
+            children += document(&format!("part-{n}.txt"), "one");
+        }
+        let added = entity! { ExclusiveId::force_ref(&root) @ file::children*: children };
+        let latest = history.publish(added);
+        let mut window = Window::new(latest.clone(), true);
+        window.click("▶ Saved folder");
+        let names = |rows: Vec<(String, Rect)>| {
+            rows.into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text.starts_with("part-"))
+                .collect::<BTreeSet<_>>()
+        };
+        let first = names(window.until("Page 1"));
+        assert_eq!(first.len(), FOLDER_PAGE);
+        window.click("Next");
+        let last = names(window.until("Page 2"));
+        assert_eq!(last.len(), 1);
+        assert!(first.is_disjoint(&last));
+        window.click("Previous");
+        assert_eq!(names(window.until("Page 1")), first);
+        window.click("Next");
+        window.until("Page 2");
+        window.stage.borrow_mut().observation = first_view;
+        window.until("part-0.txt");
+        assert!(!window.shows("Page 2"));
+        window.stage.borrow_mut().observation = latest;
+        assert_eq!(names(window.until("Page 1")), first);
     }
 
     #[test]
@@ -1728,14 +2119,29 @@ mod history_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = History::new();
         let observation = history.observe(history.a);
+        let march = folder(
+            "March",
+            document("invoice.txt", "draft") + document("notes.txt", "paid"),
+        );
+        let month = march.root().unwrap();
+        let tree = folder("Rechnungen", march + folder("April", Fragment::empty()));
+        let folders = history.publish(saved(tree.clone(), BASE) + saved(tree, BASE + HOUR));
+        let root_key = page(&folders, "", 0).rows[0].occurrence();
+        let name: Blob<UTF8String> = "March".to_blob();
+        let month_key = root_key.with((month, Some(name.get_handle().raw)));
         for (name, filter, page) in [
             ("newest", "", 0),
             ("page-4", "", 3),
             ("tag-tax-2025", "tax-2025", 0),
             ("path-ledger", "ledger", 0),
             ("no-match", "nothing-like-this", 0),
+            ("nested", "", 0),
         ] {
-            let observation = observation.clone();
+            let observation = if name == "nested" {
+                folders.clone()
+            } else {
+                observation.clone()
+            };
             let mut written = 0;
             GORBIE::NotebookConfig::new(format!("files capture {name}"))
                 .capture(
@@ -1750,6 +2156,11 @@ mod history_tests {
                             move || FilesViewer {
                                 filter: filter.to_owned(),
                                 page,
+                                folders: if name == "nested" {
+                                    [(root_key, 0), (month_key, 0)].into()
+                                } else {
+                                    Default::default()
+                                },
                                 ..FilesViewer::default()
                             },
                             move |ctx, panel| {
