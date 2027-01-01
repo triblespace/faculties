@@ -487,12 +487,6 @@ impl FilesViewer {
                         let ui = ctx.ui_mut();
                         ui.add_space(16.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new("\u{1F4C2}") // 📂
-                                    .size(28.0)
-                                    .color(color_muted(ui)),
-                            );
-                            ui.add_space(4.0);
                             let message = if live.total == 0 && live.unreadable_paths == 0 {
                                 "No imports yet.".to_owned()
                             } else if live.total == 0 {
@@ -736,7 +730,7 @@ fn summary_row(ui: &mut egui::Ui, live: &FilesLive, now: Option<DateTime<Utc>>) 
         let plural = if live.unreadable_tags == 1 { "" } else { "S" };
         summary += &format!(" · {} TAG{plural} UNREADABLE", live.unreadable_tags);
     }
-    if let (Some(now), Some(newest)) = (now, live.newest) {
+    if let (true, Some(now), Some(newest)) = (live.key.filter.is_empty(), now, live.newest) {
         summary += &format!(" · NEWEST {}", age_label(now, newest));
     }
     ui.label(
@@ -1646,6 +1640,7 @@ mod history_tests {
         window.click("FILTER PATH, TAG OR ID");
         window.type_text("tax-2025");
         window.until("1 OF 66 IMPORTS MATCH");
+        assert!(!window.shows("NEWEST"), "the newest import is outside the match");
         assert!(window.shows(LEDGER));
         assert!(window.shows("RE-IMPORT"));
         assert!(window.shows("tax-2025"));
