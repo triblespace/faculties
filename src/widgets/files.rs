@@ -143,6 +143,12 @@ struct FilesLive {
     rows: Vec<ImportRow>,
     /// Readable import rows in the whole history.
     total: usize,
+    /// Rows left out because their source path's text is not here.
+    unreadable_paths: usize,
+    /// Distinct tags this read met whose text is not here: every import's
+    /// tags when filtering, the page's otherwise. Such a tag can neither
+    /// match nor show.
+    unreadable_tags: usize,
     /// Rows matching the filter; `total` when there is none.
     matched: usize,
     pages: usize,
@@ -165,14 +171,21 @@ fn normalized_filter(filter: &str) -> String {
     filter.trim().to_lowercase()
 }
 
-fn tags_of(dataset: DatasetView<'_>, id: Id) -> Vec<String> {
+/// The readable tags of one import, for a card on the shown page.
+fn tags_of(dataset: DatasetView<'_>, id: Id, unreadable: &mut BTreeSet<[u8; 32]>) -> Vec<String> {
     find!(
         value: Inline<Handle<UTF8String>>,
         pattern!(dataset.facts, [{ id @ file::tag: ?value }])
     )
     .filter_map(|value| {
-        let tag: anybytes::View<str> = dataset.reader.get(value).ok()?;
-        Some(tag.to_string())
+        let tag: Result<anybytes::View<str>, _> = dataset.reader.get(value);
+        match tag {
+            Ok(tag) => Some(tag.to_string()),
+            Err(_) => {
+                unreadable.insert(value.raw);
+                None
+            }
+        }
     })
     .collect::<BTreeSet<_>>()
     .into_iter()
@@ -225,7 +238,9 @@ impl FilesLive {
                 Some((0, filter.is_empty() || path.to_lowercase().contains(filter)))
             });
         }
+        let before = readings.len();
         readings.retain(|reading| matches!(paths.get(&reading.source_path.raw), Some(Some(_))));
+        let unreadable_paths = before - readings.len();
         for reading in &readings {
             if let Some(Some((count, _))) = paths.get_mut(&reading.source_path.raw) {
                 *count += 1;
@@ -234,21 +249,46 @@ impl FilesLive {
         let total = readings.len();
         let newest = readings.first().map(|reading| reading.imported_at);
 
+        // Imports with a matching tag: one join over every import's tags,
+        // reading each distinct tag's text once.
+        let mut unreadable_tags = BTreeSet::<[u8; 32]>::new();
+        let tagged = if filter.is_empty() {
+            BTreeSet::new()
+        } else {
+            let mut tag_matches = BTreeMap::<[u8; 32], bool>::new();
+            find!(
+                (id: Id, tag: Inline<Handle<UTF8String>>),
+                pattern!(dataset.facts, [{
+                    ?id @ metadata::tag: &KIND_IMPORT,
+                    file::tag: ?tag,
+                }])
+            )
+            .filter(|(_, tag)| {
+                *tag_matches.entry(tag.raw).or_insert_with(|| {
+                    let text: Result<anybytes::View<str>, _> = dataset.reader.get(*tag);
+                    match text {
+                        Ok(text) => text.to_lowercase().contains(filter),
+                        Err(_) => {
+                            unreadable_tags.insert(tag.raw);
+                            false
+                        }
+                    }
+                })
+            })
+            .map(|(id, _)| id)
+            .collect::<BTreeSet<_>>()
+        };
+
         let matching = if filter.is_empty() {
             readings.iter().collect::<Vec<_>>()
         } else {
-            let mut tagged = BTreeMap::<Id, bool>::new();
             readings
                 .iter()
                 .filter(|reading| {
                     matches!(paths.get(&reading.source_path.raw), Some(Some((_, true))))
+                        || tagged.contains(&reading.id)
                         || id_hex(reading.id).contains(filter)
                         || id_hex(reading.root).contains(filter)
-                        || *tagged.entry(reading.id).or_insert_with(|| {
-                            tags_of(dataset, reading.id)
-                                .iter()
-                                .any(|tag| tag.to_lowercase().contains(filter))
-                        })
                 })
                 .collect()
         };
@@ -269,7 +309,7 @@ impl FilesLive {
                     imported_at: reading.imported_at,
                     source_path: path.to_string(),
                     root: reading.root,
-                    tags: tags_of(dataset, reading.id),
+                    tags: tags_of(dataset, reading.id, &mut unreadable_tags),
                     is_reimport: matches!(
                         paths.get(&reading.source_path.raw),
                         Some(Some((count, _))) if *count > 1
@@ -286,6 +326,8 @@ impl FilesLive {
             },
             rows,
             total,
+            unreadable_paths,
+            unreadable_tags: unreadable_tags.len(),
             matched,
             pages,
             first,
@@ -451,8 +493,15 @@ impl FilesViewer {
                                     .color(color_muted(ui)),
                             );
                             ui.add_space(4.0);
-                            let message = if live.total == 0 {
+                            let message = if live.total == 0 && live.unreadable_paths == 0 {
                                 "No imports yet.".to_owned()
+                            } else if live.total == 0 {
+                                format!(
+                                    "No readable imports: {} import row{} here {} no readable source path.",
+                                    live.unreadable_paths,
+                                    if live.unreadable_paths == 1 { "" } else { "s" },
+                                    if live.unreadable_paths == 1 { "has" } else { "have" },
+                                )
                             } else {
                                 format!("No imports match \u{201c}{}\u{201d}.", self.filter.trim())
                             };
@@ -668,11 +717,25 @@ fn filter_row(ui: &mut egui::Ui, filter: &mut String) -> bool {
 
 fn summary_row(ui: &mut egui::Ui, live: &FilesLive, now: Option<DateTime<Utc>>) {
     let plural = if live.total == 1 { "" } else { "S" };
-    let mut summary = if live.key.filter.is_empty() {
-        format!("{} IMPORT{plural}", live.total)
+    // When some text is not here, the count is of what could be read, and
+    // says so, rather than passing for the whole history.
+    let noun = if live.unreadable_paths > 0 || live.unreadable_tags > 0 {
+        format!("READABLE IMPORT ROW{plural}")
     } else {
-        format!("{} OF {} IMPORT{plural} MATCH", live.matched, live.total)
+        format!("IMPORT{plural}")
     };
+    let mut summary = if live.key.filter.is_empty() {
+        format!("{} {noun}", live.total)
+    } else {
+        format!("{} OF {} {noun} MATCH", live.matched, live.total)
+    };
+    if live.unreadable_paths > 0 {
+        summary += &format!(" · {} WITHOUT A READABLE PATH", live.unreadable_paths);
+    }
+    if live.unreadable_tags > 0 {
+        let plural = if live.unreadable_tags == 1 { "" } else { "S" };
+        summary += &format!(" · {} TAG{plural} UNREADABLE", live.unreadable_tags);
+    }
     if let (Some(now), Some(newest)) = (now, live.newest) {
         summary += &format!(" · NEWEST {}", age_label(now, newest));
     }
@@ -1121,12 +1184,32 @@ mod history_tests {
         (fragment, id, root)
     }
 
+    /// An import whose source path names text that was never published.
+    fn unreadable_path_import(seconds: f64, bytes: &str) -> Fragment {
+        let mut fragment =
+            crate::files::stage(bytes.as_bytes().to_vec(), "f.txt", "text/plain").unwrap();
+        let root = fragment.root().unwrap();
+        let gone: Blob<UTF8String> = "/never/published.txt".to_blob();
+        fragment += entity! {
+            metadata::tag: &KIND_IMPORT,
+            file::root: &root,
+            file::imported_at: at(seconds),
+            file::source_path: gone.get_handle(),
+        };
+        fragment
+    }
+
     struct History {
         _file: tempfile::NamedTempFile,
         pile: Option<Pile>,
         signer: SigningKey,
         a: Collection<SimpleArchive>,
         b: Collection<SimpleArchive>,
+        /// One readable import with a readable and an unreadable tag, and
+        /// one import whose source path's text is not here.
+        c: Collection<SimpleArchive>,
+        /// Only an import whose source path's text is not here.
+        d: Collection<SimpleArchive>,
         /// The older of two imports of `LEDGER`, the only one tagged.
         older: (Id, Id),
         /// The newer, untagged import of `LEDGER`: the newest of all.
@@ -1172,16 +1255,27 @@ mod history_tests {
             let mut other = import("/elsewhere/one.txt", BASE, &[], "b one").0;
             other += import("/elsewhere/two.txt", BASE + HOUR, &[], "b two").0;
             pile.commit(b, &signer, other).unwrap();
+            let c = pile.collection("files-c", open()).unwrap();
+            let d = pile.collection("files-d", open()).unwrap();
+            let (mut partial, kept, _) = import("/c/notes.txt", BASE, &["kept"], "c notes");
+            let gone: Blob<UTF8String> = "an unpublished tag".to_blob();
+            partial += entity! { ExclusiveId::force_ref(&kept) @ file::tag: gone.get_handle() };
+            partial += unreadable_path_import(BASE + HOUR, "c lost");
+            pile.commit(c, &signer, partial).unwrap();
+            pile.commit(d, &signer, unreadable_path_import(BASE, "d lost"))
+                .unwrap();
             let mut history = Self {
                 _file: file,
                 pile: Some(pile),
                 signer,
                 a,
                 b,
+                c,
+                d,
                 older: (older_id, older_root),
                 newer: (newer_id, newer_root),
             };
-            for collection in [a, b] {
+            for collection in [a, b, c, d] {
                 history.upkeep(collection);
             }
             history
@@ -1332,6 +1426,32 @@ mod history_tests {
         assert_eq!(
             none.newest.unwrap(),
             page(&observation, "", 0).rows[0].imported_at
+        );
+    }
+
+    #[test]
+    fn counts_say_readable_rows_when_a_path_or_tag_is_not_here() {
+        let mut history = History::new();
+        let complete = history.observe(history.a);
+        let whole = page(&complete, "ledger", 0);
+        assert_eq!((whole.unreadable_paths, whole.unreadable_tags), (0, 0));
+
+        let partial = history.observe(history.c);
+        let shown = page(&partial, "", 0);
+        assert_eq!((shown.total, shown.unreadable_paths), (1, 1));
+        assert_eq!(shown.unreadable_tags, 1);
+        assert_eq!(shown.rows[0].tags, ["kept"]);
+        // The path does not say "kept"; the tag join finds it, and meets
+        // the unreadable tag on the way.
+        let by_tag = page(&partial, "KEPT", 0);
+        assert_eq!((by_tag.matched, by_tag.unreadable_tags), (1, 1));
+        assert_eq!(by_tag.rows[0].source_path, "/c/notes.txt");
+
+        let lost = history.observe(history.d);
+        let none = page(&lost, "", 0);
+        assert_eq!(
+            (none.total, none.unreadable_paths, none.rows.len()),
+            (0, 1, 0)
         );
     }
 
@@ -1554,6 +1674,24 @@ mod history_tests {
         window.click("SHOW ALL");
         window.until("66 IMPORTS");
         assert_eq!(window.stage.borrow().actions.len(), 1);
+    }
+
+    #[test]
+    fn missing_text_is_named_and_never_reads_as_no_imports() {
+        let mut history = History::new();
+        let lost = history.observe(history.d);
+        let mut window = Window::new(lost, true);
+        window.until("0 READABLE IMPORT ROWS \u{b7} 1 WITHOUT A READABLE PATH");
+        window.until("No readable imports: 1 import row here has no readable source path.");
+        assert!(!window.shows("No imports yet."));
+
+        let partial = history.observe(history.c);
+        let mut window = Window::new(partial, true);
+        window.until(
+            "1 READABLE IMPORT ROW \u{b7} 1 WITHOUT A READABLE PATH \u{b7} 1 TAG UNREADABLE",
+        );
+        assert!(window.shows("/c/notes.txt"));
+        assert!(window.shows("kept"));
     }
 
     #[test]
