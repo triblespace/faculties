@@ -694,14 +694,11 @@ fn say(
     options.validate()?;
     let storage = selected_storage(cli)?
         .ok_or_else(|| anyhow!("discord say publishes into the pile; pass --pile or set PILE"))?;
-    let guild = guild.map(|guild| guild.to_string());
-    let request = Discord::with_storage(storage).request_speech(
-        guild.as_deref(),
-        &channel.to_string(),
-        text,
-        options,
-        persona,
-    )?;
+    let place = crate::discord::SayPlace::Channel {
+        guild: guild.map(|guild| guild.to_string()),
+        channel: channel.to_string(),
+    };
+    let request = Discord::with_storage(storage).request_speech(&place, text, options, persona)?;
     out.line(format!(
         "say request {request:X} for voice channel {channel}"
     ))
@@ -1050,13 +1047,13 @@ mod tests {
         }
         assert_eq!(
             Discord::with_storage(routed)
-                .unsettled_speech("200000000000000201")
+                .unsettled_speech(&crate::discord::SayPlace::channel("200000000000000201"))
                 .unwrap()
                 .len(),
             1
         );
         assert!(Discord::with_storage(base)
-            .unsettled_speech("200000000000000201")
+            .unsettled_speech(&crate::discord::SayPlace::channel("200000000000000201"))
             .unwrap()
             .is_empty());
     }
@@ -1188,7 +1185,7 @@ mod tests {
         .unwrap();
         assert!(printed[0].starts_with("say request "), "{printed:?}");
         let pending = Discord::new(pile, Some(key))
-            .unsettled_speech("200000000000000201")
+            .unsettled_speech(&crate::discord::SayPlace::channel("200000000000000201"))
             .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].text, "(sigh) Hello.");

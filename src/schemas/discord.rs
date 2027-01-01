@@ -169,6 +169,22 @@ pub mod discord {
         /// Minted with `trible genid` on 2026-10-24:
         /// `C6F9E2CBF8D18BD5D9B8B5653CEBD3FB`.
         "C6F9E2CBF8D18BD5D9B8B5653CEBD3FB" as pub speech_cfg_scale: F64;
+        /// Where a say request ([`kind_say_request`]) is heard when it is
+        /// not a Discord voice channel: a room, by the name the owner's room
+        /// speaker is configured with (e.g. `living-room`), spoken through
+        /// that room's body. A request names exactly one of [`channel`] and
+        /// `say_place`, and it is part of the request's identity, so the same
+        /// words asked for two places at one moment are two requests. It names
+        /// the room, deliberately not a body: the owner's configuration says
+        /// which body serves the room when the request plays, so a replaced
+        /// robot speaks what was asked of the room (a request older than
+        /// `SAY_STALE` when its turn comes is failed, not played). A room is a
+        /// shared address in its workspace: one room speaker per (workspace,
+        /// room), so different audiences need distinct names.
+        ///
+        /// Minted with `trible genid` on 2027-01-01:
+        /// `AD61AAC3462F18118593EAE9C5C9F908`.
+        "AD61AAC3462F18118593EAE9C5C9F908" as pub say_place: Handle<UTF8String>;
         /// Somebody a channel is addressed to, on a channel addressing
         /// ([`kind_channel_addressing`]): a person's Relations anchor, the
         /// same id a Message-faculty message names as its recipient.

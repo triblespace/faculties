@@ -2016,16 +2016,68 @@ pub fn guild_fragment(external_id: &str) -> Result<Fragment> {
     })
 }
 
-/// A request that `discord live` speak `text` in the voice channel
-/// `channel_external_id` ([`discord::kind_say_request`]), asked at `at` by
-/// `persona` when known, in `guild_external_id` when the asker named it,
-/// with its delivery `options`. The words are an Archive content fact
-/// (text, out) linked through [`discord::says`]. With the channel (and
-/// guild) anchors, so the fragment stands on its own; its root is the
-/// request.
+/// Where a say request is heard: exactly one place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SayPlace {
+    /// A Discord voice channel, by its snowflake, and its guild when the asker
+    /// named it.
+    Channel {
+        guild: Option<String>,
+        channel: String,
+    },
+    /// A room, by the name the owner's room speaker is configured with
+    /// ([`discord::say_place`]).
+    Room(String),
+}
+
+impl SayPlace {
+    /// The Discord voice channel `channel`, with no guild named.
+    pub fn channel(channel: impl Into<String>) -> Self {
+        Self::Channel {
+            guild: None,
+            channel: channel.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Channel { guild, channel } => {
+                validate_snowflake(channel).context("invalid Discord channel id")?;
+                if let Some(guild) = guild {
+                    validate_snowflake(guild).context("invalid Discord guild id")?;
+                }
+            }
+            Self::Room(room) => anyhow::ensure!(
+                !room.is_empty()
+                    && room.len() <= 64
+                    && room
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+                "the room {room:?} is not a plain name"
+            ),
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for SayPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Channel { channel, .. } => write!(f, "voice channel {channel}"),
+            Self::Room(room) => write!(f, "room {room}"),
+        }
+    }
+}
+
+/// A request that `text` be spoken at `place` ([`discord::kind_say_request`]):
+/// in a Discord voice channel, which `discord live` plays, or in a room, which
+/// the owner's room speaker plays through its body. It is asked at `at` by
+/// `persona` when known, with its delivery `options`. The words are an Archive
+/// content fact (text, out) linked through [`discord::says`]. A channel request
+/// carries the channel (and guild) anchors, so the fragment stands on its own;
+/// its root is the request, and the place is part of its identity.
 pub fn say_request_fragment(
-    guild_external_id: Option<&str>,
-    channel_external_id: &str,
+    place: &SayPlace,
     text: &str,
     options: &crate::voice::options::SpeechOptions,
     persona: Option<&str>,
@@ -2033,16 +2085,25 @@ pub fn say_request_fragment(
 ) -> Result<(Fragment, Id)> {
     anyhow::ensure!(!text.trim().is_empty(), "a line to say must not be empty");
     options.validate()?;
-    let mut fragment = channel_fragment(channel_external_id)?;
-    let channel = fragment.root().expect("intrinsic channel has one root");
-    let guild = match guild_external_id {
-        Some(guild) => {
-            let anchor = guild_fragment(guild)?;
-            let id = anchor.root().expect("intrinsic guild has one root");
+    place.validate()?;
+    let mut fragment = Fragment::empty();
+    let (channel, guild, room) = match place {
+        SayPlace::Channel { guild, channel } => {
+            let anchor = channel_fragment(channel)?;
+            let channel = anchor.root().expect("intrinsic channel has one root");
             fragment += anchor;
-            Some(id)
+            let guild = match guild {
+                Some(guild) => {
+                    let anchor = guild_fragment(guild)?;
+                    let id = anchor.root().expect("intrinsic guild has one root");
+                    fragment += anchor;
+                    Some(id)
+                }
+                None => None,
+            };
+            (Some(channel), guild, None)
         }
-        None => None,
+        SayPlace::Room(room) => (None, None, Some(room.as_str())),
     };
     let words = crate::blockdag::text_fact(
         crate::schemas::blockdag::content_fact::modality::TEXT,
@@ -2059,8 +2120,9 @@ pub fn say_request_fragment(
     let request = entity! { _ @
         metadata::tag*: tags,
         discord::says: says,
-        discord::channel: channel,
+        discord::channel?: channel,
         discord::guild?: guild,
+        discord::say_place?: room,
         discord::speech_direction?: options.direction.as_deref(),
         discord::speech_cfg_scale?: options.cfg_scale.map(f64::from),
         archive::author_name?: persona.filter(|persona| !persona.is_empty()),
@@ -2113,44 +2175,100 @@ pub struct PendingSay {
     pub started_at: Option<Inline<NsTAIInterval>>,
 }
 
-/// The say requests for the voice channel `channel_external_id` that no
-/// outcome has settled ([`discord::kind_say_played`],
-/// [`discord::kind_say_failed`]), oldest first. A request whose words
-/// cannot be read here is passed over, not refused.
+/// The say requests for `place` that no outcome has settled
+/// ([`discord::kind_say_played`], [`discord::kind_say_failed`]), oldest first.
+/// A request whose words cannot be read here is passed over, not refused, and
+/// so is one that names both a voice channel and a room (only a merge of two
+/// writers can make one): it is withheld from both, and named.
 pub fn unsettled_say_requests<P>(
     facts: &P,
     reader: &impl BlobStoreGet,
-    channel_external_id: &str,
+    place: &SayPlace,
 ) -> Result<Vec<PendingSay>>
 where
     P: TriblePattern,
 {
-    validate_snowflake(channel_external_id).context("invalid Discord channel id")?;
-    let channel_id: TextHandle = channel_external_id.to_owned().to_blob().get_handle();
+    place.validate()?;
     let mut requests: BTreeMap<Id, (Inline<NsTAIInterval>, TextHandle)> = BTreeMap::new();
-    for (request, at, text) in find!(
-        (request: Id, at: Inline<NsTAIInterval>, text: TextHandle),
-        pattern!(facts, [
-            { _?channel @ discord::channel_id: channel_id },
-            {
-                ?request @
-                metadata::tag: discord::kind_say_request,
-                discord::channel: _?channel,
-                discord::says: _?words,
-                metadata::created_at: ?at,
-            },
-            { _?words @ crate::schemas::blockdag::content_fact::payload: ?text },
-        ])
-    ) {
+    let mut keep = |request: Id, at: Inline<NsTAIInterval>, text: TextHandle| {
         // An entity is open: should it carry two times, it was asked at
         // the earliest.
         let entry = requests.entry(request).or_insert((at, text));
         if interval_key(at) < interval_key(entry.0) {
             *entry = (at, text);
         }
+    };
+    match place {
+        SayPlace::Channel { channel, .. } => {
+            let channel_id: TextHandle = channel.clone().to_blob().get_handle();
+            for (request, at, text) in find!(
+                (request: Id, at: Inline<NsTAIInterval>, text: TextHandle),
+                pattern!(facts, [
+                    { _?channel @ discord::channel_id: channel_id },
+                    {
+                        ?request @
+                        metadata::tag: discord::kind_say_request,
+                        discord::channel: _?channel,
+                        discord::says: _?words,
+                        metadata::created_at: ?at,
+                    },
+                    { _?words @ crate::schemas::blockdag::content_fact::payload: ?text },
+                ])
+            ) {
+                keep(request, at, text);
+            }
+        }
+        SayPlace::Room(room) => {
+            let room: TextHandle = room.clone().to_blob().get_handle();
+            for (request, at, text) in find!(
+                (request: Id, at: Inline<NsTAIInterval>, text: TextHandle),
+                pattern!(facts, [
+                    {
+                        ?request @
+                        metadata::tag: discord::kind_say_request,
+                        discord::say_place: room,
+                        discord::says: _?words,
+                        metadata::created_at: ?at,
+                    },
+                    { _?words @ crate::schemas::blockdag::content_fact::payload: ?text },
+                ])
+            ) {
+                keep(request, at, text);
+            }
+        }
     }
     let mut pending = Vec::new();
     for (request, (requested_at, text)) in requests {
+        // It plays here only if here is its one place. A merge can give a
+        // request a second channel, a second room, or one of each; it is
+        // then withheld from every place it names, and named.
+        let mut channels: Vec<Id> = Vec::new();
+        for channel in find!(
+            channel: Id,
+            pattern!(facts, [{ request @ discord::channel: ?channel }])
+        ) {
+            if !channels.contains(&channel) {
+                channels.push(channel);
+            }
+        }
+        let mut rooms: Vec<TextHandle> = Vec::new();
+        for room in find!(
+            room: TextHandle,
+            pattern!(facts, [{ request @ discord::say_place: ?room }])
+        ) {
+            if !rooms.contains(&room) {
+                rooms.push(room);
+            }
+        }
+        if channels.len() + rooms.len() != 1 {
+            eprintln!(
+                "[discord] say request {request:X} names {} voice channels and {} rooms; \
+                 withheld from all of them",
+                channels.len(),
+                rooms.len()
+            );
+            continue;
+        }
         let settled = [discord::kind_say_played, discord::kind_say_failed]
             .into_iter()
             .any(|settles| {
@@ -2644,9 +2762,15 @@ mod tests {
             cfg_scale: Some(1.0),
             ..Default::default()
         };
+        let channel = |channel: &str| SayPlace::Channel {
+            guild: None,
+            channel: channel.to_owned(),
+        };
         let (fragment, request) = say_request_fragment(
-            Some("300"),
-            "201",
+            &SayPlace::Channel {
+                guild: Some("300".to_owned()),
+                channel: "201".to_owned(),
+            },
             "Hello there.",
             &options,
             Some("ada"),
@@ -2682,29 +2806,127 @@ mod tests {
         ])));
         let mut reader = fragment.clone();
         let reader = reader.blobs_mut().snapshot().unwrap();
-        let pending = unsettled_say_requests(facts, &reader, "201").unwrap();
+        let pending = unsettled_say_requests(facts, &reader, &channel("201")).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].text, "Hello there.");
         assert_eq!(pending[0].options, options);
-        assert!(unsettled_say_requests(facts, &reader, "202")
+        assert!(unsettled_say_requests(facts, &reader, &channel("202"))
             .unwrap()
             .is_empty());
 
         // An abort settles it as failed; a completed track as played.
         let mut settled = fragment.clone();
         settled += say_outcome_fragment(request, SayOutcome::Failed("aborted"), at);
-        assert!(unsettled_say_requests(settled.facts(), &reader, "201")
-            .unwrap()
-            .is_empty());
+        assert!(
+            unsettled_say_requests(settled.facts(), &reader, &channel("201"))
+                .unwrap()
+                .is_empty()
+        );
         let mut played = fragment.clone();
         played += say_outcome_fragment(request, SayOutcome::Played, at);
-        assert!(unsettled_say_requests(played.facts(), &reader, "201")
-            .unwrap()
-            .is_empty());
+        assert!(
+            unsettled_say_requests(played.facts(), &reader, &channel("201"))
+                .unwrap()
+                .is_empty()
+        );
         // Started alone settles nothing.
         let mut started = fragment.clone();
         started += say_outcome_fragment(request, SayOutcome::Started, at);
-        let pending = unsettled_say_requests(started.facts(), &reader, "201").unwrap();
+        let pending = unsettled_say_requests(started.facts(), &reader, &channel("201")).unwrap();
         assert_eq!(pending[0].started_at, Some(at));
+    }
+
+    /// A say request is for exactly one place. One for a room carries no
+    /// channel, a room that is not a plain name is refused, and a request that
+    /// names both (only a merge of two writers can make one) is withheld from
+    /// both places' speakers.
+    #[test]
+    fn a_say_request_is_for_exactly_one_place() {
+        let at = moment(Epoch::from_unix_seconds(1_800_000_000.0));
+        let options = crate::voice::options::SpeechOptions::default();
+        let room = SayPlace::Room("living-room".to_owned());
+        let channel = SayPlace::Channel {
+            guild: None,
+            channel: "201".to_owned(),
+        };
+        assert!(say_request_fragment(
+            &SayPlace::Room("the living room".to_owned()),
+            "Hello.",
+            &options,
+            None,
+            at
+        )
+        .is_err());
+
+        let (in_room, request) = say_request_fragment(&room, "Hello.", &options, None, at).unwrap();
+        assert!(!exists!(
+            pattern!(in_room.facts(), [{ request @ discord::channel: _?channel }])
+        ));
+        let mut reader = in_room.clone();
+        let reader = reader.blobs_mut().snapshot().unwrap();
+        let pending = unsettled_say_requests(in_room.facts(), &reader, &room).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(unsettled_say_requests(in_room.facts(), &reader, &channel)
+            .unwrap()
+            .is_empty());
+
+        // A repeated identical place is still one place.
+        let mut repeated = in_room.clone();
+        repeated += entity! { ExclusiveId::force_ref(&request) @
+            discord::say_place: "living-room",
+        };
+        let mut reader = repeated.clone();
+        let reader = reader.blobs_mut().snapshot().unwrap();
+        assert_eq!(
+            unsettled_say_requests(repeated.facts(), &reader, &room)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Another writer adds a second room: withheld from both rooms.
+        let studio = SayPlace::Room("studio".to_owned());
+        let mut two_rooms = in_room.clone();
+        two_rooms += entity! { ExclusiveId::force_ref(&request) @
+            discord::say_place: "studio",
+        };
+        let mut reader = two_rooms.clone();
+        let reader = reader.blobs_mut().snapshot().unwrap();
+        for place in [&room, &studio] {
+            assert!(unsettled_say_requests(two_rooms.facts(), &reader, place)
+                .unwrap()
+                .is_empty());
+        }
+
+        // Two voice channels on one request: withheld from both.
+        let (in_channel, said) =
+            say_request_fragment(&channel, "Hello.", &options, None, at).unwrap();
+        let mut two_channels = in_channel.clone();
+        two_channels += channel_fragment("202").unwrap();
+        let other = channel_fragment("202").unwrap().root().unwrap();
+        two_channels += entity! { ExclusiveId::force_ref(&said) @ discord::channel: other };
+        let mut reader = two_channels.clone();
+        let reader = reader.blobs_mut().snapshot().unwrap();
+        for place in [&channel, &SayPlace::channel("202")] {
+            assert!(unsettled_say_requests(two_channels.facts(), &reader, place)
+                .unwrap()
+                .is_empty());
+        }
+
+        // Another writer adds the channel to the same request.
+        let mut merged = in_room.clone();
+        merged += channel_fragment("201").unwrap();
+        let channel_anchor = channel_fragment("201").unwrap().root().unwrap();
+        merged += entity! { ExclusiveId::force_ref(&request) @
+            discord::channel: channel_anchor,
+        };
+        let mut reader = merged.clone();
+        let reader = reader.blobs_mut().snapshot().unwrap();
+        assert!(unsettled_say_requests(merged.facts(), &reader, &room)
+            .unwrap()
+            .is_empty());
+        assert!(unsettled_say_requests(merged.facts(), &reader, &channel)
+            .unwrap()
+            .is_empty());
     }
 }

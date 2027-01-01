@@ -297,6 +297,7 @@ pub fn prepare(
                     speaker_started,
                 ),
                 sources,
+                speech: None,
                 activity: None,
                 media_health: None,
             })
@@ -1149,7 +1150,9 @@ mod tests {
                     ..LiveOptions::default()
                 },
             )
-            .expect("host_models_collection must satisfy voice/hearing and pass workspace validation");
+            .expect(
+                "host_models_collection must satisfy voice/hearing and pass workspace validation",
+            );
             assert!(prepared_voice.voice.is_some());
         }
 
@@ -1269,7 +1272,10 @@ mod tests {
             Some(&health),
             true,
         );
-        assert!(fatal.is_none(), "text intake must stay online on voice fault");
+        assert!(
+            fatal.is_none(),
+            "text intake must stay online on voice fault"
+        );
         let snap = health.snapshot();
         assert!(
             matches!(&snap.speech, MediaWorkerState::Failed { error } if error.contains("CUDA_ERROR_OUT_OF_MEMORY")),
@@ -1282,11 +1288,8 @@ mod tests {
 
         // Without text intake, voice fault ends the session fatally.
         let health2 = MediaHealth::new();
-        let fatal2 = handle_voice_task_exit(
-            Ok(Err(anyhow!("voice failed"))),
-            Some(&health2),
-            false,
-        );
+        let fatal2 =
+            handle_voice_task_exit(Ok(Err(anyhow!("voice failed"))), Some(&health2), false);
         assert!(fatal2.is_some());
         assert!(health2.snapshot().speech.is_failed());
     }

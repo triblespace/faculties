@@ -612,8 +612,10 @@ impl Transport for Live {
 
     fn say(&mut self, guild: Option<&str>, channel: &str, text: &str) -> Result<Id> {
         crate::discord::Discord::with_storage(self.storage.clone()).request_speech(
-            guild,
-            channel,
+            &crate::discord::SayPlace::Channel {
+                guild: guild.map(str::to_owned),
+                channel: channel.to_owned(),
+            },
             text,
             &crate::voice::options::SpeechOptions::default(),
             None,

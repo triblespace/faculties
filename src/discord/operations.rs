@@ -1072,20 +1072,18 @@ impl Discord {
             format!("discord: bot account is user {user_id}"),
         )
     }
-    /// Publish a request that `discord live` speak `text` in the voice
-    /// channel `channel` ([`discord_model::say_request_fragment`]), asked
-    /// now by `persona`, and return the request's id.
+    /// Publish a request that `text` be spoken at `place`, a Discord voice
+    /// channel or a room ([`discord_model::say_request_fragment`]), asked now
+    /// by `persona`, and return the request's id.
     pub fn request_speech(
         &self,
-        guild: Option<&str>,
-        channel: &str,
+        place: &discord_model::SayPlace,
         text: &str,
         options: &crate::voice::options::SpeechOptions,
         persona: Option<&str>,
     ) -> Result<Id> {
         let (fragment, request) = discord_model::say_request_fragment(
-            guild,
-            channel,
+            place,
             text,
             options,
             persona,
@@ -1093,15 +1091,18 @@ impl Discord {
         )?;
         self.storage().publish(
             fragment,
-            format!("discord: say request {request:X} in voice channel {channel}"),
+            format!("discord: say request {request:X} in {place}"),
         )?;
         Ok(request)
     }
-    /// The say requests for the voice channel `channel` no outcome has
-    /// settled, oldest first ([`discord_model::unsettled_say_requests`]).
-    pub fn unsettled_speech(&self, channel: &str) -> Result<Vec<discord_model::PendingSay>> {
+    /// The say requests for `place` no outcome has settled, oldest first
+    /// ([`discord_model::unsettled_say_requests`]).
+    pub fn unsettled_speech(
+        &self,
+        place: &discord_model::SayPlace,
+    ) -> Result<Vec<discord_model::PendingSay>> {
         self.storage().with_session(|session| {
-            discord_model::unsettled_say_requests(&session.facts, &session.reader, channel)
+            discord_model::unsettled_say_requests(&session.facts, &session.reader, place)
         })
     }
     /// Record what became of a say request, now.
@@ -6186,7 +6187,10 @@ mod tests {
             })
             .unwrap(),
         );
-        assert!(operations.unsettled_speech(channel).unwrap().is_empty());
+        assert!(operations
+            .unsettled_speech(&discord_model::SayPlace::channel(channel))
+            .unwrap()
+            .is_empty());
     }
 
     /// Sol's 27 November property, for a newer binding that has arrived
@@ -6441,8 +6445,7 @@ mod tests {
         discord.record_bot_account("100000000000000798").unwrap();
         let request = discord
             .request_speech(
-                None,
-                channel,
+                &discord_model::SayPlace::channel(channel),
                 "Hello.",
                 &crate::voice::options::SpeechOptions::default(),
                 Some("ada"),
@@ -6516,7 +6519,9 @@ mod tests {
         );
 
         // (d) Absence would replay a request that may have been spoken.
-        let error = discord.unsettled_speech(channel).unwrap_err();
+        let error = discord
+            .unsettled_speech(&discord_model::SayPlace::channel(channel))
+            .unwrap_err();
         let incomplete = error.downcast_ref::<IncompleteAttachedRead>().unwrap();
         assert_eq!(incomplete.unread.members().collect::<Vec<_>>(), vec![away]);
     }
@@ -7220,7 +7225,9 @@ mod tests {
                 .is_none(),
             "a fault is not a gap: {error:#}"
         );
-        assert!(discord.unsettled_speech(channel).is_err());
+        assert!(discord
+            .unsettled_speech(&discord_model::SayPlace::channel(channel))
+            .is_err());
     }
 
     #[test]
@@ -7356,10 +7363,9 @@ mod tests {
                 let root = discord.open_collection(writer, runtime)?;
                 // Attach deferred Archive BM25 mapping onto the exact same root
                 // (unified D_private shape).
-                let _ = writer.store().attach(
-                    root,
-                    crate::archive_bm25::ArchiveTextBm25Mapping,
-                )?;
+                let _ = writer
+                    .store()
+                    .attach(root, crate::archive_bm25::ArchiveTextBm25Mapping)?;
                 writer.commit(root, entity! { &marker @ metadata::name: "fresh commit" })?;
                 writer.store().flush()?;
                 Ok(root)
@@ -7381,7 +7387,8 @@ mod tests {
                     &writer.store().snapshot()?,
                     root,
                 )?;
-                let has_marker = exists!(pattern!(&facts, [{ marker.id @ metadata::name: _?name }]));
+                let has_marker =
+                    exists!(pattern!(&facts, [{ marker.id @ metadata::name: _?name }]));
                 Ok(has_marker)
             })
             .unwrap();
@@ -7417,11 +7424,10 @@ mod tests {
         )
         .unwrap();
         let keyed_handle = signer.public_key().get_handle();
-        let host = crate::storage::NodeKey::Keyed(
-            crate::storage::KeyedNode::new(signer, None).unwrap(),
-        )
-        .id()
-        .host();
+        let host =
+            crate::storage::NodeKey::Keyed(crate::storage::KeyedNode::new(signer, None).unwrap())
+                .id()
+                .host();
         let opened =
             triblespace::core::repo::pile::Pile::open_as_keyed(&pile_path, keyed_handle).unwrap();
         let shared_pile = crate::storage::SharedPile::new(opened);
@@ -7466,21 +7472,22 @@ mod tests {
         let owner_requests = Arc::clone(&requests);
         let expected_hash = readable_handle.raw;
         let owner_bytes = readable_bytes.clone();
-        let owner = OwnerAcquisition::serve_at(&pile_path, &socket, move |hash: [u8; 32]| -> Answer {
-            owner_requests.fetch_add(1, Ordering::SeqCst);
-            let answer = if hash == expected_hash {
-                let mut pile = owner_pile.clone();
-                pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(owner_bytes.clone()))
-                    .unwrap();
-                OwnerAnswer::Readable
-            } else {
-                OwnerAnswer::NoProvider {
-                    contacted: vec![[0x77; 32]],
-                }
-            };
-            Box::pin(async move { answer })
-        })
-        .unwrap();
+        let owner =
+            OwnerAcquisition::serve_at(&pile_path, &socket, move |hash: [u8; 32]| -> Answer {
+                owner_requests.fetch_add(1, Ordering::SeqCst);
+                let answer = if hash == expected_hash {
+                    let mut pile = owner_pile.clone();
+                    pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(owner_bytes.clone()))
+                        .unwrap();
+                    OwnerAnswer::Readable
+                } else {
+                    OwnerAnswer::NoProvider {
+                        contacted: vec![[0x77; 32]],
+                    }
+                };
+                Box::pin(async move { answer })
+            })
+            .unwrap();
 
         // Read-only strict session (take_up = false) must fail closed without acquiring.
         let stored_err = discord
@@ -7498,7 +7505,9 @@ mod tests {
         let found = discord
             .with_session(|session| {
                 assert!(session.unread.is_empty());
-                Ok(exists!(pattern!(&session.facts, [{ marker_readable.id @ metadata::name: _?name }])))
+                Ok(exists!(
+                    pattern!(&session.facts, [{ marker_readable.id @ metadata::name: _?name }])
+                ))
             })
             .expect("strict session must acquire and index remote foundation via owner socket");
         assert!(found);
@@ -7538,7 +7547,9 @@ mod tests {
             "{absent_err:#}"
         );
         assert!(
-            absent_err.to_string().contains(&hex::encode(absent_handle.raw))
+            absent_err
+                .to_string()
+                .contains(&hex::encode(absent_handle.raw))
                 || format!("{absent_err:#}").contains(&hex::encode(absent_handle.raw)),
             "{absent_err:#}"
         );
@@ -7683,7 +7694,9 @@ mod tests {
                 )]
             );
             for limit in [3, 0] {
-                let full = discord.search(Some("5001"), "abcd", literal, limit).unwrap();
+                let full = discord
+                    .search(Some("5001"), "abcd", literal, limit)
+                    .unwrap();
                 assert_eq!(full.value.len(), 3);
                 assert!(
                     full.notes.is_empty(),

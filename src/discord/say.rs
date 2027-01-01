@@ -31,7 +31,7 @@
 //! she said, so both sides would name the same words.
 
 use super::Discord;
-use crate::discord::{say_turn, PendingSay, SayOutcome};
+use crate::discord::{say_turn, PendingSay, SayOutcome, SayPlace};
 use crate::storage::FacultySnapshot;
 use anyhow::Result;
 use std::num::NonZeroU64;
@@ -39,12 +39,13 @@ use triblespace::core::repo::{StoreChanges, StoreSnapshot};
 use triblespace::prelude::inlineencodings::NsTAIInterval;
 use triblespace::prelude::*;
 
-/// The say requests of one voice channel, as one speaker plays them.
-/// A clone shares the store and starts from the same last look.
+/// The say requests of one place (a voice channel, or a room), as the one
+/// speaker there plays them. A clone shares the store and starts from the same
+/// last look.
 #[derive(Clone)]
 pub struct SayQueue {
     discord: Discord,
-    channel: String,
+    place: SayPlace,
     /// When the speaker started: what was begun or asked for before it is
     /// judged by [`say_turn`].
     started: Inline<NsTAIInterval>,
@@ -53,10 +54,23 @@ pub struct SayQueue {
 }
 
 impl SayQueue {
+    /// The requests of the voice channel `channel`.
     pub fn new(discord: Discord, channel: NonZeroU64, started: Inline<NsTAIInterval>) -> Self {
+        Self::at(
+            discord,
+            SayPlace::Channel {
+                guild: None,
+                channel: channel.to_string(),
+            },
+            started,
+        )
+    }
+
+    /// The requests of `place`, for the speaker there.
+    pub fn at(discord: Discord, place: SayPlace, started: Inline<NsTAIInterval>) -> Self {
         Self {
             discord,
-            channel: channel.to_string(),
+            place,
             started,
             seen: None,
         }
@@ -76,7 +90,7 @@ impl SayQueue {
                 return Ok(None);
             }
         }
-        let pending = self.discord.unsettled_speech(&self.channel)?;
+        let pending = self.discord.unsettled_speech(&self.place)?;
         // Taken before the read: whatever arrives during or after it is a
         // change from here.
         self.seen = Some(sampled);
@@ -149,15 +163,20 @@ mod tests {
         }
 
         fn say(&self, channel: &str, text: &str) -> Id {
+            self.say_at(&channel_place(channel), text)
+        }
+
+        fn say_at(&self, place: &SayPlace, text: &str) -> Id {
             self.asker()
-                .request_speech(
-                    Some("200000000000000300"),
-                    channel,
-                    text,
-                    &SpeechOptions::default(),
-                    Some("ada"),
-                )
+                .request_speech(place, text, &SpeechOptions::default(), Some("ada"))
                 .unwrap()
+        }
+    }
+
+    fn channel_place(channel: &str) -> SayPlace {
+        SayPlace::Channel {
+            guild: Some("200000000000000300".to_owned()),
+            channel: channel.to_owned(),
         }
     }
 
@@ -201,7 +220,11 @@ mod tests {
         // A restart replays nothing that was settled.
         let mut restarted = scratch.speaker(HERE, now());
         assert_eq!(restarted.next().unwrap(), None);
-        assert!(scratch.asker().unsettled_speech(HERE).unwrap().is_empty());
+        assert!(scratch
+            .asker()
+            .unsettled_speech(&channel_place(HERE))
+            .unwrap()
+            .is_empty());
 
         // The other channel's request was never this speaker's.
         let mut elsewhere = scratch.speaker(ELSEWHERE, started);
@@ -210,6 +233,53 @@ mod tests {
             (next.request, next.text.as_str()),
             (other, "Somewhere else.")
         );
+    }
+
+    /// A room is a place of its own: the same words asked for a voice channel
+    /// and a room at once are two requests, each played by its own speaker
+    /// only, and settling one leaves the other to play. Another room's
+    /// requests are never this room's.
+    #[test]
+    fn a_room_and_a_channel_each_play_only_their_own_requests() {
+        let scratch = Scratch::new();
+        let started = now();
+        let room = SayPlace::Room("living-room".to_owned());
+        let in_channel = scratch.say(HERE, "Good morning.");
+        let in_room = scratch.say_at(&room, "Good morning.");
+        let in_kitchen = scratch.say_at(&SayPlace::Room("kitchen".to_owned()), "Tea?");
+        assert_ne!(in_channel, in_room, "the place is part of the request");
+
+        let discord = || {
+            Discord::with_storage(crate::storage::Storage::shared(
+                scratch.pile.clone(),
+                Some(scratch.key.clone()),
+            ))
+        };
+        let mut channel_speaker = scratch.speaker(HERE, started);
+        let mut room_speaker = SayQueue::at(discord(), room.clone(), started);
+        let next = channel_speaker
+            .next()
+            .unwrap()
+            .expect("the channel's plays");
+        assert_eq!(next.request, in_channel);
+        channel_speaker
+            .record(in_channel, SayOutcome::Played)
+            .unwrap();
+        assert_eq!(channel_speaker.next().unwrap(), None, "never the room's");
+
+        let next = room_speaker
+            .next()
+            .unwrap()
+            .expect("the room's still plays");
+        assert_eq!(
+            (next.request, next.text.as_str()),
+            (in_room, "Good morning.")
+        );
+        room_speaker.record(in_room, SayOutcome::Played).unwrap();
+        assert_eq!(room_speaker.next().unwrap(), None, "never the kitchen's");
+
+        let mut kitchen = SayQueue::at(discord(), SayPlace::Room("kitchen".to_owned()), started);
+        assert_eq!(kitchen.next().unwrap().unwrap().request, in_kitchen);
     }
 
     /// A request a speaker began (and lost the voice connection on) is
@@ -229,7 +299,11 @@ mod tests {
         // The process dies here. Its successor starts after the start.
         let mut successor = scratch.speaker(HERE, after(0.001));
         assert_eq!(successor.next().unwrap(), None);
-        assert!(scratch.asker().unsettled_speech(HERE).unwrap().is_empty());
+        assert!(scratch
+            .asker()
+            .unsettled_speech(&SayPlace::channel(HERE))
+            .unwrap()
+            .is_empty());
         let reasons = failures(&scratch, request);
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("previous speaker began"), "{reasons:?}");
