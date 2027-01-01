@@ -33,7 +33,7 @@
 //! panel.render(ctx, files_ws);
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use hifitime::Epoch;
@@ -145,6 +145,8 @@ struct LiveKey {
 struct FilesLive {
     key: LiveKey,
     rows: Vec<ImportRow>,
+    /// Just the page painted for each visible, expanded folder in this revision.
+    visible: HashMap<egui::Id, FolderPage>,
     /// Readable import rows in the whole history.
     total: usize,
     /// Rows left out because their source path's text is not here.
@@ -330,6 +332,7 @@ impl FilesLive {
                 page,
             },
             rows,
+            visible: HashMap::new(),
             total,
             unreadable_paths,
             unreadable_tags: unreadable_tags.len(),
@@ -427,7 +430,7 @@ pub struct FilesViewer {
     page: usize,
     file_error: Option<String>,
     /// Only UI state. Absence means closed. The host resets this viewer on selection.
-    folders: std::collections::HashMap<egui::Id, usize>,
+    folders: HashMap<egui::Id, usize>,
 }
 
 impl FilesViewer {
@@ -469,7 +472,7 @@ impl FilesViewer {
                 if self.live.as_ref().map(|live| &live.key) != Some(&key) {
                     self.live = Some(FilesLive::refresh(dataset, &key.filter, key.page));
                 }
-                let Some(live) = self.live.as_ref() else {
+                let Some(live) = self.live.as_mut() else {
                     return;
                 };
                 self.page = live.key.page;
@@ -521,6 +524,9 @@ impl FilesViewer {
                     });
                 }
 
+                // Move pages back as they are drawn. Collapsing a parent drops
+                // the cached pages below it without walking the subtree.
+                let mut previous = std::mem::take(&mut live.visible);
                 for import in &live.rows {
                     g.full(|ctx| {
                         let key = import.occurrence();
@@ -529,6 +535,8 @@ impl FilesViewer {
                             render_import_card(ui, import, now, &mut FolderBrowser {
                                 dataset,
                                 pages: &mut self.folders,
+                                previous: &mut previous,
+                                visible: &mut live.visible,
                                 requested: &mut requested,
                             });
                         });
@@ -802,8 +810,29 @@ const MAX_DEPTH: usize = 32;
 
 struct FolderBrowser<'a, 'view> {
     dataset: DatasetView<'view>,
-    pages: &'a mut std::collections::HashMap<egui::Id, usize>,
+    pages: &'a mut HashMap<egui::Id, usize>,
+    previous: &'a mut HashMap<egui::Id, FolderPage>,
+    visible: &'a mut HashMap<egui::Id, FolderPage>,
     requested: &'a mut Option<Id>,
+}
+
+struct FolderPage {
+    number: usize,
+    more: bool,
+    entries: Vec<FolderEntry>,
+}
+
+struct FolderEntry {
+    key: egui::Id,
+    id: Id,
+    label: String,
+    kind: EntryKind,
+}
+
+enum EntryKind {
+    Directory,
+    File,
+    Unavailable(&'static str),
 }
 
 fn is_directory(dataset: DatasetView<'_>, id: Id) -> bool {
@@ -859,7 +888,67 @@ impl FolderBrowser<'_, '_> {
         let Some(page) = self.pages.get_mut(&key) else {
             return;
         };
-        let dataset = self.dataset;
+        let shown = self
+            .previous
+            .remove(&key)
+            .filter(|shown| shown.number == *page)
+            .unwrap_or_else(|| FolderPage::read(self.dataset, key, id, *page));
+        *page = shown.number;
+        let page = shown.number;
+        let more = shown.more;
+        if page > 0 || more {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(page > 0, egui::Button::new("Previous"))
+                    .clicked()
+                {
+                    self.pages.insert(key, page - 1);
+                }
+                ui.label(format!("Page {}", page + 1));
+                if ui.add_enabled(more, egui::Button::new("Next")).clicked() {
+                    self.pages.insert(key, page + 1);
+                }
+            });
+        }
+        if shown.entries.is_empty() {
+            ui.weak(if self.dataset.notes.is_empty() {
+                "Empty folder"
+            } else {
+                "No children available in this partial view"
+            });
+        }
+        ancestors.push(id);
+        for entry in &shown.entries {
+            let FolderEntry {
+                key,
+                id,
+                label,
+                kind,
+            } = entry;
+            if matches!(kind, EntryKind::Directory) {
+                self.folder(ui, *key, *id, label, ancestors);
+                continue;
+            }
+            ui.push_id(*key, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(indent(ui, ancestors.len()));
+                    if let EntryKind::Unavailable(reason) = kind {
+                        ui.weak(*reason);
+                    } else if open_button(ui) {
+                        *self.requested = Some(*id);
+                    }
+                    ui.add(egui::Label::new(label.as_str()).truncate())
+                        .on_hover_text(format!("{label}\n{id:x}"));
+                });
+            });
+        }
+        ancestors.pop();
+        self.visible.insert(key, shown);
+    }
+}
+
+impl FolderPage {
+    fn read(dataset: DatasetView<'_>, key: egui::Id, id: Id, page: usize) -> Self {
         #[cfg(test)]
         FOLDER_READS.with(|count| count.set(count.get() + 1));
 
@@ -886,8 +975,7 @@ impl FolderBrowser<'_, '_> {
         edges.extend(unnamed.into_iter().map(|child| (child, None)));
         edges.sort_unstable();
         edges.dedup();
-        *page = (*page).min(edges.len().saturating_sub(1) / FOLDER_PAGE);
-        let page = *page;
+        let page = page.min(edges.len().saturating_sub(1) / FOLDER_PAGE);
         let more = edges.len() > (page + 1) * FOLDER_PAGE;
         let mut entries = Vec::new();
         for (child, handle) in edges.into_iter().skip(page * FOLDER_PAGE).take(FOLDER_PAGE) {
@@ -898,73 +986,43 @@ impl FolderBrowser<'_, '_> {
             entries.push((!is_directory(dataset, child), name, child, handle));
         }
         entries.sort();
-        if page > 0 || more {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(page > 0, egui::Button::new("Previous"))
-                    .clicked()
-                {
-                    self.pages.insert(key, page - 1);
+        let entries = entries
+            .into_iter()
+            .map(|(leaf, name, child, handle)| {
+                let kind = if !leaf {
+                    EntryKind::Directory
+                } else {
+                    // Inspect handles only. OPEN cannot choose among several contents.
+                    let count = find!(
+                        content: ContentHandle,
+                        pattern!(dataset.facts, [{
+                            child @ metadata::tag: &KIND_FILE,
+                            file::content: ?content,
+                        }])
+                    )
+                    .take(2)
+                    .count();
+                    match count {
+                        0 => EntryKind::Unavailable("Missing file"),
+                        1 if name.is_some() => EntryKind::File,
+                        1 => EntryKind::Unavailable("Unavailable"),
+                        _ => EntryKind::Unavailable("Multiple contents"),
+                    }
+                };
+                let name = name.as_deref().unwrap_or("Missing name");
+                FolderEntry {
+                    key: key.with((child, handle.map(|h| h.raw))),
+                    id: child,
+                    label: format!("{name} · {:.8}", id_hex(child)),
+                    kind,
                 }
-                ui.label(format!("Page {}", page + 1));
-                if ui.add_enabled(more, egui::Button::new("Next")).clicked() {
-                    self.pages.insert(key, page + 1);
-                }
-            });
+            })
+            .collect();
+        Self {
+            number: page,
+            more,
+            entries,
         }
-        if entries.is_empty() {
-            ui.weak(if dataset.notes.is_empty() {
-                "Empty folder"
-            } else {
-                "No children available in this partial view"
-            });
-        }
-        ancestors.push(id);
-        for (leaf, name, child, handle) in entries {
-            let occurrence = key.with((child, handle.map(|h| h.raw)));
-            let short = &id_hex(child)[..8];
-            let label = format!("{} · {short}", name.as_deref().unwrap_or("Missing name"));
-            if leaf {
-                ui.push_id(occurrence, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(indent(ui, ancestors.len()));
-                        self.file(ui, child, &label, name.is_some());
-                    });
-                });
-            } else {
-                self.folder(ui, occurrence, child, &label, ancestors);
-            }
-        }
-        ancestors.pop();
-    }
-
-    fn file(&mut self, ui: &mut egui::Ui, id: Id, label: &str, named: bool) {
-        // Inspect handles only. Entity OPEN cannot choose among several contents.
-        let count = find!(
-            content: ContentHandle,
-            pattern!(self.dataset.facts, [{
-                id @ metadata::tag: &KIND_FILE,
-                file::content: ?content,
-            }])
-        )
-        .take(2)
-        .count();
-        match count {
-            0 => {
-                ui.weak("Missing file");
-            }
-            1 if named => {
-                if open_button(ui) {
-                    *self.requested = Some(id);
-                }
-            }
-            1 => {}
-            _ => {
-                ui.weak("Multiple contents");
-            }
-        }
-        ui.add(egui::Label::new(label).truncate())
-            .on_hover_text(format!("{label}\n{id:x}"));
     }
 }
 
@@ -1720,6 +1778,7 @@ mod history_tests {
         notebook: GORBIE::Notebook,
         stage: Rc<RefCell<Stage>>,
         time: f64,
+        width: f32,
     }
 
     impl Window {
@@ -1743,6 +1802,7 @@ mod history_tests {
                 notebook,
                 stage,
                 time: 0.0,
+                width: 1_200.0,
             }
         }
 
@@ -1753,7 +1813,7 @@ mod history_tests {
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         Pos2::ZERO,
-                        egui::vec2(1_200.0, 6_000.0),
+                        egui::vec2(self.width, 6_000.0),
                     )),
                     time: Some(self.time),
                     events,
@@ -1877,6 +1937,7 @@ mod history_tests {
         for id in [draft_id, final_id] {
             assert!(window.shows(&format!("invoice.txt · {:.8}", id_hex(id))));
         }
+        assert_eq!(FOLDER_READS.with(|n| n.get()), reads + 2);
         window.click_at("OPEN ↗", 1);
         window.click_at("OPEN ↗", 2);
         window.click_at("OPEN ↗", 3);
@@ -1890,6 +1951,7 @@ mod history_tests {
         );
         window.click(&spring);
         let rows = window.frame(vec![]);
+        assert_eq!(FOLDER_READS.with(|n| n.get()), reads + 3);
         assert_eq!(
             rows.iter()
                 .filter(|(s, _)| s.starts_with("invoice.txt"))
@@ -1905,6 +1967,31 @@ mod history_tests {
         window.stage.borrow_mut().generation += 1;
         window.frame(vec![]);
         assert!(!window.shows("March"));
+    }
+
+    #[test]
+    fn narrow_view_keeps_the_nested_open_button_in_reach() {
+        let mut history = History::new();
+        let file = document(&format!("{}.txt", "very-long-name-".repeat(12)), "one");
+        let leaf = file.root().unwrap();
+        let month = folder("May", file);
+        let label = format!("▶ May · {:.8}", id_hex(month.root().unwrap()));
+        let tree = folder("Rechnungen", month);
+        let mut window = Window::new(history.publish(saved(tree, BASE)), true);
+        window.width = 340.0;
+        window.click("▶ Saved folder");
+        window.click(&label);
+        let rows = window.until("very-long-name");
+        let buttons: Vec<_> = rows.iter().filter(|(s, _)| s == "OPEN ↗").collect();
+        assert_eq!(buttons.len(), 2);
+        for (_, rect) in buttons {
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= window.width,
+                "{rect:?}"
+            );
+        }
+        window.click_at("OPEN ↗", 1);
+        assert_eq!(window.stage.borrow().actions, [HostAction::Entity(leaf)]);
     }
 
     #[test]
@@ -2063,7 +2150,10 @@ mod history_tests {
         window.click("FILTER PATH, TAG OR ID");
         window.type_text("tax-2025");
         window.until("1 OF 66 IMPORTS MATCH");
-        assert!(!window.shows("NEWEST"), "the newest import is outside the match");
+        assert!(
+            !window.shows("NEWEST"),
+            "the newest import is outside the match"
+        );
         assert!(window.shows(LEDGER));
         assert!(window.shows("RE-IMPORT"));
         assert!(window.shows("tax-2025"));
@@ -2157,7 +2247,10 @@ mod history_tests {
         );
         let month = march.root().unwrap();
         let tree = folder("Rechnungen", march + folder("April", Fragment::empty()));
-        let earlier = folder("Rechnungen", folder("March", document("invoice.txt", "earlier")));
+        let earlier = folder(
+            "Rechnungen",
+            folder("March", document("invoice.txt", "earlier")),
+        );
         let folders = history.publish(saved(earlier, BASE - HOUR) + saved(tree, BASE));
         let root_key = page(&folders, "", 0).rows[0].occurrence();
         let name: Blob<UTF8String> = "March".to_blob();
