@@ -17,3 +17,5 @@ pub use operations::{
     process_pcm16k, Backend, ClipSummary, Hear, Heard, ModelConfig, Observation, Options, Outcome,
     DEFAULT_MODEL, DEFAULT_PROMPT, HEAR_RATE,
 };
+#[cfg(feature = "discord-hearing")]
+pub mod worker;

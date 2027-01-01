@@ -2251,7 +2251,54 @@ pub mod campplus_room {
         }
     }
 
-    impl<E: Borrow<mary::hear::Ears>, B: mary::models::campplus::Backend> RoomHearBackend
+    /// One completed room segment, with encoder frames only for overlap detection.
+    pub trait RoomTranscribe {
+        fn transcribe_room(
+            &self,
+            samples: &[f32],
+            prosody: bool,
+        ) -> Result<(String, Option<mary::hear::ProsodyFrames>)>;
+    }
+
+    impl<E: Borrow<mary::hear::Ears>> RoomTranscribe for E {
+        fn transcribe_room(
+            &self,
+            samples: &[f32],
+            prosody: bool,
+        ) -> Result<(String, Option<mary::hear::ProsodyFrames>)> {
+            if prosody {
+                let (text, frames) =
+                    super::voxtral_room::transcribe_with_prosody(self.borrow(), samples);
+                return Ok((text, Some(frames)));
+            }
+            let mut text = String::new();
+            let mut remaining = samples;
+            while !remaining.is_empty() {
+                let mut stream = self.borrow().listen(480);
+                let count = stream.room().min(remaining.len());
+                ensure!(count > 0, "empty Voxtral stream capacity");
+                text.push_str(&stream.push(&remaining[..count]));
+                text.push_str(&stream.finish());
+                remaining = &remaining[count..];
+            }
+            Ok((text.trim().to_owned(), None))
+        }
+    }
+
+    impl RoomTranscribe for crate::hear::worker::Worker {
+        fn transcribe_room(
+            &self,
+            samples: &[f32],
+            prosody: bool,
+        ) -> Result<(String, Option<mary::hear::ProsodyFrames>)> {
+            let mut stream = self.listen(prosody)?;
+            stream.push(samples)?;
+            let output = stream.finish()?;
+            Ok((output.text.trim().to_owned(), output.frames))
+        }
+    }
+
+    impl<E: RoomTranscribe, B: mary::models::campplus::Backend> RoomHearBackend
         for CampPlusRoomBackend<E, CampPlus<B>>
     {
         fn process_utterance(
@@ -2280,51 +2327,21 @@ pub mod campplus_room {
                     }
                 };
 
-            if let (Some(ears), Some(gate)) = (&self.ears, &self.overlap) {
-                let (text, pf) =
-                    super::voxtral_room::transcribe_with_prosody(ears.borrow(), pcm_16k);
-                if let Some(score) = super::voxtral_room::evaluate_overlap_gate(gate.as_ref(), &pf)?
-                {
-                    return Ok(RoomUtteranceAnalysis {
-                        text,
-                        speaker: RoomSpeakerLabel::Overlap { score },
-                        sub_turns: Vec::new(),
-                    });
-                }
-                if self.skip_empty_transcript_diarization && text.trim().is_empty() {
-                    return Ok(RoomUtteranceAnalysis {
-                        text,
-                        speaker: RoomSpeakerLabel::Unattributed {
-                            reason: "empty transcript".to_owned(),
-                        },
-                        sub_turns: Vec::new(),
-                    });
-                }
-                let (speaker, sub_turns) = assign_turns(
-                    &self.encoder,
-                    &mut self.engine,
-                    self.min_guest_enroll_dur_s,
-                    self.turn_split,
-                )?;
-                return Ok(RoomUtteranceAnalysis {
-                    text,
-                    speaker,
-                    sub_turns,
-                });
-            }
-
             let mut text = String::new();
             if let Some(ears) = &self.ears {
-                let mut remaining = pcm_16k;
-                while !remaining.is_empty() {
-                    let mut stream = ears.borrow().listen(480);
-                    let count = stream.room().min(remaining.len());
-                    ensure!(count > 0, "empty Voxtral stream capacity");
-                    text.push_str(&stream.push(&remaining[..count]));
-                    text.push_str(&stream.finish());
-                    remaining = &remaining[count..];
+                let (words, frames) = ears.transcribe_room(pcm_16k, self.overlap.is_some())?;
+                text = words;
+                if let (Some(gate), Some(pf)) = (&self.overlap, frames) {
+                    if let Some(score) =
+                        super::voxtral_room::evaluate_overlap_gate(gate.as_ref(), &pf)?
+                    {
+                        return Ok(RoomUtteranceAnalysis {
+                            text,
+                            speaker: RoomSpeakerLabel::Overlap { score },
+                            sub_turns: Vec::new(),
+                        });
+                    }
                 }
-                text = text.trim().to_owned();
                 if self.skip_empty_transcript_diarization && text.is_empty() {
                     return Ok(RoomUtteranceAnalysis {
                         text,

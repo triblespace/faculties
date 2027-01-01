@@ -51,6 +51,8 @@ pub struct RoomHearingHealth {
     pub last_error: Option<String>,
 }
 pub struct RoomHearingSession {
+    #[cfg(feature = "discord-hearing")]
+    pub(crate) ears: crate::hear::worker::SharedEars,
     pub storage: Storage,
     pub options: RoomHearingOptions,
     /// The capture sessions an organ delivers, for [`RoomMicSource::Organ`].
@@ -207,6 +209,8 @@ pub fn prepare_validated(
         storage,
         options,
         organ: None,
+        #[cfg(feature = "discord-hearing")]
+        ears: Default::default(),
     })
 }
 pub fn prepare(storage: Storage, options: RoomHearingOptions) -> Result<RoomHearingSession> {
@@ -602,19 +606,24 @@ pub fn run_until(
     }
     let vad = load!(SileroVad, &options.silero_vad);
     let encoder = load!(CampPlus, &options.campplus);
+    let overlap = match &options.overlap {
+        Some(source) => Some(load!(VoxtralOverlapDetector, source)),
+        None => None,
+    };
     let ears = if options.transcribe {
-        Some(mary::hear::Ears::load(
-            models.as_ref().unwrap(),
-            Default::default(),
-        )?)
+        Some(
+            session
+                .ears
+                .load(models.context("missing models snapshot")?)?,
+        )
     } else {
         None
     };
     let engine = CampPlusRoomDiarizerEngine::new(session.storage.clone());
     let mut backend = CampPlusRoomBackend::new(ears, encoder, engine)
         .with_min_guest_enroll_dur_s(options.min_guest_enroll_dur_s)?;
-    if let Some(source) = &options.overlap {
-        backend = backend.with_overlap_detector(load!(VoxtralOverlapDetector, source));
+    if let Some(detector) = overlap {
+        backend = backend.with_overlap_detector(detector);
     }
     let listener = RoomListener::with_segmenter(
         RoomHearConfig::default(),

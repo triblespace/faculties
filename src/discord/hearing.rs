@@ -86,6 +86,7 @@ const VOICE_MESSAGE_POLL: std::time::Duration = std::time::Duration::from_millis
 
 /// What hearing runs with.
 pub struct Config {
+    pub(crate) ears: crate::hear::worker::SharedEars,
     /// The pile whose model collection (`TRIBLESPACE_COLLECTION_MODELS`)
     /// holds Voxtral's `nvfp4` root and its tokenizer.
     pub pile: PathBuf,
@@ -158,7 +159,7 @@ pub fn start(
             let inbox = &intake;
             let load = move || -> Result<Box<dyn Transcribe>> {
                 let ear = match &storage {
-                    Some(storage) => voxtral::Voxtral::load_from_storage(storage)?,
+                    Some(storage) => voxtral::Voxtral::load_from_storage(storage, config.ears)?,
                     None => voxtral::Voxtral::load(&pile)?,
                 };
                 // Hearing is ready: exclusive voice periods are applied only
@@ -1356,13 +1357,12 @@ fn now_ms() -> u64 {
 mod voxtral {
     use super::{Transcribe, Transcription};
     use crate::discord::SpeakerAttribution;
+    use crate::hear::worker::{SharedEars, Stream, Worker, DELAY_MS};
     use crate::voice::LoadedSpeakerBank;
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use std::path::Path;
     use std::sync::Arc;
 
-    /// How far the text lags the audio, mary's default for the stream.
-    const DELAY_MS: usize = 480;
     /// Audio after a word before the stream has written it: the delay, plus
     /// up to one 80 ms audio token for the word's end to fall anywhere in
     /// its token and the 2.5 ms window lookahead, rounded up to 20 ms ticks
@@ -1436,7 +1436,7 @@ mod voxtral {
     }
 
     pub struct Voxtral {
-        ears: mary::hear::Ears,
+        ears: Worker,
         storage: crate::storage::Storage,
         last_bank_count: std::sync::Mutex<Option<usize>>,
     }
@@ -1446,36 +1446,26 @@ mod voxtral {
         /// collection, and compile the stream's kernels before the first
         /// utterance.
         pub fn load(pile: &Path) -> Result<Self> {
-            let models = crate::model_storage::models(pile)?;
-            // Every tensor is copied to the device; nothing stays aliased.
-            let ears = mary::hear::Ears::load(&models, Default::default())
-                .with_context(|| format!("load Voxtral from the models of {}", pile.display()))?;
             let storage = crate::storage::Storage::new(pile.to_path_buf(), None);
+            Ok(Self::new(storage, Worker::from_path(pile.to_owned())?))
+        }
+
+        pub fn load_from_storage(
+            storage: &crate::storage::Storage,
+            ears: SharedEars,
+        ) -> Result<Self> {
+            let models = crate::model_storage::models_from_storage(storage)?;
+            Ok(Self::new(storage.clone(), ears.load(models)?))
+        }
+
+        pub(super) fn new(storage: crate::storage::Storage, ears: Worker) -> Self {
             let last_bank_count = std::sync::Mutex::new(None);
             let _ = load_optional_speaker_bank(&storage, &last_bank_count);
-            Ok(Self {
+            Self {
                 ears,
                 storage,
                 last_bank_count,
-            })
-        }
-
-        pub fn load_from_storage(storage: &crate::storage::Storage) -> Result<Self> {
-            let models = crate::model_storage::models_from_storage(storage)?;
-            // Every tensor is copied to the device; nothing stays aliased.
-            let ears = mary::hear::Ears::load(&models, Default::default()).with_context(|| {
-                format!(
-                    "load Voxtral from the models of {}",
-                    storage.path().display()
-                )
-            })?;
-            let last_bank_count = std::sync::Mutex::new(None);
-            let _ = load_optional_speaker_bank(storage, &last_bank_count);
-            Ok(Self {
-                ears,
-                storage: storage.clone(),
-                last_bank_count,
-            })
+            }
         }
 
         /// Query the current enrolled `SpeakerBank` directly from `Storage`
@@ -1484,36 +1474,17 @@ mod voxtral {
         pub fn current_speaker_bank(&self) -> Option<Arc<LoadedSpeakerBank>> {
             load_optional_speaker_bank(&self.storage, &self.last_bank_count)
         }
-
-        /// Borrow the loaded resident [`mary::hear::Ears`] for encoder-only
-        /// `Vox_L16` voiceprint enrollment without a second GPU weight copy.
-        pub fn ears(&self) -> &mary::hear::Ears {
-            &self.ears
-        }
     }
 
-    struct Session<'a> {
-        ears: &'a mary::hear::Ears,
-        listening: Option<mary::hear::Listening<'a>>,
+    struct Session {
+        listening: Stream,
         speaker_bank: Option<Arc<LoadedSpeakerBank>>,
-        prosody_frames: Vec<f32>,
-        prosody_count: usize,
-        prosody_dim: usize,
         frame_rms: Vec<f32>,
         rms_accum_sq: f64,
         rms_accum_n: usize,
-        text: String,
     }
 
-    impl<'a> Session<'a> {
-        fn start_listening(&self) -> mary::hear::Listening<'a> {
-            if self.speaker_bank.is_some() {
-                self.ears.listen_with_prosody(DELAY_MS)
-            } else {
-                self.ears.listen(DELAY_MS)
-            }
-        }
-
+    impl Session {
         fn track_samples(&mut self, samples: &[f32]) {
             if self.speaker_bank.is_none() {
                 return;
@@ -1540,43 +1511,16 @@ mod voxtral {
             }
         }
 
-        fn append_prosody(&mut self, pf: mary::hear::ProsodyFrames) {
-            if pf.count == 0 || pf.dim == 0 {
-                return;
-            }
-            if self.prosody_dim == 0 {
-                self.prosody_dim = pf.dim;
-            }
-            if pf.dim == self.prosody_dim {
-                self.prosody_frames.extend_from_slice(&pf.frames);
-                self.prosody_count += pf.count;
-            }
-        }
-
-        fn finish_listening(&mut self, listening: mary::hear::Listening<'a>) {
-            if self.speaker_bank.is_some() {
-                let (tail, pf) = listening.finish_with_prosody();
-                self.text += &tail;
-                self.flush_partial_rms();
-                self.append_prosody(pf);
-            } else {
-                self.text += &listening.finish();
-            }
-        }
-
-        fn attribute_accumulated(&self) -> Option<SpeakerAttribution> {
-            let bank = self.speaker_bank.as_deref()?;
-            if self.prosody_count == 0 || self.prosody_dim == 0 {
-                return None;
-            }
-            let pf = mary::hear::ProsodyFrames {
-                frames: self.prosody_frames.clone(),
-                count: self.prosody_count,
-                dim: self.prosody_dim,
-            };
-            let active = active_mask_from_rms(&self.frame_rms, self.prosody_count);
+        fn attribute(
+            bank: Option<&LoadedSpeakerBank>,
+            frames: Option<&mary::hear::ProsodyFrames>,
+            rms: &[f32],
+        ) -> Option<SpeakerAttribution> {
+            let bank = bank?;
+            let pf = frames?;
+            let active = active_mask_from_rms(rms, pf.count);
             match bank.attribute_frames(
-                &pf,
+                pf,
                 Some(&active),
                 mary::models::voxtral::voiceprint::AttributionConfig::default(),
             ) {
@@ -1592,22 +1536,12 @@ mod voxtral {
     impl Transcribe for Voxtral {
         fn listen(&self) -> Result<Box<dyn Transcription + '_>> {
             let speaker_bank = self.current_speaker_bank();
-            let listening = if speaker_bank.is_some() {
-                self.ears.listen_with_prosody(DELAY_MS)
-            } else {
-                self.ears.listen(DELAY_MS)
-            };
             Ok(Box::new(Session {
-                ears: &self.ears,
-                listening: Some(listening),
+                listening: self.ears.listen(speaker_bank.is_some())?,
                 speaker_bank,
-                prosody_frames: Vec::new(),
-                prosody_count: 0,
-                prosody_dim: 0,
                 frame_rms: Vec::new(),
                 rms_accum_sq: 0.0,
                 rms_accum_n: 0,
-                text: String::new(),
             }))
         }
 
@@ -1616,58 +1550,40 @@ mod voxtral {
         }
     }
 
-    impl Transcription for Session<'_> {
-        fn push(&mut self, mut samples: &[f32]) -> Result<()> {
-            while !samples.is_empty() {
-                let listening = self.listening.as_mut().expect("active stream");
-                anyhow::ensure!(
-                    !listening.is_finished(),
-                    "Voxtral ended before the utterance's remaining audio"
-                );
-                if listening.is_full() {
-                    let full = self.listening.take().unwrap();
-                    self.finish_listening(full);
-                    self.listening = Some(self.start_listening());
-                    continue;
-                }
-                let room = listening.room();
-                let (now, later) = samples.split_at(samples.len().min(room));
-                self.text += &listening.push(now);
-                let drained = if self.speaker_bank.is_some() {
-                    Some(listening.drain_prosody_with_rms().0)
-                } else {
-                    None
-                };
-                self.track_samples(now);
-                if let Some(pf) = drained {
-                    self.append_prosody(pf);
-                }
-                samples = later;
-            }
+    impl Transcription for Session {
+        fn push(&mut self, samples: &[f32]) -> Result<()> {
+            self.listening.push(samples)?;
+            self.track_samples(samples);
             Ok(())
         }
 
-        fn finish(mut self: Box<Self>) -> Result<String> {
-            let listening = self.listening.take().expect("finish once");
-            self.finish_listening(listening);
-            Ok(self.text)
+        fn finish(self: Box<Self>) -> Result<String> {
+            Ok(self.listening.finish()?.text)
         }
 
         fn heard(&self) -> &str {
-            &self.text
+            &self.listening.output.text
         }
 
         fn speaker(&self) -> Option<SpeakerAttribution> {
-            self.attribute_accumulated()
+            Self::attribute(
+                self.speaker_bank.as_deref(),
+                self.listening.output.frames.as_ref(),
+                &self.frame_rms,
+            )
         }
 
         fn finish_with_speaker(
             mut self: Box<Self>,
         ) -> Result<(String, Option<SpeakerAttribution>)> {
-            let listening = self.listening.take().expect("finish once");
-            self.finish_listening(listening);
-            let speaker = self.attribute_accumulated();
-            Ok((self.text, speaker))
+            self.flush_partial_rms();
+            let output = self.listening.finish()?;
+            let speaker = Self::attribute(
+                self.speaker_bank.as_deref(),
+                output.frames.as_ref(),
+                &self.frame_rms,
+            );
+            Ok((output.text, speaker))
         }
     }
 }
@@ -3260,23 +3176,39 @@ mod tests {
         let vp_bytes = acc.finish().unwrap().to_le_bytes();
         let person = *genid();
         voice
-            .enroll_voiceprint(
-                person,
-                vp_bytes,
-                0.35,
-                crate::voice::VOICEPRINT_FORMAT_VP03,
-            )
+            .enroll_voiceprint(person, vp_bytes, 0.35, crate::voice::VOICEPRINT_FORMAT_VP03)
             .unwrap();
         let bank1 = voxtral::load_optional_speaker_bank(&storage, &last_count)
             .expect("live enrollment must appear without restart");
         assert_eq!(bank1.len(), 1);
         assert_eq!(*last_count.lock().unwrap(), Some(1));
 
-        // 3. Retire speaker live: immediately returns None without restart.
+        // Keep the Discord utterance open while the same worker serves a
+        // room segment. Only the call has an enrolled speaker bank.
+        use crate::hear::room::campplus_room::RoomTranscribe;
+        let worker = crate::hear::worker::tests::mock_worker();
+        let ear = voxtral::Voxtral::new(storage.clone(), worker.clone());
+        let mut call = ear.listen().unwrap();
+        call.push(&[1.; 1280]).unwrap();
+        let (words, frames) = worker.transcribe_room(&[2.; 1280], true).unwrap();
+        assert_eq!(words, "2/1280");
+        assert_eq!(frames.unwrap().frames, [2., 0., 0., 0.]);
+        assert_eq!(call.heard(), "1");
+        drop(worker);
+
+        // 3. Retirement applies to the next utterance, never mid-stream.
         let retired = voice.retire_voiceprint(person).unwrap();
         assert!(retired.is_some());
         assert!(voxtral::load_optional_speaker_bank(&storage, &last_count).is_none());
         assert_eq!(*last_count.lock().unwrap(), Some(0));
+        call.push(&[1.; 1280 * 8]).unwrap();
+        let (words, speaker) = call.finish_with_speaker().unwrap();
+        assert_eq!(words, "111111111/11520");
+        assert!(speaker.is_some());
+        assert_eq!(
+            ear.transcribe_with_speaker(&[3.; 1280]).unwrap(),
+            ("3/1280".into(), None)
+        );
     }
 
     #[test]

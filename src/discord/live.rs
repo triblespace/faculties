@@ -253,6 +253,7 @@ pub fn prepare(
             .as_ref()
             .ok_or_else(|| anyhow!("hearing needs a pile (--pile or PILE)"))?;
         Some(super::hearing::Config {
+            ears: Default::default(),
             pile: storage.path().to_path_buf(),
             storage: Some(storage.clone()),
             unstored: state.intake().join(intake::UNSTORED_SPEECH),
@@ -599,6 +600,38 @@ pub struct Live {
 }
 
 impl Live {
+    /// Whether both prepared listeners will use the same Voxtral worker.
+    pub fn shares_hearing_with(&self, room: &crate::hear::room::live::RoomHearingSession) -> bool {
+        #[cfg(feature = "discord-hearing")]
+        if let Some(hearing) = self.voice.as_ref().and_then(|v| v.hearing.as_ref()) {
+            return room.options.transcribe && room.ears.same_worker(&hearing.ears);
+        }
+        let _ = room;
+        false
+    }
+
+    /// Connect prepared listeners before either starts. Share only the model,
+    /// never a workspace, speaker bank, audio queue or transcript destination.
+    pub fn share_hearing(
+        &self,
+        room: &mut crate::hear::room::live::RoomHearingSession,
+    ) -> Result<()> {
+        #[cfg(feature = "discord-hearing")]
+        if let Some(hearing) = self.voice.as_ref().and_then(|v| v.hearing.as_ref()) {
+            if room.options.transcribe {
+                let models = hearing.storage.as_ref().and_then(|s| s.models_collection());
+                anyhow::ensure!(
+                    models.is_some() && models == room.storage.models_collection(),
+                    "room and Discord hearing must select the same Models collection"
+                );
+                room.ears = hearing.ears.clone();
+            }
+        }
+        #[cfg(not(feature = "discord-hearing"))]
+        let _ = room;
+        Ok(())
+    }
+
     /// Attach a shared [`VoiceActivity`] signal to observe presence, hearing,
     /// and speech playback inside the same process.
     pub fn with_voice_activity(mut self, activity: Arc<VoiceActivity>) -> Self {
