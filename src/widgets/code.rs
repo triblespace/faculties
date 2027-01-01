@@ -1460,7 +1460,7 @@ mod tests {
 
         let lib_rs = "pub mod provider;\npub mod caller;\n";
         let caller_rs = "use crate::provider::{Boxed, Carrier};\n\npub fn invoke(b: Boxed) -> u32 {\n    let x = b.take();\n    x.play()\n}\n";
-        let prov_r1 = "pub struct Alpha;\nimpl Alpha {\n    pub fn play(&self) -> u32 { 1 }\n}\npub struct Beta;\nimpl Beta {\n    pub fn play(&self) -> u32 { 2 }\n}\npub struct Boxed;\npub trait Carrier {\n    type Output;\n    fn take(&self) -> Self::Output;\n}\nimpl Carrier for Boxed {\n    type Output = Alpha;\n    fn take(&self) -> Self::Output { Alpha }\n}\n";
+        let prov_r1 = "pub struct Alpha;\nimpl Alpha {\n    pub fn play(&self) -> u32 { 1 }\n}\npub struct Beta;\nimpl Beta {\n    pub fn play(&self) -> u32 { 2 }\n}\npub struct Boxed;\npub trait Carrier {\n    type Output<K>;\n    fn take(&self) -> Self::Output<u8>;\n}\nimpl Carrier for Boxed {\n    type Output<K> = Alpha;\n    fn take(&self) -> Self::Output<u8> { Alpha }\n}\n";
         std::fs::write(repo.join("src/lib.rs"), lib_rs).unwrap();
         std::fs::write(repo.join("src/caller.rs"), caller_rs).unwrap();
         std::fs::write(repo.join("src/provider.rs"), prov_r1).unwrap();
@@ -1469,8 +1469,8 @@ mod tests {
         let r1 = run_git(&repo, &["rev-parse", "HEAD"]);
 
         let prov_r2 = prov_r1.replace(
-            "type Output = Alpha;\n    fn take(&self) -> Self::Output { Alpha }",
-            "type Output = Beta;\n    fn take(&self) -> Self::Output { Beta }",
+            "type Output<K> = Alpha;\n    fn take(&self) -> Self::Output<u8> { Alpha }",
+            "type Output<K> = Beta;\n    fn take(&self) -> Self::Output<u8> { Beta }",
         );
         std::fs::write(repo.join("src/provider.rs"), &prov_r2).unwrap();
         run_git(&repo, &["add", "."]);

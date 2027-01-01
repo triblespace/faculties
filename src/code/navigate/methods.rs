@@ -38,10 +38,10 @@ use syn::punctuated::Punctuated;
 use syn::token::Plus;
 use syn::visit::{self, Visit};
 use syn::{
-    Expr, ExprCall, ExprField, ExprIf, ExprLet, ExprMethodCall, ExprPath, ExprStruct, ExprTry,
-    Fields, FnArg, GenericArgument, GenericParam, Generics, ImplItem, ItemFn, ItemImpl, ItemMod,
-    ItemStruct, ItemTrait, ItemType, Local, Pat, PathArguments, ReturnType, Stmt, TraitBound,
-    TraitBoundModifier, Type, TypeParamBound, WherePredicate,
+    BinOp, Expr, ExprCall, ExprField, ExprIf, ExprLet, ExprMethodCall, ExprPath, ExprStruct,
+    ExprTry, Fields, FnArg, GenericArgument, GenericParam, Generics, ImplItem, ItemFn, ItemImpl,
+    ItemMod, ItemStruct, ItemTrait, ItemType, Lit, Local, Pat, PathArguments, ReturnType, Stmt,
+    TraitBound, TraitBoundModifier, Type, TypeParamBound, WherePredicate,
 };
 use triblespace::core::id::{Id, ufoid};
 use triblespace::core::reactive::analysis::{TerminationVerdict, analyze};
@@ -108,6 +108,19 @@ const ATTR_SYNTH_OK_FROM: Id = id_hex!("446CA72DDDDDE0EB089AD165ED325E09");
 const ATTR_AND_THEN_RECV: Id = id_hex!("A51CB63B778BB5B97AC0544728B740BF");
 const ATTR_AND_THEN_BODY: Id = id_hex!("D54AA3BFCF350D977018A4676C7AE858");
 const OWNED_MARKER_ID: Id = id_hex!("57652087756865DAC9928B9AF534926A");
+/// Ephemeral Avalanche attribute IDs for positive-evidence scalar/range/map
+/// `Expr::Index` resolution and `usize` binary arithmetic (`R19`–`R20`),
+/// minted with `trible genid` on 2027-01-01.
+const ATTR_IS_USIZE: Id = id_hex!("12CF5885A124F85486081960135F04F6");
+const ATTR_IS_RANGE: Id = id_hex!("760F1A34E852B0BB5EAD445F2C66861A");
+const ATTR_IS_STD_MAP_KEY: Id = id_hex!("E037EC46B38E0DCAEFA3187E6A89CEFA");
+const ATTR_SCALAR_INDEX_ELEM: Id = id_hex!("20E4121E46C5165DED36BDC4A12FF22A");
+const ATTR_SLICE_INDEX_TYPE: Id = id_hex!("54F69EDD96A26F3EBCE124605974F85B");
+const ATTR_MAP_INDEX_VAL: Id = id_hex!("30EB3F9F19FEF30CE9908162439ABDBA");
+const ATTR_INDEX_BASE: Id = id_hex!("71412510E2374F1F7F29D54E657C5691");
+const ATTR_INDEX_KEY: Id = id_hex!("3B28E40B9424AC5FDE352D2391DB0BE2");
+const ATTR_USIZE_BIN_A: Id = id_hex!("1610D714C483A2F88D69CB3C964BD4D2");
+const ATTR_USIZE_BIN_B: Id = id_hex!("21E949FB3D7674D45DB88A825441BB4E");
 
 /// Causal provenance of one positive `rust-nav-v2` derivation.
 ///
@@ -215,11 +228,21 @@ pub(crate) enum TypeRef {
         kind: &'static str,
         elem: Box<TypeRef>,
     },
+    Map {
+        kind: &'static str,
+        key: Option<Box<TypeRef>>,
+        val: Box<TypeRef>,
+    },
     Tuple {
         borrowed: bool,
         elems: Vec<Option<TypeRef>>,
     },
     Future(Box<TypeRef>),
+    Usize,
+    BorrowedUsize,
+    Range,
+    BorrowedRange,
+    StdStr,
 }
 
 impl TypeRef {
@@ -232,7 +255,15 @@ impl TypeRef {
 
     fn depth(&self) -> usize {
         match self {
-            TypeRef::Named(_) => 1,
+            TypeRef::Named(_)
+            | TypeRef::Usize
+            | TypeRef::BorrowedUsize
+            | TypeRef::Range
+            | TypeRef::BorrowedRange
+            | TypeRef::StdStr => 1,
+            TypeRef::Map { key, val, .. } => {
+                1 + key.as_deref().map_or(0, TypeRef::depth).max(val.depth())
+            }
             TypeRef::Option(inner)
             | TypeRef::BorrowedOption(inner)
             | TypeRef::Result(inner)
@@ -258,6 +289,17 @@ impl TypeRef {
             TypeRef::Result(inner) => format!("@Result<{}>", inner.canonical_key()),
             TypeRef::BorrowedResult(inner) => format!("@&Result<{}>", inner.canonical_key()),
             TypeRef::Collection { kind, elem } => format!("@{kind}[{}]", elem.canonical_key()),
+            TypeRef::Map { kind, key, val } => {
+                let k = key
+                    .as_deref()
+                    .map_or("_".to_owned(), TypeRef::canonical_key);
+                format!("@{kind}[{k},{}]", val.canonical_key())
+            }
+            TypeRef::Usize => "@usize".to_owned(),
+            TypeRef::BorrowedUsize => "@&usize".to_owned(),
+            TypeRef::Range => "@Range".to_owned(),
+            TypeRef::BorrowedRange => "@&Range".to_owned(),
+            TypeRef::StdStr => "@&str".to_owned(),
             TypeRef::Tuple { borrowed, elems } => {
                 let prefix = if *borrowed { "@&Tuple" } else { "@Tuple" };
                 let parts: Vec<String> = elems
@@ -294,6 +336,16 @@ impl TypeRef {
                 kind,
                 elem: Box::new(elem.demote_borrowed()?),
             }),
+            TypeRef::Map { kind, key, val } => Some(TypeRef::Map {
+                kind,
+                key: key
+                    .as_deref()
+                    .and_then(|k| k.demote_borrowed().map(Box::new)),
+                val: Box::new(val.demote_borrowed()?),
+            }),
+            TypeRef::Usize | TypeRef::BorrowedUsize => Some(TypeRef::BorrowedUsize),
+            TypeRef::Range | TypeRef::BorrowedRange => Some(TypeRef::BorrowedRange),
+            TypeRef::StdStr => Some(TypeRef::StdStr),
             TypeRef::Tuple { elems, .. } => {
                 let demoted: Vec<Option<TypeRef>> = elems
                     .iter()
@@ -975,8 +1027,8 @@ fn resolve_type(
             let raw = seg.ident.to_string();
 
             // First try resolving the path through `Resolver` in `(file, module)`.
-            let (target_opt, outer_deps) =
-                resolver.resolve_path_target_scoped(file, module, &tp.path, Role::Type);
+            let (target_opt, outer_deps, all_deps) =
+                resolver.resolve_path_target_with_all_deps(file, module, &tp.path, Role::Type);
             let mut prov = Prov::default();
             prov.deps.extend(outer_deps);
 
@@ -1028,16 +1080,73 @@ fn resolve_type(
                 }
                 return None;
             }
+            // Primitive `usize` and `str` / `String`, plus canonical std `Range*` types,
+            // strictly guarded against direct `use ... as <name>` shadowing via `outer_deps`
+            // (Astra cd185773 `use std::ops::Range as usize;` / Pisib 76610366).
+            let path_segs: Vec<String> = tp
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if matches!(seg.arguments, PathArguments::None) {
+                let is_canonical_usize = (path_segs.len() == 1
+                    && !leading
+                    && raw == "usize"
+                    && !is_shadowed_by_use_dep(
+                        &all_deps,
+                        "usize",
+                        &[
+                            "use:core::primitive::usize",
+                            "use:std::primitive::usize",
+                            "use:::core::primitive::usize",
+                            "use:::std::primitive::usize",
+                        ],
+                    ))
+                    || (path_segs.len() == 3
+                        && matches!(path_segs[0].as_str(), "core" | "std")
+                        && path_segs[1] == "primitive"
+                        && path_segs[2] == "usize");
+                if is_canonical_usize {
+                    return Some((TypeRef::Usize, prov));
+                }
+                let is_canonical_str = (path_segs.len() == 1
+                    && !leading
+                    && matches!(raw.as_str(), "str" | "String")
+                    && !is_shadowed_by_use_dep(
+                        &all_deps,
+                        &raw,
+                        &[
+                            "use:core::primitive::str",
+                            "use:std::primitive::str",
+                            "use:std::string::String",
+                            "use:alloc::string::String",
+                        ],
+                    ))
+                    || (path_segs.len() == 3
+                        && matches!(path_segs[0].as_str(), "std" | "alloc")
+                        && path_segs[1] == "string"
+                        && path_segs[2] == "String");
+                if is_canonical_str {
+                    return Some((TypeRef::StdStr, prov));
+                }
+            }
+            if is_canonical_std_range_path(&path_segs, leading, &all_deps) {
+                return Some((TypeRef::Range, prov));
+            }
             if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-                // Select the FIRST type argument strictly, THEN resolve it:
-                // `Result<(), E>` must inspect `()` -> None rather than skipping to `E`!
-                let first_ty = ab
+                let ty_args: Vec<&Type> = ab
                     .args
                     .iter()
-                    .find_map(|a| match a {
+                    .filter_map(|a| match a {
                         GenericArgument::Type(t) => Some(t),
                         _ => None,
                     })
+                    .collect();
+                // Select the FIRST type argument strictly, THEN resolve it:
+                // `Result<(), E>` must inspect `()` -> None rather than skipping to `E`!
+                let first_ty = ty_args
+                    .first()
                     .and_then(|t| resolve_type(t, file, module, scope, aliases, resolver));
                 match raw.as_str() {
                     "Option" => {
@@ -1050,15 +1159,55 @@ fn resolve_type(
                         prov.merge(&inner_prov);
                         return Some((TypeRef::Result(Box::new(inner)), prov));
                     }
-                    "Vec" | "VecDeque" | "BTreeSet" | "HashSet" | "IndexSet" | "SmallVec"
-                    | "IntoIter" | "Drain" => {
+                    "SmallVec" => {
+                        // Pisib 76610366: `SmallVec<[T; N]>` takes the backing array `[T; N]`
+                        // as its first type argument, NOT `T` directly.
+                        if let Some(Type::Array(arr)) = ty_args.first() {
+                            let (elem, inner_prov) =
+                                resolve_type(&arr.elem, file, module, scope, aliases, resolver)?;
+                            prov.merge(&inner_prov);
+                            return Some((
+                                TypeRef::Collection {
+                                    kind: "SmallVec",
+                                    elem: Box::new(elem),
+                                },
+                                prov,
+                            ));
+                        }
+                        return None;
+                    }
+                    "HashMap" | "BTreeMap" => {
+                        let kind: &'static str = if raw == "HashMap" {
+                            "HashMap"
+                        } else {
+                            "BTreeMap"
+                        };
+                        let val_raw = *ty_args.get(1)?;
+                        let (val, val_prov) =
+                            resolve_type(val_raw, file, module, scope, aliases, resolver)?;
+                        prov.merge(&val_prov);
+                        let key = ty_args.first().and_then(|k| {
+                            let (kt, kp) = resolve_type(k, file, module, scope, aliases, resolver)?;
+                            prov.merge(&kp);
+                            Some(Box::new(kt))
+                        });
+                        return Some((
+                            TypeRef::Map {
+                                kind,
+                                key,
+                                val: Box::new(val),
+                            },
+                            prov,
+                        ));
+                    }
+                    "Vec" | "VecDeque" | "BTreeSet" | "HashSet" | "IndexSet" | "IntoIter"
+                    | "Drain" => {
                         let kind: &'static str = match raw.as_str() {
                             "Vec" => "Vec",
                             "VecDeque" => "VecDeque",
                             "BTreeSet" => "BTreeSet",
                             "HashSet" => "HashSet",
                             "IndexSet" => "IndexSet",
-                            "SmallVec" => "SmallVec",
                             "IntoIter" => "IntoIter",
                             _ => "Drain",
                         };
@@ -1091,6 +1240,48 @@ fn resolve_type(
             None
         }
         _ => None,
+    }
+}
+
+fn is_shadowed_by_use_dep(deps: &BTreeSet<Dep>, name: &str, allowed_uses: &[&str]) -> bool {
+    deps.iter().any(|d| match d {
+        Dep::Name {
+            name: n, outcome, ..
+        } if n == name => {
+            if outcome.starts_with("def:") {
+                true
+            } else if let Some(rest) = outcome.strip_prefix("use:") {
+                rest.split(';')
+                    .any(|entry| !allowed_uses.contains(&format!("use:{entry}").as_str()))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    })
+}
+
+fn is_canonical_std_range_path(segs: &[String], leading: bool, deps: &BTreeSet<Dep>) -> bool {
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if !matches!(
+        last.as_str(),
+        "Range" | "RangeFrom" | "RangeTo" | "RangeFull" | "RangeInclusive" | "RangeToInclusive"
+    ) {
+        return false;
+    }
+    if segs.len() == 1 && !leading {
+        let allowed = [
+            format!("use:core::ops::{last}"),
+            format!("use:std::ops::{last}"),
+            format!("use:::core::ops::{last}"),
+            format!("use:::std::ops::{last}"),
+        ];
+        let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        !is_shadowed_by_use_dep(deps, last, &allowed_refs)
+    } else {
+        segs.len() == 3 && matches!(segs[0].as_str(), "core" | "std") && segs[1] == "ops"
     }
 }
 
@@ -1156,9 +1347,24 @@ fn register_type_ref(
             insert_edge(facts, tid, ATTR_MATCH_OK_TYPE, iid);
             insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
         }
-        TypeRef::Collection { elem, .. } => {
+        TypeRef::Collection { kind, elem } => {
             let eid = register_type_ref(facts, type_intern, name_intern, field_provs, elem);
             insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, eid);
+            if matches!(
+                *kind,
+                "Vec" | "VecDeque" | "Slice" | "Array" | "SmallVec" | "IndexSet"
+            ) {
+                insert_edge(facts, tid, ATTR_SCALAR_INDEX_ELEM, eid);
+            }
+            if matches!(*kind, "Vec" | "Slice" | "Array" | "SmallVec") {
+                let slice_tr = TypeRef::Collection {
+                    kind: "Slice",
+                    elem: elem.clone(),
+                };
+                let stid =
+                    register_type_ref(facts, type_intern, name_intern, field_provs, &slice_tr);
+                insert_edge(facts, tid, ATTR_SLICE_INDEX_TYPE, stid);
+            }
             if let Some(btr) = tr.demote_borrowed() {
                 if btr == *tr {
                     insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
@@ -1168,6 +1374,61 @@ fn register_type_ref(
                     insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
                 }
             }
+        }
+        TypeRef::Map { key, val, .. } => {
+            let vid = register_type_ref(facts, type_intern, name_intern, field_provs, val);
+            insert_edge(facts, tid, ATTR_MAP_INDEX_VAL, vid);
+            let entry_tr = TypeRef::Tuple {
+                borrowed: false,
+                elems: vec![key.as_deref().cloned(), Some((**val).clone())],
+            };
+            let etid = register_type_ref(facts, type_intern, name_intern, field_provs, &entry_tr);
+            insert_edge(facts, tid, ATTR_INNER_ELEM_TYPE, etid);
+            if let Some(btr) = tr.demote_borrowed() {
+                if btr == *tr {
+                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+                } else {
+                    let btid =
+                        register_type_ref(facts, type_intern, name_intern, field_provs, &btr);
+                    insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+                }
+            }
+        }
+        TypeRef::Usize => {
+            insert_edge(facts, tid, ATTR_IS_USIZE, OWNED_MARKER_ID);
+            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
+            let btid = register_type_ref(
+                facts,
+                type_intern,
+                name_intern,
+                field_provs,
+                &TypeRef::BorrowedUsize,
+            );
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+        }
+        TypeRef::BorrowedUsize => {
+            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+        }
+        TypeRef::Range => {
+            insert_edge(facts, tid, ATTR_IS_RANGE, OWNED_MARKER_ID);
+            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
+            let btid = register_type_ref(
+                facts,
+                type_intern,
+                name_intern,
+                field_provs,
+                &TypeRef::BorrowedRange,
+            );
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, btid);
+        }
+        TypeRef::BorrowedRange => {
+            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
+        }
+        TypeRef::StdStr => {
+            insert_edge(facts, tid, ATTR_IS_STD_MAP_KEY, OWNED_MARKER_ID);
+            insert_edge(facts, tid, ATTR_BORROWED_TYPE, tid);
         }
         TypeRef::Tuple { borrowed, elems } => {
             for (idx, elem_opt) in elems.iter().enumerate() {
@@ -1821,6 +2082,8 @@ struct ExprGraph {
     map_synth: HashMap<Id, Vec<(Id, Id, bool)>>,
     synth_ok_from: HashMap<Id, Id>,
     and_then: HashMap<Id, Vec<(Id, Id)>>,
+    index_of: HashMap<Id, Vec<(Id, Id)>>,
+    usize_bin: HashMap<Id, Vec<(Id, Id)>>,
     ref_of: HashMap<Id, Vec<Id>>,
     await_of: HashMap<Id, Vec<Id>>,
     field_of: HashMap<Id, Vec<(Id, Id)>>,
@@ -1935,6 +2198,26 @@ impl BodyExtractor<'_, '_> {
     fn add_iter(&mut self, dst: Id, src: Id) {
         insert_edge(self.facts, dst, ATTR_ITER_OF, src);
         self.graph.iter_of.entry(dst).or_default().push(src);
+    }
+
+    fn add_index(&mut self, dst: Id, base: Id, key: Id) {
+        insert_edge(self.facts, dst, ATTR_INDEX_BASE, base);
+        insert_edge(self.facts, dst, ATTR_INDEX_KEY, key);
+        self.graph
+            .index_of
+            .entry(dst)
+            .or_default()
+            .push((base, key));
+    }
+
+    fn add_usize_bin(&mut self, dst: Id, left: Id, right: Id) {
+        insert_edge(self.facts, dst, ATTR_USIZE_BIN_A, left);
+        insert_edge(self.facts, dst, ATTR_USIZE_BIN_B, right);
+        self.graph
+            .usize_bin
+            .entry(dst)
+            .or_default()
+            .push((left, right));
     }
 
     fn add_result_ok(&mut self, dst: Id, src: Id) {
@@ -2565,10 +2848,93 @@ impl BodyExtractor<'_, '_> {
                 self.eval_expr(&ea.right);
                 *ufoid()
             }
+            Expr::Lit(el) => {
+                let out = *ufoid();
+                match &el.lit {
+                    Lit::Int(li) if li.suffix().is_empty() || li.suffix() == "usize" => {
+                        let tid = register_type_ref(
+                            self.facts,
+                            self.type_intern,
+                            self.name_intern,
+                            self.field_provs,
+                            &TypeRef::Usize,
+                        );
+                        self.seed_expr(out, tid, Prov::default());
+                    }
+                    Lit::Str(_) => {
+                        let tid = register_type_ref(
+                            self.facts,
+                            self.type_intern,
+                            self.name_intern,
+                            self.field_provs,
+                            &TypeRef::StdStr,
+                        );
+                        self.seed_expr(out, tid, Prov::default());
+                    }
+                    _ => {}
+                }
+                out
+            }
+            Expr::Cast(ec) => {
+                self.eval_expr(&ec.expr);
+                let out = *ufoid();
+                if let Some((TypeRef::Usize, prov)) = resolve_type(
+                    &ec.ty,
+                    self.path,
+                    &self.module,
+                    &self.type_scope,
+                    self.aliases,
+                    self.resolver,
+                ) {
+                    let tid = register_type_ref(
+                        self.facts,
+                        self.type_intern,
+                        self.name_intern,
+                        self.field_provs,
+                        &TypeRef::Usize,
+                    );
+                    self.seed_expr(out, tid, prov);
+                }
+                out
+            }
+            Expr::Range(er) => {
+                if let Some(s) = &er.start {
+                    self.eval_expr(s);
+                }
+                if let Some(e) = &er.end {
+                    self.eval_expr(e);
+                }
+                let out = *ufoid();
+                let tid = register_type_ref(
+                    self.facts,
+                    self.type_intern,
+                    self.name_intern,
+                    self.field_provs,
+                    &TypeRef::Range,
+                );
+                self.seed_expr(out, tid, Prov::default());
+                out
+            }
             Expr::Binary(eb) => {
-                self.eval_expr(&eb.left);
-                self.eval_expr(&eb.right);
-                *ufoid()
+                let left = self.eval_expr(&eb.left);
+                let right = self.eval_expr(&eb.right);
+                let out = *ufoid();
+                if matches!(
+                    eb.op,
+                    BinOp::Add(_)
+                        | BinOp::Sub(_)
+                        | BinOp::Mul(_)
+                        | BinOp::Div(_)
+                        | BinOp::Rem(_)
+                        | BinOp::BitAnd(_)
+                        | BinOp::BitOr(_)
+                        | BinOp::BitXor(_)
+                        | BinOp::Shl(_)
+                        | BinOp::Shr(_)
+                ) {
+                    self.add_usize_bin(out, left, right);
+                }
+                out
             }
             Expr::Return(er) => {
                 if let Some(e) = &er.expr {
@@ -2605,10 +2971,10 @@ impl BodyExtractor<'_, '_> {
             }
             Expr::Index(ei) => {
                 let base = self.eval_expr(&ei.expr);
-                self.eval_expr(&ei.index);
-                let elem = *ufoid();
-                self.add_iter(elem, base);
-                elem
+                let key = self.eval_expr(&ei.index);
+                let out = *ufoid();
+                self.add_index(out, base, key);
+                out
             }
             _ => {
                 visit::visit_expr(self, expr);
@@ -2711,9 +3077,12 @@ impl BodyExtractor<'_, '_> {
                 }
             }
         }
-        let (target_opt, deps) =
-            self.resolver
-                .resolve_path_target_scoped(self.path, &self.module, &es.path, Role::Type);
+        let (target_opt, deps, all_deps) = self.resolver.resolve_path_target_with_all_deps(
+            self.path,
+            &self.module,
+            &es.path,
+            Role::Type,
+        );
         if let Some(target) = target_opt {
             let mut prov = Prov {
                 units: BTreeSet::new(),
@@ -2734,6 +3103,27 @@ impl BodyExtractor<'_, '_> {
                 }
             } else if matches!(target.kind, "struct" | "enum" | "union") {
                 let tid = self.type_intern.intern(&key);
+                self.seed_expr(id, tid, prov);
+            }
+        } else {
+            let segs: Vec<String> = es
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if is_canonical_std_range_path(&segs, es.path.leading_colon.is_some(), &all_deps) {
+                let prov = Prov {
+                    units: BTreeSet::new(),
+                    deps,
+                };
+                let tid = register_type_ref(
+                    self.facts,
+                    self.type_intern,
+                    self.name_intern,
+                    self.field_provs,
+                    &TypeRef::Range,
+                );
                 self.seed_expr(id, tid, prov);
             }
         }
@@ -3293,10 +3683,21 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ("synth_ok_from", ATTR_SYNTH_OK_FROM),
         ("and_then_recv", ATTR_AND_THEN_RECV),
         ("and_then_body", ATTR_AND_THEN_BODY),
+        ("is_usize", ATTR_IS_USIZE),
+        ("is_range", ATTR_IS_RANGE),
+        ("is_std_map_key", ATTR_IS_STD_MAP_KEY),
+        ("scalar_index_elem", ATTR_SCALAR_INDEX_ELEM),
+        ("slice_index_type", ATTR_SLICE_INDEX_TYPE),
+        ("map_index_val", ATTR_MAP_INDEX_VAL),
+        ("index_base", ATTR_INDEX_BASE),
+        ("index_key", ATTR_INDEX_KEY),
+        ("usize_bin_a", ATTR_USIZE_BIN_A),
+        ("usize_bin_b", ATTR_USIZE_BIN_B),
     ];
     for var in [
         "v", "e", "t", "fe", "base", "fn_nm", "fld", "ft", "u", "wt", "it", "call", "recv", "m",
-        "im", "rt", "a", "b", "ot", "bt", "fut", "yes", "yes2",
+        "im", "rt", "a", "b", "ot", "bt", "fut", "yes", "yes2", "key", "kt", "et", "st", "vt",
+        "ta", "tb",
     ] {
         aliases.push((var, *ufoid()));
     }
@@ -3531,6 +3932,54 @@ fn build_avalanche_rules() -> Result<(TribleSet, Vec<Id>)> {
         ],
         &["(?call @expr_type ?rt)"],
     );
+    // R19a: Positive scalar `usize` indexing on Vec/VecDeque/Slice/Array/SmallVec/IndexSet -> element `T`
+    emit_rule(
+        &[
+            "(?v @index_base ?base)",
+            "(?v @index_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @scalar_index_elem ?et)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_usize ?yes)",
+        ],
+        &["(?v @expr_type ?et)"],
+    );
+    // R19b: Positive `Range*` indexing on Vec/Slice/Array/SmallVec -> subslice `@Slice[T]`
+    emit_rule(
+        &[
+            "(?v @index_base ?base)",
+            "(?v @index_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @slice_index_type ?st)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_range ?yes)",
+        ],
+        &["(?v @expr_type ?st)"],
+    );
+    // R19c: Orphan-proof std-key indexing on HashMap/BTreeMap (`&usize`, `&Range*`, `&str`) -> value `V`
+    emit_rule(
+        &[
+            "(?v @index_base ?base)",
+            "(?v @index_key ?key)",
+            "(?base @expr_type ?wt)",
+            "(?wt @map_index_val ?vt)",
+            "(?key @expr_type ?kt)",
+            "(?kt @is_std_map_key ?yes)",
+        ],
+        &["(?v @expr_type ?vt)"],
+    );
+    // R20: Binary integer arithmetic preserves `@usize` only when BOTH operands are proven `@usize`
+    emit_rule(
+        &[
+            "(?v @usize_bin_a ?a)",
+            "(?v @usize_bin_b ?b)",
+            "(?a @expr_type ?ta)",
+            "(?ta @is_usize ?yes)",
+            "(?b @expr_type ?tb)",
+            "(?tb @is_usize ?yes2)",
+        ],
+        &["(?v @expr_type ?ta)"],
+    );
 
     let fragment = text::parse(rule_src.into_bytes().into())
         .map_err(|e| anyhow!("parse rust-nav-v2 avalanche rules: {e:?}"))?;
@@ -3553,6 +4002,12 @@ struct ProvWalkCtx<'a> {
     option_to_result_rev: &'a HashMap<Id, Vec<Id>>,
     owned_options: &'a HashSet<Id>,
     owned_results: &'a HashSet<Id>,
+    usize_types: &'a HashSet<Id>,
+    range_types: &'a HashSet<Id>,
+    std_map_key_types: &'a HashSet<Id>,
+    scalar_index_elem_rev: &'a HashMap<Id, Vec<Id>>,
+    slice_index_type_rev: &'a HashMap<Id, Vec<Id>>,
+    map_index_val_rev: &'a HashMap<Id, Vec<Id>>,
     borrowed_rev: &'a HashMap<Id, Vec<Id>>,
     future_output_rev: &'a HashMap<Id, Vec<Id>>,
     async_bodies: &'a HashMap<Id, HashSet<Id>>,
@@ -3687,6 +4142,86 @@ impl ProvWalkCtx<'_> {
                         for &wt in wrappers {
                             if src_tids.contains(&wt) {
                                 self.collect_expr_prov(src, wt, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = self.graph.index_of.get(&expr_id) {
+            for &(base, key) in pairs {
+                if let (Some(base_tids), Some(key_tids)) =
+                    (self.expr_types.get(&base), self.expr_types.get(&key))
+                {
+                    if let Some(wrappers) = self.scalar_index_elem_rev.get(&tid) {
+                        let key_usizes: Vec<Id> = key_tids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.usize_types.contains(kt))
+                            .collect();
+                        if !key_usizes.is_empty() {
+                            for &wt in wrappers {
+                                if base_tids.contains(&wt) {
+                                    self.collect_expr_prov(base, wt, visited, out);
+                                    for &kt in &key_usizes {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(wrappers) = self.slice_index_type_rev.get(&tid) {
+                        let key_ranges: Vec<Id> = key_tids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.range_types.contains(kt))
+                            .collect();
+                        if !key_ranges.is_empty() {
+                            for &wt in wrappers {
+                                if base_tids.contains(&wt) {
+                                    self.collect_expr_prov(base, wt, visited, out);
+                                    for &kt in &key_ranges {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(wrappers) = self.map_index_val_rev.get(&tid) {
+                        let key_stds: Vec<Id> = key_tids
+                            .iter()
+                            .copied()
+                            .filter(|kt| self.std_map_key_types.contains(kt))
+                            .collect();
+                        if !key_stds.is_empty() {
+                            for &wt in wrappers {
+                                if base_tids.contains(&wt) {
+                                    self.collect_expr_prov(base, wt, visited, out);
+                                    for &kt in &key_stds {
+                                        self.collect_expr_prov(key, kt, visited, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = self.graph.usize_bin.get(&expr_id) {
+            if self.usize_types.contains(&tid) {
+                for &(left, right) in pairs {
+                    if let (Some(ltids), Some(rtids)) =
+                        (self.expr_types.get(&left), self.expr_types.get(&right))
+                    {
+                        let r_usizes: Vec<Id> = rtids
+                            .iter()
+                            .copied()
+                            .filter(|rt| self.usize_types.contains(rt))
+                            .collect();
+                        if ltids.contains(&tid) && !r_usizes.is_empty() {
+                            self.collect_expr_prov(left, tid, visited, out);
+                            for &rt in &r_usizes {
+                                self.collect_expr_prov(right, rt, visited, out);
                             }
                         }
                     }
@@ -4080,6 +4615,12 @@ pub(crate) fn resolve_methods(
     let mut option_to_result_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut owned_options: HashSet<Id> = HashSet::new();
     let mut owned_results: HashSet<Id> = HashSet::new();
+    let mut usize_types: HashSet<Id> = HashSet::new();
+    let mut range_types: HashSet<Id> = HashSet::new();
+    let mut std_map_key_types: HashSet<Id> = HashSet::new();
+    let mut scalar_index_elem_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut slice_index_type_rev: HashMap<Id, Vec<Id>> = HashMap::new();
+    let mut map_index_val_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut borrowed_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut future_output_rev: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut async_bodies: HashMap<Id, HashSet<Id>> = HashMap::new();
@@ -4114,6 +4655,24 @@ pub(crate) fn resolve_methods(
             owned_options.insert(*trible.e());
         } else if a == ATTR_IS_OWNED_RESULT {
             owned_results.insert(*trible.e());
+        } else if a == ATTR_IS_USIZE {
+            usize_types.insert(*trible.e());
+        } else if a == ATTR_IS_RANGE {
+            range_types.insert(*trible.e());
+        } else if a == ATTR_IS_STD_MAP_KEY {
+            std_map_key_types.insert(*trible.e());
+        } else if a == ATTR_SCALAR_INDEX_ELEM {
+            scalar_index_elem_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_SLICE_INDEX_TYPE {
+            slice_index_type_rev
+                .entry(obj)
+                .or_default()
+                .push(*trible.e());
+        } else if a == ATTR_MAP_INDEX_VAL {
+            map_index_val_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_BORROWED_TYPE {
             borrowed_rev.entry(obj).or_default().push(*trible.e());
         } else if a == ATTR_FUTURE_OUTPUT_TYPE {
@@ -4133,6 +4692,12 @@ pub(crate) fn resolve_methods(
         option_to_result_rev: &option_to_result_rev,
         owned_options: &owned_options,
         owned_results: &owned_results,
+        usize_types: &usize_types,
+        range_types: &range_types,
+        std_map_key_types: &std_map_key_types,
+        scalar_index_elem_rev: &scalar_index_elem_rev,
+        slice_index_type_rev: &slice_index_type_rev,
+        map_index_val_rev: &map_index_val_rev,
         borrowed_rev: &borrowed_rev,
         future_output_rev: &future_output_rev,
         async_bodies: &async_bodies,
