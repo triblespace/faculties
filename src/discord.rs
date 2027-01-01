@@ -28,6 +28,7 @@ pub mod mcp;
 pub mod operations;
 pub mod presence;
 pub mod render;
+pub mod room;
 pub mod say;
 #[cfg(feature = "discord-voice")]
 pub mod voice;

@@ -311,6 +311,7 @@ pub fn prepare(
         voice,
         voice_activity: None,
         media_health: None,
+        room: None,
         gateway_url,
     })
 }
@@ -589,6 +590,9 @@ pub struct Live {
     pub voice_activity: Option<Arc<VoiceActivity>>,
     /// Optional shared speech/hearing worker health signal for embedding hosts.
     pub media_health: Option<Arc<MediaHealth>>,
+    /// A room that speaks with the voice channel's speech worker, through its
+    /// body ([`super::room`]); it needs the voice.
+    pub room: Option<super::room::RoomSpeaker>,
     /// Override for Discord's gateway WebSocket URL (`None` uses Discord's production gateway).
     #[doc(hidden)]
     pub gateway_url: Option<String>,
@@ -621,8 +625,16 @@ impl Live {
             voice: None,
             voice_activity: None,
             media_health: None,
+            room: None,
             gateway_url: None,
         }
+    }
+
+    /// Speak `room`'s say requests through its body, with the voice channel's
+    /// one speech worker: the room and the call queue on the same model.
+    pub fn with_room(mut self, room: super::room::RoomSpeaker) -> Self {
+        self.room = Some(room);
+        self
     }
 }
 
@@ -681,7 +693,7 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
     // The voice messages intake stores, of the users hearing was given,
     // go to be heard by the voice channel's transcriber; given nobody, none
     // do.
-    #[cfg(feature = "discord-hearing")]
+    #[cfg(feature = "discord-voice")]
     let mut live = live;
     #[cfg(feature = "discord-hearing")]
     if let (Some(intake), Some(hearing)) = (
@@ -717,6 +729,34 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
         .map(|config| presence::Members::new(config.guild, config.channel));
     #[cfg(not(feature = "discord-voice"))]
     let mut members: Option<presence::Members> = None;
+    // A room speaks with the voice channel's speech worker: started here,
+    // once, and handed to both.
+    #[cfg(feature = "discord-voice")]
+    let mut room_task = match (live.room.take(), live.voice.as_mut()) {
+        (Some(room), Some(config)) => {
+            let speech = config
+                .speech
+                .get_or_insert_with(|| {
+                    crate::voice::worker::SpeechWorker::start(config.sources.clone())
+                })
+                .clone();
+            Some(super::room::start(
+                room,
+                speech,
+                super::moment(crate::clock::now()?),
+            ))
+        }
+        (Some(_), None) => {
+            bail!("a room speaks with the voice channel's speech: configure the voice too")
+        }
+        (None, _) => None,
+    };
+    #[cfg(not(feature = "discord-voice"))]
+    if live.room.is_some() {
+        bail!(NO_VOICE);
+    }
+    #[cfg(not(feature = "discord-voice"))]
+    let mut room_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
     #[cfg(feature = "discord-voice")]
     let mut voice_task = live.voice.map(|mut config| {
         if let Some(activity) = &voice_activity {
@@ -756,6 +796,14 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
                     Err(error) => Err(anyhow!("the gateway task stopped: {error}")),
                 };
             }
+            ended = room_finished(&mut room_task) => {
+                room_task = None;
+                break match ended {
+                    Ok(Ok(())) => Err(anyhow!("the room speaker stopped")),
+                    Ok(Err(error)) => Err(error.context("the room speaker failed")),
+                    Err(error) => Err(anyhow!("the room speaker's task stopped: {error}")),
+                };
+            }
             ended = finished(&mut voice_task) => {
                 // Its task is over: nothing is left to wait for at shutdown.
                 voice_task = None;
@@ -784,6 +832,9 @@ pub async fn run_until(live: Live, stop: impl Future<Output = ()>) -> Result<()>
             _ = &mut stop => break Ok(()),
         }
     };
+    if let Some(room) = room_task.take() {
+        room.abort();
+    }
     // The bot leaves the voice channel once its dispatches stop coming.
     if let Some(beside) = voice_task.take() {
         drop(beside.dispatches);
@@ -804,6 +855,15 @@ async fn finished(
 ) -> std::result::Result<Result<()>, tokio::task::JoinError> {
     match beside {
         Some(beside) => (&mut beside.task).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn room_finished(
+    task: &mut Option<tokio::task::JoinHandle<Result<()>>>,
+) -> std::result::Result<Result<()>, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
         None => std::future::pending().await,
     }
 }
