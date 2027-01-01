@@ -8,8 +8,10 @@
 //! Each card:
 //! - colored header with the time range (start → end), span chip,
 //!   and a `· N REFS` count when present;
-//! - paper body with the chunk's summary text (first lines visible,
-//!   the rest scrollable in-card);
+//! - paper body with a compact preview of the summary text; when either
+//!   preview clips it, a collapsed "FULL TEXT" section holds the complete
+//!   original text, opened per telling and kept in this panel, so a new
+//!   workspace selection (a new panel) starts collapsed;
 //! - footer line with the opaque chunk id and provenance markers
 //!   (`☞ exec` / `☞ msg`) when the chunk is anchored to an exec
 //!   result or archived message.
@@ -22,7 +24,7 @@
 //! panel.render(ctx, memory_ws);
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use hifitime::Epoch;
@@ -74,6 +76,9 @@ struct ChunkRow {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     summary: String,
+    /// The stored text this telling was read from; `None` for an image
+    /// memory. Two tellings under one chunk id differ here.
+    summary_handle: Option<memory::TextHandle>,
     reference_count: usize,
     about_exec_result: Option<Id>,
     about_archive_message: Option<Id>,
@@ -83,7 +88,14 @@ impl ChunkRow {
     fn span_seconds(&self) -> i64 {
         (self.end - self.start).num_seconds().max(0)
     }
+
+    /// Which telling a card shows: the chunk and the text it was read from.
+    fn telling(&self) -> Telling {
+        (self.id, self.summary_handle)
+    }
 }
+
+type Telling = (Id, Option<memory::TextHandle>);
 
 struct MemorySnapshot {
     cached_revision: DatasetRevision,
@@ -131,22 +143,24 @@ impl MemorySnapshot {
             )
             .collect();
             let summaries = if summary_handles.is_empty() {
-                vec!["Image memory".to_owned()]
+                vec![(None, "Image memory".to_owned())]
             } else {
                 summary_handles
                     .into_iter()
                     .map(|handle| {
-                        memory::read_text(dataset.reader, handle)
-                            .unwrap_or_else(|_| "[summary unavailable]".to_owned())
+                        let text = memory::read_text(dataset.reader, handle)
+                            .unwrap_or_else(|_| "[summary unavailable]".to_owned());
+                        (Some(handle), text)
                     })
                     .collect()
             };
-            for summary in summaries {
+            for (summary_handle, summary) in summaries {
                 chunks.push(ChunkRow {
                     id,
                     start,
                     end,
                     summary,
+                    summary_handle,
                     reference_count: chunk_references(space, id).len(),
                     about_exec_result: chunk_about_exec_result(space, id),
                     about_archive_message: chunk_about_archive_message(space, id),
@@ -154,17 +168,26 @@ impl MemorySnapshot {
             }
         }
         chunks.sort_by(|left, right| {
-            (left.id, left.start, left.end, &left.summary).cmp(&(
-                right.id,
-                right.start,
-                right.end,
-                &right.summary,
-            ))
+            (
+                left.id,
+                left.start,
+                left.end,
+                left.summary_handle,
+                &left.summary,
+            )
+                .cmp(&(
+                    right.id,
+                    right.start,
+                    right.end,
+                    right.summary_handle,
+                    &right.summary,
+                ))
         });
         chunks.dedup_by(|left, right| {
             left.id == right.id
                 && left.start == right.start
                 && left.end == right.end
+                && left.summary_handle == right.summary_handle
                 && left.summary == right.summary
         });
         let total = chunks.len();
@@ -253,25 +276,55 @@ fn id_hex(id: Id) -> String {
     format!("{id:x}")
 }
 
-fn first_line(text: &str, max_chars: usize) -> String {
-    let line = text.lines().next().unwrap_or("").trim_start();
-    if line.chars().count() > max_chars {
-        let truncated: String = line.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{truncated}…")
+/// `text` cut to `max_chars` characters (the ellipsis included), and
+/// whether anything was cut.
+fn clip_chars(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() > max_chars {
+        let truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        (format!("{truncated}…"), true)
     } else {
-        line.to_string()
+        (text.to_string(), false)
     }
+}
+
+/// The compact header preview: the first line, clipped.
+fn first_line(text: &str, max_chars: usize) -> (String, bool) {
+    clip_chars(text.lines().next().unwrap_or("").trim_start(), max_chars)
+}
+
+const HEADER_PREVIEW_CHARS: usize = 90;
+const BODY_PREVIEW_CHARS: usize = 180;
+
+/// Whether the two compact previews leave out part of `text`, so the card
+/// offers the full original.
+fn preview_clips(text: &str) -> bool {
+    first_line(text, HEADER_PREVIEW_CHARS).1 || body_rest(text, BODY_PREVIEW_CHARS).1
+}
+
+fn full_text_label(text: &str) -> String {
+    let chars = text.chars().count();
+    format!(
+        "FULL TEXT · {chars} CHAR{}",
+        if chars == 1 { "" } else { "S" }
+    )
 }
 
 // ── Widget ───────────────────────────────────────────────────────────
 
 pub struct MemoryViewer {
     snapshot: Option<MemorySnapshot>,
+    /// Tellings whose full text is open. Kept in the panel, not in egui
+    /// memory: the host builds a new panel for each workspace selection, so
+    /// what was open in one workspace never opens in another.
+    full_text_open: HashSet<Telling>,
 }
 
 impl Default for MemoryViewer {
     fn default() -> Self {
-        Self { snapshot: None }
+        Self {
+            snapshot: None,
+            full_text_open: HashSet::new(),
+        }
     }
 }
 
@@ -293,6 +346,7 @@ impl MemoryViewer {
             let Some(snapshot) = self.snapshot.as_ref() else {
                 return;
             };
+            let full_text_open = &mut self.full_text_open;
 
             ctx.grid(|g| {
                 g.full(|ctx| {
@@ -341,7 +395,7 @@ impl MemoryViewer {
 
                 for chunk in &snapshot.chunks {
                     g.full(|ctx| {
-                        render_chunk_card(ctx.ui_mut(), chunk);
+                        render_chunk_card(ctx.ui_mut(), chunk, full_text_open);
                     });
                 }
             });
@@ -351,7 +405,7 @@ impl MemoryViewer {
 
 // ── Chunk card ───────────────────────────────────────────────────────
 
-fn render_chunk_card(ui: &mut egui::Ui, chunk: &ChunkRow) {
+fn render_chunk_card(ui: &mut egui::Ui, chunk: &ChunkRow, full_text_open: &mut HashSet<Telling>) {
     let bubble_fill = ui.visuals().window_fill;
     let accent = chunk_color(chunk.id);
     let text_on_accent = colorhash::text_color_on(accent);
@@ -418,7 +472,7 @@ fn render_chunk_card(ui: &mut egui::Ui, chunk: &ChunkRow) {
                     // First line of the summary as the card subtitle —
                     // a quick "what is this chunk about" before the
                     // body unrolls the full text.
-                    let preview = first_line(&chunk.summary, 90);
+                    let (preview, _) = first_line(&chunk.summary, HEADER_PREVIEW_CHARS);
                     if !preview.is_empty() {
                         ui.label(
                             egui::RichText::new(preview)
@@ -444,12 +498,41 @@ fn render_chunk_card(ui: &mut egui::Ui, chunk: &ChunkRow) {
 
                     // Show the body text after the first-line preview
                     // already in the header — so the body shows the
-                    // SECOND line onwards. Long bodies are truncated
-                    // at ~180 chars (≈3 lines at this width); the CLI
-                    // is the right tool for full reads.
-                    let rest = body_rest(&chunk.summary, 180);
+                    // SECOND line onwards, truncated at ~180 chars
+                    // (≈3 lines at this width).
+                    let (rest, _) = body_rest(&chunk.summary, BODY_PREVIEW_CHARS);
                     if !rest.is_empty() {
                         ui.label(egui::RichText::new(rest).size(13.0).color(body_text));
+                    }
+
+                    // When either preview clipped, the complete original
+                    // text is one click away, collapsed by default.
+                    if preview_clips(&chunk.summary) {
+                        let telling = chunk.telling();
+                        let is_open = full_text_open.contains(&telling);
+                        let response = egui::CollapsingHeader::new(
+                            egui::RichText::new(full_text_label(&chunk.summary))
+                                .monospace()
+                                .small()
+                                .strong()
+                                .color(body_muted),
+                        )
+                        .id_salt(("memory-full-text", telling))
+                        .open(Some(is_open))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(chunk.summary.as_str())
+                                    .size(13.0)
+                                    .color(body_text),
+                            );
+                        });
+                        if response.header_response.clicked() {
+                            if is_open {
+                                full_text_open.remove(&telling);
+                            } else {
+                                full_text_open.insert(telling);
+                            }
+                        }
                     }
 
                     // Provenance row — small mono chips for any
@@ -500,20 +583,12 @@ fn render_provenance_chip(ui: &mut egui::Ui, label: &str, id: Id) {
 }
 
 /// Return the rest of `text` after the first newline, truncated to
-/// `max_chars` with an ellipsis. Empty when the chunk's summary is
-/// just a single line — that line is already in the header preview.
-fn body_rest(text: &str, max_chars: usize) -> String {
+/// `max_chars` with an ellipsis, and whether it was truncated. Empty when
+/// the chunk's summary is just a single line — that line is already in the
+/// header preview.
+fn body_rest(text: &str, max_chars: usize) -> (String, bool) {
     let after_first = text.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
-    let trimmed = after_first.trim_start_matches(['\n', ' ']);
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.chars().count() > max_chars {
-        let truncated: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{truncated}…")
-    } else {
-        trimmed.to_string()
-    }
+    clip_chars(after_first.trim_start_matches(['\n', ' ']), max_chars)
 }
 
 #[cfg(test)]
@@ -557,5 +632,260 @@ mod tests {
         let mut expected = vec![first, second];
         expected.sort_unstable();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn previews_say_when_they_clip_counting_characters_not_bytes() {
+        let wide = "ä🌧".repeat(45); // 90 characters, 270 bytes
+        assert!(!preview_clips(&wide), "exactly the header allowance");
+        assert!(preview_clips(&format!("{wide}!")), "one character over");
+        let (preview, clipped) = first_line(&format!("{wide}!"), HEADER_PREVIEW_CHARS);
+        assert!(clipped);
+        assert_eq!(preview.chars().count(), HEADER_PREVIEW_CHARS);
+        assert!(preview.ends_with('…'));
+
+        let rest = "ü".repeat(BODY_PREVIEW_CHARS);
+        assert!(!preview_clips(&format!("kurz\n{rest}")));
+        assert!(preview_clips(&format!("kurz\n{rest}ü")));
+        assert!(!preview_clips("one line"));
+        assert!(!preview_clips("Image memory"));
+        assert_eq!(full_text_label("ä"), "FULL TEXT · 1 CHAR");
+        assert_eq!(full_text_label("äö"), "FULL TEXT · 2 CHARS");
+    }
+
+    mod rendered {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        use ed25519_dalek::SigningKey;
+        use egui::epaint::Shape;
+        use egui::{Pos2, Rect};
+        use triblespace::core::collection::{
+            AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
+        };
+        use triblespace::core::repo::pile::Pile;
+        use triblespace::prelude::*;
+
+        use super::super::*;
+        use super::chunk;
+        use crate::storage::CollectionRoutes;
+        use crate::viewer::{compose_hosted, Host, HostAction, Target};
+        use crate::widgets::storage::{WidgetContext, WorkspaceObservation};
+
+        /// A host whose workspace selection can change between frames, as
+        /// the app's does: each selection brings its own generation.
+        #[derive(Clone)]
+        struct SwitchingHost {
+            observation: Rc<RefCell<Rc<WorkspaceObservation>>>,
+            generation: Rc<Cell<u64>>,
+        }
+
+        impl Host for SwitchingHost {
+            fn with_context(
+                &self,
+                ctx: &mut CardCtx<'_>,
+                render: impl FnOnce(
+                    &mut CardCtx<'_>,
+                    WidgetContext<'_>,
+                    u64,
+                    &mut dyn FnMut(HostAction) -> Result<(), String>,
+                ),
+            ) {
+                ctx.set_default_section_open(true);
+                let observation = self.observation.borrow().clone();
+                render(
+                    ctx,
+                    observation.loaded_context(),
+                    self.generation.get(),
+                    &mut |_| panic!("memory is read-only"),
+                );
+            }
+        }
+
+        fn texts(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() * 0.5,
+                )),
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+
+        fn observe(
+            pile: &mut Pile,
+            signer: &SigningKey,
+            collection: Collection<blobencodings::SimpleArchive>,
+        ) -> Rc<WorkspaceObservation> {
+            pollster::block_on(crate::storage::ensure_downstream(pile, collection, signer))
+                .unwrap();
+            let routes = CollectionRoutes::from([(
+                crate::schemas::memory::DEFAULT_SCOPE_ID,
+                collection.handle(),
+            )]);
+            Rc::new(
+                pollster::block_on(WorkspaceObservation::observe(pile, signer, &routes)).unwrap(),
+            )
+        }
+
+        #[test]
+        fn clipped_tellings_open_their_whole_text_one_at_a_time_and_per_workspace() {
+            // One long, multiline, non-ASCII telling; one chunk id carrying
+            // two distinct tellings; one short telling. All share one span.
+            let long = format!(
+                "{}\nzweite Zeile: der Regen über der Weser\n{}\n終わり — the end",
+                "Grüße aus Bremen 🌧️, ".repeat(6),
+                "lange dritte Zeile, ".repeat(12),
+            );
+            let twin_one = format!("twin one {}", "α".repeat(100));
+            let twin_two = format!("twin two {}", "β".repeat(120));
+            let short = "a short telling";
+            let (long_fragment, long_id) = chunk(&long);
+            let (mut twins, twin_id) = chunk(&twin_one);
+            let second: memory::TextHandle = twins.put(twin_two.clone());
+            twins += entity! { ExclusiveId::force_ref(&twin_id) @ ctx::summary: second };
+            let (short_fragment, _) = chunk(short);
+
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let signer = SigningKey::from_bytes(&[23; 32]);
+            let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+            let open = || CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+            let first = pile.collection("memory workspace one", open()).unwrap();
+            let other = pile.collection("memory workspace two", open()).unwrap();
+            let mut all = long_fragment.clone();
+            all += twins;
+            all += short_fragment;
+            pile.commit(first, &signer, all).unwrap();
+            // The other workspace holds the same telling: same id, same text.
+            pile.commit(other, &signer, long_fragment).unwrap();
+            let one = observe(&mut pile, &signer, first);
+            let two = observe(&mut pile, &signer, other);
+
+            let host = SwitchingHost {
+                observation: Rc::new(RefCell::new(one.clone())),
+                generation: Rc::new(Cell::new(0)),
+            };
+            let ctx = egui::Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let notebook_host = host.clone();
+            let mut notebook = GORBIE::NotebookConfig::new("memory full text")
+                .without_editor()
+                .embedded(&ctx, move |nb| {
+                    compose_hosted(nb, Target::Memory, notebook_host.clone());
+                });
+            let mut frame = |events: Vec<egui::Event>| {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(1_200.0, 2_400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| notebook.show(ui, None),
+                );
+                let mut shown = Vec::new();
+                for shape in &output.shapes {
+                    texts(&shape.shape, &mut shown);
+                }
+                shown
+            };
+            // Render until the cards are laid out (the first frames size them).
+            let settle = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<(String, Pos2)>,
+                          wanted: &str| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let shown = frame(vec![]);
+                    if shown.iter().any(|(text, _)| text == wanted) {
+                        return shown;
+                    }
+                    assert!(Instant::now() < deadline, "missing {wanted:?} in {shown:?}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let click = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<(String, Pos2)>,
+                         at: Pos2| {
+                for pressed in [true, false] {
+                    frame(vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ]);
+                }
+                frame(vec![egui::Event::PointerGone]);
+                frame(vec![])
+            };
+            let has = |shown: &[(String, Pos2)], wanted: &str| {
+                shown.iter().any(|(text, _)| text == wanted)
+            };
+            let at = |shown: &[(String, Pos2)], wanted: &str| {
+                shown
+                    .iter()
+                    .find(|(text, _)| text == wanted)
+                    .map(|(_, pos)| *pos)
+                    .unwrap_or_else(|| panic!("no {wanted:?} in {shown:?}"))
+            };
+
+            let long_header = full_text_label(&long);
+            let shown = settle(&mut frame, &long_header);
+            // Compact previews stay; clipped tellings offer their whole text,
+            // collapsed; the short telling needs no offer.
+            let (long_preview, clipped) = first_line(&long, HEADER_PREVIEW_CHARS);
+            assert!(clipped);
+            assert!(has(&shown, &long_preview));
+            assert!(has(&shown, &full_text_label(&twin_one)));
+            assert!(has(&shown, &full_text_label(&twin_two)));
+            assert!(!has(&shown, &full_text_label(short)));
+            assert!(has(&shown, short));
+            for whole in [&long, &twin_one, &twin_two] {
+                assert!(!has(&shown, whole), "collapsed by default");
+            }
+
+            let shown = click(&mut frame, at(&shown, &long_header));
+            assert!(
+                has(&shown, &long),
+                "the complete original text, byte for byte"
+            );
+            assert!(!has(&shown, &twin_one) && !has(&shown, &twin_two));
+
+            // Two tellings under one chunk id open independently.
+            let shown = click(&mut frame, at(&shown, &full_text_label(&twin_one)));
+            assert!(has(&shown, &twin_one));
+            assert!(
+                !has(&shown, &twin_two),
+                "the other telling of the same id stays closed"
+            );
+            assert!(has(&shown, &long));
+
+            // And close again.
+            let shown = click(&mut frame, at(&shown, &full_text_label(&twin_one)));
+            assert!(!has(&shown, &twin_one));
+            assert!(has(&shown, &long));
+
+            // Another workspace holding the same telling starts collapsed.
+            *host.observation.borrow_mut() = two;
+            host.generation.set(1);
+            let shown = settle(&mut frame, &long_header);
+            assert!(
+                !has(&shown, &long),
+                "opening in one workspace opens nothing in another"
+            );
+            assert!(
+                !has(&shown, &full_text_label(&twin_one)),
+                "only this workspace's chunks"
+            );
+            drop(frame);
+            drop(notebook);
+            drop(host);
+            drop(one);
+            pile.close().unwrap();
+        }
     }
 }
