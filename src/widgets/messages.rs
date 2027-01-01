@@ -7,6 +7,13 @@
 //! search-match underlines when a notebook-wide search is active),
 //! optional read receipts, and a short id footer.
 //!
+//! Whose inbox the INBOX and UNREAD views mean is an explicit choice: the
+//! reader picker lists every Relations person (operators first) and the
+//! panel asks the Message operations' own question for that one settled
+//! identity — what was delivered to it, and which of that it has not
+//! acknowledged. ALL is always available; an empty inbox or unread view says
+//! so instead of quietly showing more. The panel never writes a receipt.
+//!
 //! The widget holds UI + cached-query state only; the host supplies
 //! the message dataset (required) and an optional `relations`
 //! dataset at render time.
@@ -23,18 +30,19 @@
 //! panel.render(ctx, messages_view, Some(relations_view));
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use triblespace::core::id::Id;
 use triblespace::core::metadata;
+use triblespace::core::query::TriblePattern;
 use triblespace::macros::{find, pattern};
 use triblespace::prelude::TryFromInline;
 use GORBIE::prelude::CardCtx;
 use GORBIE::themes::colorhash;
 
 use crate::message as message_model;
-use crate::message::operations::{envelope_id, inbox, read_by, settled_identity};
-use crate::relations::{self, Head, ProfileInput, ProfileView};
+use crate::message::operations::{envelope_id, inbox, read_ids_by, settled_identity};
+use crate::relations::{self, Head, IdentityComponents, ProfileInput, ProfileView};
 use crate::schemas::message::{local as message_attrs, KIND_MESSAGE_ID, KIND_READ_ID};
 use crate::widgets::storage::{DatasetRevision, DatasetView};
 
@@ -136,10 +144,6 @@ struct MessageRow {
     created_at: Option<i128>,
     /// Canonical read markers and every additive observation attached to them.
     reads: Vec<ReadReceipt>,
-    /// At least one current operator is a canonical inbox recipient.
-    is_inbox: bool,
-    /// At least one eligible operator has no equivalent canonical read marker.
-    is_unread: bool,
 }
 
 impl MessageRow {
@@ -161,9 +165,9 @@ struct Person {
     first_name: Option<String>,
     last_name: Option<String>,
     display_name: Option<String>,
-    /// True when the relations entry carries the `operator` affinity —
-    /// i.e. this is a human the agents work for, not another agent.
-    /// Messages addressed to an operator form the "inbox" subset.
+    /// True when the relations entry carries the `operator` affinity. It only
+    /// orders the reader picker and chooses its first reader; any person can
+    /// be the reader.
     is_operator: bool,
 }
 
@@ -207,13 +211,146 @@ impl Person {
 
 // ── Cached message query state ───────────────────────────────────────
 
-/// Cached canonical projections + revision markers + resolved people map.
+/// A person the reader picker offers: one per settled identity.
+#[derive(Clone, Debug)]
+struct Reader {
+    id: Id,
+    name: String,
+    is_operator: bool,
+}
+
+/// One reader's inbox, asked exactly as the Message operations ask it, and
+/// restricted to the rows the panel draws.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReaderView {
+    /// Envelopes delivered to the reader's settled identity.
+    inbox: HashSet<Id>,
+    /// The part of `inbox` no anchor of that identity has acknowledged.
+    unread: HashSet<Id>,
+}
+
+/// What Message delivered to `reader` and what of it is still unread: the
+/// canonical `inbox` join over the reader's settled anchors, less every
+/// envelope `read_ids_by` finds a receipt for. Direct mail to oneself is
+/// inbox; one's own group broadcasts are not.
+fn reader_view<M, R>(
+    message_facts: &M,
+    relation_facts: &R,
+    identities: &IdentityComponents,
+    reader: Id,
+) -> ReaderView
+where
+    M: TriblePattern,
+    R: TriblePattern,
+{
+    let anchors = settled_identity(identities, reader);
+    let acknowledged = read_ids_by(message_facts, &anchors);
+    let inbox: HashSet<Id> = inbox(message_facts, relation_facts, &anchors)
+        .iter()
+        .map(envelope_id)
+        .collect();
+    let unread = inbox
+        .iter()
+        .copied()
+        .filter(|id| !acknowledged.contains(id))
+        .collect();
+    ReaderView { inbox, unread }
+}
+
+/// Every person once, operators first, then by name. Two profiles Relations
+/// has settled as one person are one reader: they share one inbox. Two
+/// distinct people who still share a name after that are told apart by their
+/// full id: ids minted in the same millisecond share a long prefix, so only
+/// the whole id is sure to differ.
+fn build_readers(
+    people: &HashMap<Id, Person>,
+    identities: Option<&IdentityComponents>,
+) -> Vec<Reader> {
+    let mut readers: Vec<Reader> = people
+        .iter()
+        .map(|(&id, person)| Reader {
+            id,
+            name: person.display(id),
+            is_operator: person.is_operator,
+        })
+        .collect();
+    readers.sort_by(|left, right| {
+        right
+            .is_operator
+            .cmp(&left.is_operator)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut seen = HashSet::new();
+    readers.retain(|reader| {
+        let key = identities
+            .and_then(|identities| settled_identity(identities, reader.id).first().copied())
+            .unwrap_or(reader.id);
+        seen.insert(key)
+    });
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for reader in &readers {
+        *uses.entry(reader.name.to_lowercase()).or_default() += 1;
+    }
+    for reader in &mut readers {
+        if uses[&reader.name.to_lowercase()] > 1 {
+            reader.name = format!("{} · {}", reader.name, id_hex(reader.id));
+        }
+    }
+    readers
+}
+
+/// Which subset of the stream to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFilter {
+    /// Every envelope in the collection, whoever it was for.
+    All,
+    /// Envelopes delivered to the selected reader.
+    Inbox,
+    /// Delivered to the selected reader and not acknowledged by them.
+    Unread,
+}
+
+/// Whether a row belongs in the view. Without a decided reader only ALL
+/// admits anything: an inbox nobody can compute is empty, never everything.
+fn admits(filter: StreamFilter, scope: Option<&ReaderView>, id: Id) -> bool {
+    match filter {
+        StreamFilter::All => true,
+        StreamFilter::Inbox => scope.map_or(false, |scope| scope.inbox.contains(&id)),
+        StreamFilter::Unread => scope.map_or(false, |scope| scope.unread.contains(&id)),
+    }
+}
+
+/// The rows a frame paints: the reader scope intersected with the search.
+fn visible_rows<'a>(
+    messages: &'a [MessageRow],
+    filter: StreamFilter,
+    scope: Option<&ReaderView>,
+    names: &HashMap<Id, String>,
+    needle: &str,
+) -> Vec<&'a MessageRow> {
+    messages
+        .iter()
+        .filter(|msg| admits(filter, scope, msg.id))
+        .filter(|msg| needle.is_empty() || message_matches_search(msg, names, needle))
+        .collect()
+}
+
+/// Cached canonical projections + revision markers + resolved names.
 /// Rebuilt whenever the Message or Relations dataset revision changes.
 struct MessagesLive {
     cached_revision: DatasetRevision,
     relations_cached_revision: Option<DatasetRevision>,
     people: HashMap<Id, Person>,
     messages: Vec<MessageRow>,
+    /// Display name of every id a row paints.
+    names: HashMap<Id, String>,
+    readers: Vec<Reader>,
+    /// Relations' settled identities, or why they could not be read; `None`
+    /// when no Relations dataset was supplied.
+    identities: Option<Result<IdentityComponents, String>>,
+    /// Reader views asked for during this revision.
+    reader_views: HashMap<Id, ReaderView>,
     diagnostics: Vec<String>,
 }
 
@@ -221,23 +358,55 @@ impl MessagesLive {
     /// Refresh canonical Message/Relations projections from the provided
     /// dataset views.
     fn refresh(view: DatasetView<'_>, relations: Option<DatasetView<'_>>) -> Self {
-        let (relations_cached_revision, people, mut diagnostics) = match relations {
+        let (relations_cached_revision, people, mut diagnostics, identities) = match relations {
             Some(relations) => {
-                let (people, diagnostics) = build_people(relations);
-                (Some(relations.revision), people, diagnostics)
+                let (people, mut diagnostics) = build_people(relations);
+                let identities = IdentityComponents::from_facts(relations.facts).map_err(|error| {
+                    format!("Relations identity catalog cannot classify the inbox: {error}")
+                });
+                if let Err(error) = &identities {
+                    diagnostics.push(error.clone());
+                }
+                (
+                    Some(relations.revision),
+                    people,
+                    diagnostics,
+                    Some(identities),
+                )
             }
-            None => (None, HashMap::new(), Vec::new()),
+            None => (None, HashMap::new(), Vec::new(), None),
         };
-        let (messages, message_diagnostics) = collect_messages(view, relations, &people);
+        let (messages, message_diagnostics) = collect_messages(view);
         diagnostics.extend(message_diagnostics);
+        let readers = build_readers(
+            &people,
+            identities
+                .as_ref()
+                .and_then(|identities| identities.as_ref().ok()),
+        );
 
-        MessagesLive {
+        let mut live = MessagesLive {
             cached_revision: view.revision,
             relations_cached_revision,
             people,
             messages,
+            names: HashMap::new(),
+            readers,
+            identities,
+            reader_views: HashMap::new(),
             diagnostics,
+        };
+        let mut names = HashMap::new();
+        for m in &live.messages {
+            for id in [m.from, m.to]
+                .into_iter()
+                .chain(m.reads.iter().map(|read| read.reader))
+            {
+                names.entry(id).or_insert_with(|| live.display_name(id));
+            }
         }
+        live.names = names;
+        live
     }
 
     /// Friendly display name for an Id, falling back to hex prefix.
@@ -246,6 +415,30 @@ impl MessagesLive {
             Some(p) => p.display(id),
             None => id_hex(id),
         }
+    }
+
+    /// Compute the reader's view the first time this revision is asked for
+    /// it, or say why there can be none. Frames then only read the cache.
+    fn ensure_reader_view(
+        &mut self,
+        view: DatasetView<'_>,
+        relations: Option<DatasetView<'_>>,
+        reader: Id,
+    ) -> Result<(), String> {
+        let identities = match (&self.identities, relations) {
+            (Some(Ok(identities)), Some(relations)) => (identities, relations),
+            (Some(Err(error)), _) => return Err(error.clone()),
+            _ => return Err("Relations is not available, so no inbox can be decided.".to_owned()),
+        };
+        if !self.reader_views.contains_key(&reader) {
+            let (identities, relations) = identities;
+            let mut scope = reader_view(view.facts, relations.facts, identities, reader);
+            let drawn: HashSet<Id> = self.messages.iter().map(|m| m.id).collect();
+            scope.inbox.retain(|id| drawn.contains(id));
+            scope.unread.retain(|id| drawn.contains(id));
+            self.reader_views.insert(reader, scope);
+        }
+        Ok(())
     }
 }
 
@@ -299,11 +492,7 @@ fn build_people(relations_view: DatasetView<'_>) -> (HashMap<Id, Person>, Vec<St
     (people, diagnostics)
 }
 
-fn collect_messages(
-    view: DatasetView<'_>,
-    relations_view: Option<DatasetView<'_>>,
-    people: &HashMap<Id, Person>,
-) -> (Vec<MessageRow>, Vec<String>) {
+fn collect_messages(view: DatasetView<'_>) -> (Vec<MessageRow>, Vec<String>) {
     let mut diagnostics = Vec::new();
 
     // Every envelope this view answers with, and only the columns the panel
@@ -367,8 +556,6 @@ fn collect_messages(
             body: text,
             created_at,
             reads: Vec::new(),
-            is_inbox: false,
-            is_unread: false,
         });
     }
 
@@ -412,33 +599,6 @@ fn collect_messages(
         }
     }
 
-    if let Some(relations_view) = relations_view {
-        match relations::IdentityComponents::from_facts(relations_view.facts) {
-            Ok(identities) => {
-                // Each operator as Relations has settled them, then the same
-                // question the Message operations ask: what was delivered to
-                // this identity, and has it acknowledged any of it. An
-                // operator's own envelopes are outgoing and never answer here.
-                for (operator, _) in people.iter().filter(|(_, person)| person.is_operator) {
-                    let anchors = settled_identity(&identities, *operator);
-                    for envelope in inbox(view.facts, relations_view.facts, &anchors) {
-                        let id = envelope_id(&envelope);
-                        let Some(row) = messages.get_mut(&id) else {
-                            continue;
-                        };
-                        row.is_inbox = true;
-                        if !read_by(view.facts, id, &anchors) {
-                            row.is_unread = true;
-                        }
-                    }
-                }
-            }
-            Err(error) => diagnostics.push(format!(
-                "Relations identity catalog cannot classify the inbox: {error}"
-            )),
-        }
-    }
-
     for message in messages.values_mut() {
         message.reads.sort_by_key(|read| read.reader);
     }
@@ -453,26 +613,18 @@ fn collect_messages(
 
 // ── Widget ───────────────────────────────────────────────────────────
 
-/// GORBIE-embeddable message panel with compose, relations
-/// identity lookup, scroll-to-bottom on new messages, and automatic
-/// read-receipts for inbound messages.
-///
-/// See the module docs for construction examples.
-/// Which subset of the stream to show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamFilter {
-    /// Everything — agent-to-agent traffic included.
-    All,
-    /// Only messages addressed to an operator (a relations entry with
-    /// the `operator` affinity) — the human's inbox.
-    Inbox,
-}
-
+/// Read-only GORBIE-embeddable message panel: the collection's envelopes,
+/// with an explicitly chosen reader whose inbox and unread views can be
+/// shown. See the module docs for construction examples.
 pub struct MessagesPanel {
     /// Rebuilt when the messages / relations revision changes.
     live: Option<MessagesLive>,
-    /// Current stream filter — toggled via the ALL / INBOX chips.
+    /// Current stream filter — toggled via the ALL / INBOX / UNREAD chips.
     filter: StreamFilter,
+    /// Whose inbox INBOX and UNREAD mean. `None` until a reader list first
+    /// exists, when the first operator (if any) is chosen; `Some(None)` is
+    /// an explicit choice of nobody.
+    reader: Option<Option<Id>>,
 }
 
 impl Default for MessagesPanel {
@@ -480,6 +632,7 @@ impl Default for MessagesPanel {
         Self {
             live: None,
             filter: StreamFilter::All,
+            reader: None,
         }
     }
 }
@@ -498,8 +651,8 @@ impl MessagesPanel {
     }
 
     /// Render the panel. `view` is the messages dataset;
-    /// `relations` is optional and, when provided, is used for
-    /// friendly-name resolution.
+    /// `relations` is optional and, when provided, resolves names and
+    /// decides whose inbox a reader has.
     pub fn render(
         &mut self,
         ctx: &mut CardCtx<'_>,
@@ -521,28 +674,34 @@ impl MessagesPanel {
                 self.live = Some(MessagesLive::refresh(view, relations));
             }
 
-            let filter = &mut self.filter;
-            let Some(live) = self.live.as_ref() else {
+            let Some(live) = self.live.as_mut() else {
                 return;
             };
-
-            // Pre-materialize everything the UI closure needs.
-            let messages = live.messages.clone();
-
-            // Build a name lookup for every id we'll paint.
-            let mut names: HashMap<Id, String> = HashMap::new();
-            for m in &messages {
-                names
-                    .entry(m.from)
-                    .or_insert_with(|| live.display_name(m.from));
-                names.entry(m.to).or_insert_with(|| live.display_name(m.to));
-                for read in &m.reads {
-                    names
-                        .entry(read.reader)
-                        .or_insert_with(|| live.display_name(read.reader));
-                }
+            if self.reader.is_none() && !live.readers.is_empty() {
+                self.reader = Some(
+                    live.readers
+                        .iter()
+                        .find(|reader| reader.is_operator)
+                        .map(|reader| reader.id),
+                );
             }
+            let reader = self.reader.flatten();
+            let scope_error: Option<String> =
+                reader.and_then(|reader| live.ensure_reader_view(view, relations, reader).err());
+            let live = &*live;
+            let ready_scope = reader.and_then(|reader| live.reader_views.get(&reader));
+            let filter = &mut self.filter;
+            let reader_choice = &mut self.reader;
+            let reader_name = reader.map(|reader| {
+                live.readers
+                    .iter()
+                    .find(|candidate| candidate.id == reader)
+                    .map(|candidate| candidate.name.clone())
+                    .unwrap_or_else(|| live.display_name(reader))
+            });
 
+            let messages = &live.messages;
+            let names = &live.names;
             let now = now_tai_ns();
             let count = messages.len();
             let latest_age = messages
@@ -551,56 +710,74 @@ impl MessagesPanel {
                 .max()
                 .map(|k| format_age_key(now, k));
 
-            // Inbox stats: messages addressed to an operator (a human
-            // per the relations `operator` affinity); unread = the
-            // recipient hasn't filed a read receipt yet.
-            let inbox_total = messages.iter().filter(|m| m.is_inbox).count();
-            let inbox_unread = messages
-                .iter()
-                .filter(|m| m.is_inbox && m.is_unread)
-                .count();
-            // No operators in relations → no inbox notion; pin the
-            // filter back to ALL so the chip row doesn't strand the
-            // view on a permanently-empty subset.
-            if inbox_total == 0 {
-                *filter = StreamFilter::All;
-            }
-
             // Open a notebook-wide search session — makes the bar
             // appear in the top-right and lets us filter messages by
             // body / from-name / to-name substring.
             let mut search = ctx.search();
             let needle = search.query().to_lowercase();
             let search_active = !needle.is_empty();
+            let visible = visible_rows(messages, *filter, ready_scope, names, &needle);
 
             ctx.grid(|g| {
                 for diagnostic in &live.diagnostics {
                     g.full(|ctx| render_diagnostic(ctx.ui_mut(), diagnostic));
                 }
 
-                // Header row: filter chips + count on the left,
-                // "LAST <age>" right.
+                // Header: whose inbox, the view chips, and "LAST <age>".
+                // Wrapped so a narrow card stacks them instead of clipping.
                 g.full(|ctx| {
                     let ui = ctx.ui_mut();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        // Filter chips — only offered when an inbox
-                        // notion exists (some relations entry carries
-                        // the operator affinity and has mail).
-                        if inbox_total > 0 {
-                            let all_label = format!("ALL {count}");
-                            let inbox_label = if inbox_unread > 0 {
-                                format!("\u{1F4E5} INBOX {inbox_total} · {inbox_unread} NEW")
-                            } else {
-                                format!("\u{1F4E5} INBOX {inbox_total}")
-                            };
-                            if render_filter_chip(ui, &all_label, *filter == StreamFilter::All) {
-                                *filter = StreamFilter::All;
+                        if !live.readers.is_empty() || reader.is_some() {
+                            let selected =
+                                reader_name.clone().unwrap_or_else(|| "nobody".to_owned());
+                            let mut choice = reader;
+                            egui::ComboBox::from_id_salt("messages_reader")
+                                .selected_text(
+                                    egui::RichText::new(format!("INBOX OF {selected}"))
+                                        .monospace()
+                                        .small()
+                                        .strong(),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut choice, None, "nobody");
+                                    for candidate in &live.readers {
+                                        let label = if candidate.is_operator {
+                                            format!("{} · operator", candidate.name)
+                                        } else {
+                                            candidate.name.clone()
+                                        };
+                                        ui.selectable_value(&mut choice, Some(candidate.id), label);
+                                    }
+                                });
+                            if choice != reader {
+                                *reader_choice = Some(choice);
+                                // Choosing nobody is an explicit choice of
+                                // the whole stream; a person keeps the view.
+                                if choice.is_none() {
+                                    *filter = StreamFilter::All;
+                                }
                             }
-                            if render_filter_chip(ui, &inbox_label, *filter == StreamFilter::Inbox)
-                            {
-                                *filter = StreamFilter::Inbox;
+                        }
+
+                        if reader.is_some() || *filter != StreamFilter::All {
+                            let (inbox_label, unread_label) = match ready_scope {
+                                Some(scope) => (
+                                    format!("\u{1F4E5} INBOX {}", scope.inbox.len()),
+                                    format!("UNREAD {}", scope.unread.len()),
+                                ),
+                                None => ("\u{1F4E5} INBOX ?".to_owned(), "UNREAD ?".to_owned()),
+                            };
+                            for (chip, label) in [
+                                (StreamFilter::All, format!("ALL {count}")),
+                                (StreamFilter::Inbox, inbox_label),
+                                (StreamFilter::Unread, unread_label),
+                            ] {
+                                if render_filter_chip(ui, &label, *filter == chip) {
+                                    *filter = chip;
+                                }
                             }
                         } else {
                             ui.label(
@@ -613,17 +790,12 @@ impl MessagesPanel {
                         }
 
                         if let Some(age) = latest_age.as_ref() {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("LAST {}", age.to_uppercase()))
-                                            .monospace()
-                                            .small()
-                                            .strong()
-                                            .color(color_muted(ui)),
-                                    );
-                                },
+                            ui.label(
+                                egui::RichText::new(format!("LAST {}", age.to_uppercase()))
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(color_muted(ui)),
                             );
                         }
                     });
@@ -636,25 +808,56 @@ impl MessagesPanel {
                     return;
                 }
 
+                if visible.is_empty() {
+                    let name = reader_name.clone().unwrap_or_else(|| "nobody".to_owned());
+                    let (headline, hint) = if *filter == StreamFilter::All {
+                        ("No message matches the search.".to_owned(), None)
+                    } else if let Some(reason) = &scope_error {
+                        (reason.clone(), Some("ALL shows every message."))
+                    } else if ready_scope.is_none() {
+                        (
+                            "Choose whose inbox to show.".to_owned(),
+                            Some("ALL shows every message."),
+                        )
+                    } else if search_active {
+                        (
+                            format!(
+                                "No message in this view of {name}'s inbox matches the search."
+                            ),
+                            None,
+                        )
+                    } else if *filter == StreamFilter::Inbox {
+                        (
+                            format!("Nothing here was delivered to {name}."),
+                            Some("ALL shows every message."),
+                        )
+                    } else {
+                        (
+                            format!("{name} has no unread messages."),
+                            Some("INBOX shows what they have read; ALL shows every message."),
+                        )
+                    };
+                    g.full(|ctx| {
+                        render_messages_empty_state(ctx.ui_mut(), &headline, hint);
+                    });
+                    return;
+                }
+
                 // One grid cell per message; the notebook's own scroll
                 // area handles overflow. No nested ScrollArea + no
                 // arrival/stickiness state machine — the viewer is
                 // read-only, so the user just scrolls the notebook.
-                for msg in &messages {
-                    let msg_is_inbox = msg.is_inbox;
-                    if *filter == StreamFilter::Inbox && !msg_is_inbox {
-                        continue;
-                    }
-                    if search_active && !message_matches_search(msg, &names, &needle) {
-                        continue;
-                    }
+                for msg in visible {
                     let match_info = if search_active {
                         Some(search.report(egui::Id::new(("messages_match", msg.id))))
                     } else {
                         None
                     };
                     let is_focused = match_info.as_ref().map_or(false, |i| i.is_focused);
-                    let inbox_unread_msg = msg.is_unread;
+                    let msg_is_inbox =
+                        ready_scope.map_or(false, |scope| scope.inbox.contains(&msg.id));
+                    let msg_is_unread =
+                        ready_scope.map_or(false, |scope| scope.unread.contains(&msg.id));
                     g.full(|ctx| {
                         let ui = ctx.ui_mut();
                         let pre_y = ui.cursor().min.y;
@@ -662,11 +865,11 @@ impl MessagesPanel {
                             ui,
                             msg,
                             now,
-                            &names,
+                            names,
                             &needle,
                             is_focused,
                             msg_is_inbox,
-                            inbox_unread_msg,
+                            msg_is_unread,
                         );
                         if let Some(info) = match_info {
                             if info.should_scroll_to {
@@ -759,11 +962,11 @@ fn render_message(
     // makes every needle occurrence inside render with the double
     // underline (same emphasis the typst widget uses).
     focused: bool,
-    // True when the recipient is an operator (human) — gets an 📥
-    // badge so operator-directed mail stands out in the ALL stream.
+    // True when the envelope was delivered to the selected reader — gets
+    // an 📥 badge so their mail stands out in the ALL stream.
     is_inbox: bool,
-    // True when an inbox message has no read receipt from its
-    // recipient yet — gets a NEW badge in RAL 1003.
+    // True when the selected reader has not acknowledged it — gets a NEW
+    // badge in RAL 1003.
     is_unread: bool,
 ) {
     let bubble_fill = ui.visuals().window_fill;
@@ -823,9 +1026,9 @@ fn render_message(
 
                     // Inbox badges flow in from the LEFT edge of this
                     // right-to-left row, i.e. they render before the
-                    // age. NEW (RAL 1003) only while the operator
-                    // hasn't read-receipted; 📥 marks operator mail
-                    // permanently so it stands out in the ALL stream.
+                    // age. NEW (RAL 1003) only while the selected reader
+                    // hasn't read-receipted; 📥 marks their mail so it
+                    // stands out in the ALL stream.
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if is_inbox {
@@ -1124,12 +1327,319 @@ mod tests {
                 reader,
                 observations: Vec::new(),
             }],
-            is_inbox: true,
-            is_unread: false,
         };
 
         assert_eq!(message.reads.len(), 1);
         assert_eq!(message.reads[0].reader, reader);
         assert!(message.reads[0].observations.is_empty());
+    }
+
+    use crate::message as message_model;
+    use triblespace::prelude::*;
+
+    fn test_id(byte: u8) -> Id {
+        Id::new([byte; 16]).unwrap()
+    }
+
+    fn at(seconds: f64) -> message_model::IntervalValue {
+        let epoch = hifitime::Epoch::from_tai_seconds(seconds);
+        (epoch, epoch).try_to_inline().unwrap()
+    }
+
+    fn body() -> message_model::TextHandle {
+        "body".to_owned().to_blob().get_handle()
+    }
+
+    fn person_anchor(person: Id) -> TribleSet {
+        entity! { ExclusiveId::force_ref(&person) @
+            metadata::tag: &crate::schemas::relations::KIND_PERSON_ID
+        }
+        .into_facts()
+    }
+
+    fn row(id: Id, from: Id, to: Id, text: &str) -> MessageRow {
+        MessageRow {
+            id,
+            from,
+            to,
+            body: text.to_owned(),
+            created_at: None,
+            reads: Vec::new(),
+        }
+    }
+
+    /// Two members of one group, one self-addressed note and one broadcast
+    /// from A herself: the colony's ordinary shapes, all synthetic.
+    struct Fixture {
+        group: Id,
+        a: Id,
+        b: Id,
+        sender: Id,
+        group_message: Id,
+        self_note: Id,
+        own_broadcast: Id,
+        messages: TribleSet,
+        relations: TribleSet,
+        identities: IdentityComponents,
+    }
+
+    fn fixture() -> Fixture {
+        let (a, b, sender, group) = (test_id(0x51), test_id(0x52), test_id(0x53), test_id(0x54));
+        let mut relations = TribleSet::new();
+        for person in [a, b, sender] {
+            relations += person_anchor(person);
+        }
+        let snapshot = relations::group_snapshot_fragment(group, "pair", &[a, b], &[]).unwrap();
+        let audience = snapshot.root().unwrap();
+        relations += snapshot.into_facts();
+        let basis = Some(crate::schemas::message::GROUP_SNAPSHOT_BASIS_WITNESSED);
+
+        let to_group =
+            message_model::envelope_fragment(sender, group, body(), at(1.0), Some(audience), basis);
+        let self_note = message_model::envelope_fragment(a, a, body(), at(2.0), None, None);
+        let own_broadcast =
+            message_model::envelope_fragment(a, group, body(), at(3.0), Some(audience), basis);
+        let ids = (
+            to_group.root().unwrap(),
+            self_note.root().unwrap(),
+            own_broadcast.root().unwrap(),
+        );
+        let mut messages =
+            to_group.into_facts() + self_note.into_facts() + own_broadcast.into_facts();
+        // A read the group message; B did not.
+        messages += message_model::read_fragment(ids.0, a, Some(at(4.0)))
+            .0
+            .into_facts();
+        let identities = IdentityComponents::from_facts(&relations).unwrap();
+        Fixture {
+            group,
+            a,
+            b,
+            sender,
+            group_message: ids.0,
+            self_note: ids.1,
+            own_broadcast: ids.2,
+            messages,
+            relations,
+            identities,
+        }
+    }
+
+    fn set(ids: &[Id]) -> HashSet<Id> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn one_group_message_is_read_for_one_member_and_unread_for_the_other() {
+        let f = fixture();
+        let for_a = reader_view(&f.messages, &f.relations, &f.identities, f.a);
+        let for_b = reader_view(&f.messages, &f.relations, &f.identities, f.b);
+
+        assert!(for_a.inbox.contains(&f.group_message));
+        assert!(!for_a.unread.contains(&f.group_message));
+        assert!(for_b.inbox.contains(&f.group_message));
+        assert!(for_b.unread.contains(&f.group_message));
+        // The sender is not a member: nothing of the group send is theirs.
+        assert!(
+            reader_view(&f.messages, &f.relations, &f.identities, f.sender)
+                .inbox
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn self_addressed_mail_is_inbox_and_own_broadcast_is_not() {
+        let f = fixture();
+        let for_a = reader_view(&f.messages, &f.relations, &f.identities, f.a);
+        assert_eq!(for_a.inbox, set(&[f.group_message, f.self_note]));
+        assert_eq!(for_a.unread, set(&[f.self_note]));
+        assert!(!for_a.inbox.contains(&f.own_broadcast));
+        // B is in the snapshot A broadcast to, so it reached B, unread.
+        let for_b = reader_view(&f.messages, &f.relations, &f.identities, f.b);
+        assert_eq!(for_b.inbox, set(&[f.group_message, f.own_broadcast]));
+        assert_eq!(for_b.unread, set(&[f.group_message, f.own_broadcast]));
+    }
+
+    #[test]
+    fn an_empty_unread_view_stays_empty_and_all_still_shows_everything() {
+        let mut f = fixture();
+        f.messages += message_model::read_fragment(f.self_note, f.a, None)
+            .0
+            .into_facts();
+        let scope = reader_view(&f.messages, &f.relations, &f.identities, f.a);
+        assert!(scope.unread.is_empty());
+
+        let rows = vec![
+            row(f.group_message, f.sender, f.group, "group"),
+            row(f.self_note, f.a, f.a, "note"),
+            row(f.own_broadcast, f.a, f.group, "broadcast"),
+        ];
+        let names = HashMap::new();
+        assert!(visible_rows(&rows, StreamFilter::Unread, Some(&scope), &names, "").is_empty());
+        assert_eq!(
+            visible_rows(&rows, StreamFilter::Inbox, Some(&scope), &names, "").len(),
+            2
+        );
+        assert_eq!(
+            visible_rows(&rows, StreamFilter::All, Some(&scope), &names, "").len(),
+            3
+        );
+        // An inbox nobody could decide is empty, never the whole stream.
+        assert!(visible_rows(&rows, StreamFilter::Unread, None, &names, "").is_empty());
+        assert!(visible_rows(&rows, StreamFilter::Inbox, None, &names, "").is_empty());
+    }
+
+    #[test]
+    fn search_intersects_the_reader_scope() {
+        let f = fixture();
+        let scope = reader_view(&f.messages, &f.relations, &f.identities, f.b);
+        let rows = vec![
+            row(f.group_message, f.sender, f.group, "lantern in the hall"),
+            row(f.self_note, f.a, f.a, "lantern note"),
+            row(f.own_broadcast, f.a, f.group, "quiet broadcast"),
+        ];
+        let names: HashMap<Id, String> = [
+            (f.a, "ada".to_owned()),
+            (f.b, "ben".to_owned()),
+            (f.sender, "sam".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let ids = |rows: Vec<&MessageRow>| rows.iter().map(|m| m.id).collect::<Vec<_>>();
+
+        // "lantern" matches two rows; only one of them is B's unread mail.
+        assert_eq!(
+            ids(visible_rows(
+                &rows,
+                StreamFilter::Unread,
+                Some(&scope),
+                &names,
+                "lantern"
+            )),
+            vec![f.group_message]
+        );
+        assert_eq!(
+            ids(visible_rows(
+                &rows,
+                StreamFilter::All,
+                Some(&scope),
+                &names,
+                "lantern"
+            )),
+            vec![f.group_message, f.self_note]
+        );
+        // A name matches through the names map, still inside the scope.
+        assert_eq!(
+            ids(visible_rows(
+                &rows,
+                StreamFilter::Inbox,
+                Some(&scope),
+                &names,
+                "sam"
+            )),
+            vec![f.group_message]
+        );
+        assert_eq!(
+            ids(visible_rows(
+                &rows,
+                StreamFilter::Unread,
+                Some(&scope),
+                &names,
+                "quiet"
+            )),
+            vec![f.own_broadcast]
+        );
+        // A's self-note matches "lantern" but was never B's.
+        assert!(visible_rows(&rows, StreamFilter::Inbox, Some(&scope), &names, "note").is_empty());
+    }
+
+    #[test]
+    fn every_person_can_be_the_reader_operators_first_and_settled_once() {
+        let (op, zooid, twin) = (test_id(0x61), test_id(0x62), test_id(0x63));
+        let person = |label: &str, operator: bool| {
+            Person::from_profile(ProfileInput {
+                label: label.to_owned(),
+                affinities: if operator {
+                    vec!["operator".to_owned()]
+                } else {
+                    vec!["zooid".to_owned()]
+                },
+                ..ProfileInput::default()
+            })
+        };
+        let people: HashMap<Id, Person> = [
+            (zooid, person("astra", false)),
+            (op, person("zed", true)),
+            (twin, person("astra-two", false)),
+        ]
+        .into_iter()
+        .collect();
+
+        let readers = build_readers(&people, None);
+        assert_eq!(
+            readers.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![op, zooid, twin]
+        );
+        assert!(readers[0].is_operator && !readers[1].is_operator);
+
+        let mut relations = TribleSet::new();
+        for id in [op, zooid, twin] {
+            relations += person_anchor(id);
+        }
+        relations += relations::identity_verdict_fragment(zooid, twin, true, &[])
+            .unwrap()
+            .into_facts();
+        let identities = IdentityComponents::from_facts(&relations).unwrap();
+        let readers = build_readers(&people, Some(&identities));
+        assert_eq!(
+            readers.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![op, zooid]
+        );
+        assert_eq!(readers[1].name, "astra");
+    }
+
+    #[test]
+    fn two_distinct_people_with_one_name_are_two_distinguishable_readers() {
+        // Same-millisecond ids share a prefix; these differ only in their
+        // last byte, so any shortened suffix would print the same text twice.
+        let mut last = [0x64; 16];
+        let first = Id::new(last).unwrap();
+        last[15] = 0x65;
+        let second = Id::new(last).unwrap();
+        let other = test_id(0x66);
+        let person = |label: &str| {
+            Person::from_profile(ProfileInput {
+                label: label.to_owned(),
+                affinities: vec!["operator".to_owned()],
+                ..ProfileInput::default()
+            })
+        };
+        let people: HashMap<Id, Person> = [
+            (first, person("Sam")),
+            (second, person("sam")),
+            (other, person("Ada")),
+        ]
+        .into_iter()
+        .collect();
+        let mut relations = TribleSet::new();
+        for id in [first, second, other] {
+            relations += person_anchor(id);
+        }
+        let identities = IdentityComponents::from_facts(&relations).unwrap();
+        let readers = build_readers(&people, Some(&identities));
+
+        assert_eq!(readers.len(), 3);
+        let names: Vec<&str> = readers.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names[0], "Ada");
+        assert_ne!(names[1].to_lowercase(), names[2].to_lowercase());
+        let mut suffixed: Vec<String> = names[1..].iter().map(|name| name.to_lowercase()).collect();
+        suffixed.sort();
+        assert_eq!(
+            suffixed,
+            vec![
+                format!("sam · {}", id_hex(first)),
+                format!("sam · {}", id_hex(second))
+            ]
+        );
     }
 }
