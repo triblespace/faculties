@@ -8,12 +8,22 @@
 //! was imported, and which root file/directory entity it produced.
 //!
 //! Card layout:
-//! - Section header: total imports count + most-recent import age.
+//! - A filter field over the whole import history: a row matches when its
+//!   source path, one of its tags, its import id or its root id contains
+//!   the typed text (case-insensitive). × clears it.
+//! - Counts (all imports, or matches of all) + most-recent import age,
+//!   and NEWER / OLDER paging, [`PAGE_SIZE`] cards at a time.
 //! - Per-import card: hashed accent header with the import's
 //!   short timestamp, plus a "RE-IMPORT" badge when the same
-//!   source path has been imported before; body shows the source
-//!   path, any attached tags as chips, and the import id +
+//!   source path has been imported more than once anywhere in the
+//!   history (not only on this page or among the matches); body shows
+//!   the source path, any attached tags as chips, and the import id +
 //!   root-entity id at the bottom.
+//!
+//! The card reads nothing while its section is collapsed. Open, it keeps
+//! only the rows of the page it shows: every change of dataset revision,
+//! filter or page re-reads the history from the facts instead of holding
+//! a catalogue of it.
 //!
 //! v1 limits: no drill-down into the imported directory tree (the
 //! files CLI is the right tool for that), no MIME-type histogram
@@ -46,10 +56,9 @@ use crate::files::{ContentHandle, NameHandle};
 use crate::schemas::files::{file, KIND_DIRECTORY, KIND_FILE, KIND_IMPORT};
 use crate::widgets::storage::{DatasetRevision, DatasetView};
 
-/// Cap on the number of import cards rendered. Older imports remain
-/// in the pile; the `files imports` CLI is the right tool for long
-/// history. Most piles will have far fewer than 60 imports anyway.
-const MAX_IMPORTS: usize = 60;
+/// Import cards per page. Older imports are reached by paging or by the
+/// filter, never dropped.
+const PAGE_SIZE: usize = 20;
 
 // ── Palette ──────────────────────────────────────────────────────────
 
@@ -89,22 +98,101 @@ struct ImportRow {
     is_reimport: bool,
 }
 
+/// A source path as the facts name it. Equal paths have equal handles, so
+/// counting handles counts paths without reading them twice.
+type PathHandle = Inline<Handle<UTF8String>>;
+
+/// One readable combination of an import's time, source path and root.
+/// Scratch within one refresh, never kept past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reading {
+    imported_at: DateTime<Utc>,
+    id: Id,
+    source_path: PathHandle,
+    root: Id,
+}
+
+impl Reading {
+    /// Newest first. Time orders independent import observations for
+    /// presentation only. Equal times fall back to the import id, then the
+    /// path and root, so a tie pages the same way on every refresh and is
+    /// never shown twice or skipped at a page boundary.
+    fn newest_first(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .imported_at
+            .cmp(&self.imported_at)
+            .then(other.id.cmp(&self.id))
+            .then(self.source_path.raw.cmp(&other.source_path.raw))
+            .then(self.root.cmp(&other.root))
+    }
+}
+
+/// What the rendered page was computed from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveKey {
+    revision: DatasetRevision,
+    /// Trimmed and lower-cased, as matched.
+    filter: String,
+    /// The page actually shown, after clamping.
+    page: usize,
+}
+
+/// The one page being shown, and the counts that place it in the history.
 struct FilesLive {
-    cached_revision: DatasetRevision,
-    imports: Vec<ImportRow>,
+    key: LiveKey,
+    rows: Vec<ImportRow>,
+    /// Readable import rows in the whole history.
     total: usize,
+    /// Rows matching the filter; `total` when there is none.
+    matched: usize,
+    pages: usize,
+    /// Position of `rows[0]` among the matches.
+    first: usize,
+    /// The newest import of the whole history, filter or not.
+    newest: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread rebuilt a page, so a test can see that a
+    /// collapsed or unchanged card reads nothing.
+    static REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ── Live snapshot ────────────────────────────────────────────────────
 
+fn normalized_filter(filter: &str) -> String {
+    filter.trim().to_lowercase()
+}
+
+fn tags_of(dataset: DatasetView<'_>, id: Id) -> Vec<String> {
+    find!(
+        value: Inline<Handle<UTF8String>>,
+        pattern!(dataset.facts, [{ id @ file::tag: ?value }])
+    )
+    .filter_map(|value| {
+        let tag: anybytes::View<str> = dataset.reader.get(value).ok()?;
+        Some(tag.to_string())
+    })
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect()
+}
+
 impl FilesLive {
-    fn refresh(dataset: DatasetView<'_>) -> Self {
-        let mut imports = Vec::new();
-        for (id, imported_at, source_path, root) in find!(
+    /// Read the whole history for one page. `filter` is already normalized;
+    /// `page` is clamped to the pages the matches fill.
+    fn refresh(dataset: DatasetView<'_>, filter: &str, page: usize) -> Self {
+        #[cfg(test)]
+        REFRESHES.with(|count| count.set(count.get() + 1));
+
+        // Every readable (time, path, root) combination of an import is a
+        // row, as before; a value a typed read cannot decode is skipped.
+        let mut readings = find!(
             (
                 id: Id,
                 imported_at: Inline<NsTAIInterval>,
-                source_path: Inline<Handle<UTF8String>>,
+                source_path: PathHandle,
                 root: Id
             ),
             pattern!(dataset.facts, [{
@@ -113,86 +201,95 @@ impl FilesLive {
                 file::source_path: ?source_path,
                 file::root: ?root,
             }])
-        ) {
-            let Ok((imported_at, _)): Result<(Epoch, Epoch), _> = imported_at.try_from_inline()
-            else {
-                continue;
-            };
-            let Some(imported_at) = epoch_to_chrono(imported_at).ok() else {
-                continue;
-            };
-            let Ok(source_path): Result<anybytes::View<str>, _> = dataset.reader.get(source_path)
-            else {
-                continue;
-            };
-            let tags = find!(
-                value: Inline<Handle<UTF8String>>,
-                pattern!(dataset.facts, [{ id @ file::tag: ?value }])
-            )
-            .filter_map(|value| {
-                let tag: anybytes::View<str> = dataset.reader.get(value).ok()?;
-                Some(tag.to_string())
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-            imports.push(ImportRow {
-                id,
+        )
+        .filter_map(|(id, imported_at, source_path, root)| {
+            let interval: Result<(Epoch, Epoch), _> = imported_at.try_from_inline();
+            let imported_at = epoch_to_chrono(interval.ok()?.0).ok()?;
+            Some(Reading {
                 imported_at,
-                source_path: source_path.to_string(),
+                id,
+                source_path,
                 root,
-                tags,
-                is_reimport: false,
+            })
+        })
+        .collect::<Vec<_>>();
+        readings.sort_by(Reading::newest_first);
+        readings.dedup();
+
+        // Per distinct path: whether its text is here, how many rows name it
+        // and whether it matches. The text itself is not kept.
+        let mut paths = BTreeMap::<[u8; 32], Option<(usize, bool)>>::new();
+        for reading in &readings {
+            paths.entry(reading.source_path.raw).or_insert_with(|| {
+                let path: anybytes::View<str> = dataset.reader.get(reading.source_path).ok()?;
+                Some((0, filter.is_empty() || path.to_lowercase().contains(filter)))
             });
         }
-        imports.sort_by(|left, right| {
-            (
-                left.id,
-                left.imported_at,
-                &left.source_path,
-                left.root,
-                &left.tags,
-            )
-                .cmp(&(
-                    right.id,
-                    right.imported_at,
-                    &right.source_path,
-                    right.root,
-                    &right.tags,
-                ))
-        });
-        imports.dedup_by(|left, right| {
-            left.id == right.id
-                && left.imported_at == right.imported_at
-                && left.source_path == right.source_path
-                && left.root == right.root
-                && left.tags == right.tags
-        });
-        let total = imports.len();
-
-        // Re-import is a set property. No traversal order establishes which
-        // import was "first" or which one supersedes another.
-        let mut path_counts = BTreeMap::<&str, usize>::new();
-        for row in &imports {
-            *path_counts.entry(&row.source_path).or_insert(0) += 1;
+        readings.retain(|reading| matches!(paths.get(&reading.source_path.raw), Some(Some(_))));
+        for reading in &readings {
+            if let Some(Some((count, _))) = paths.get_mut(&reading.source_path.raw) {
+                *count += 1;
+            }
         }
-        let duplicate_paths = path_counts
-            .into_iter()
-            .filter_map(|(path, count)| (count > 1).then_some(path.to_owned()))
-            .collect::<BTreeSet<_>>();
-        for row in &mut imports {
-            row.is_reimport = duplicate_paths.contains(&row.source_path);
-        }
+        let total = readings.len();
+        let newest = readings.first().map(|reading| reading.imported_at);
 
-        // Time orders independent import projections for presentation only;
-        // repeated values remain separate rows above.
-        imports.sort_by(|a, b| b.imported_at.cmp(&a.imported_at).then(b.id.cmp(&a.id)));
-        imports.truncate(MAX_IMPORTS);
+        let matching = if filter.is_empty() {
+            readings.iter().collect::<Vec<_>>()
+        } else {
+            let mut tagged = BTreeMap::<Id, bool>::new();
+            readings
+                .iter()
+                .filter(|reading| {
+                    matches!(paths.get(&reading.source_path.raw), Some(Some((_, true))))
+                        || id_hex(reading.id).contains(filter)
+                        || id_hex(reading.root).contains(filter)
+                        || *tagged.entry(reading.id).or_insert_with(|| {
+                            tags_of(dataset, reading.id)
+                                .iter()
+                                .any(|tag| tag.to_lowercase().contains(filter))
+                        })
+                })
+                .collect()
+        };
+        let matched = matching.len();
+        let pages = matched.div_ceil(PAGE_SIZE).max(1);
+        let page = page.min(pages - 1);
+        let first = page * PAGE_SIZE;
+
+        // Re-import is a set property of the whole history: no traversal
+        // order establishes which import was "first", and neither a page nor
+        // a filter changes how often a path was imported.
+        let rows = matching[first..(first + PAGE_SIZE).min(matched)]
+            .iter()
+            .filter_map(|reading| {
+                let path: anybytes::View<str> = dataset.reader.get(reading.source_path).ok()?;
+                Some(ImportRow {
+                    id: reading.id,
+                    imported_at: reading.imported_at,
+                    source_path: path.to_string(),
+                    root: reading.root,
+                    tags: tags_of(dataset, reading.id),
+                    is_reimport: matches!(
+                        paths.get(&reading.source_path.raw),
+                        Some(Some((count, _))) if *count > 1
+                    ),
+                })
+            })
+            .collect();
 
         FilesLive {
-            cached_revision: dataset.revision,
-            imports,
+            key: LiveKey {
+                revision: dataset.revision,
+                filter: filter.to_owned(),
+                page,
+            },
+            rows,
             total,
+            matched,
+            pages,
+            first,
+            newest,
         }
     }
 }
@@ -274,18 +371,14 @@ fn age_label(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
 
 // ── Widget ───────────────────────────────────────────────────────────
 
+#[derive(Default)]
 pub struct FilesViewer {
     live: Option<FilesLive>,
+    /// The filter as typed; matched trimmed and lower-cased.
+    filter: String,
+    /// The requested page, clamped by each refresh.
+    page: usize,
     file_error: Option<String>,
-}
-
-impl Default for FilesViewer {
-    fn default() -> Self {
-        Self {
-            live: None,
-            file_error: None,
-        }
-    }
 }
 
 impl FilesViewer {
@@ -306,14 +399,6 @@ impl FilesViewer {
         dataset: DatasetView<'_>,
         mut open: impl FnMut(Id) -> Result<(), String>,
     ) {
-        let need_refresh = match self.live.as_ref() {
-            None => true,
-            Some(l) => l.cached_revision != dataset.revision,
-        };
-        if need_refresh {
-            self.live = Some(FilesLive::refresh(dataset));
-        }
-
         // Click-time action: open the import's root file/directory.
         // The card's OPEN button only sets this request; the actual
         // blob extraction happens after the section closure ends, when
@@ -321,42 +406,41 @@ impl FilesViewer {
         // the dataset reader for blob reads again.
         let mut open_root: Option<Id> = None;
 
+        // Nothing below runs while the section is collapsed: no read, no
+        // page, no retained rows beyond the last page shown.
         ctx.section("Files", |ctx| {
-            let Some(live) = self.live.as_ref() else {
-                return;
-            };
-
             ctx.grid(|g| {
-                let shown = live.imports.len();
-                let now = current_utc();
-                let newest_age = live
-                    .imports
-                    .first()
-                    .map(|r| r.imported_at)
-                    .and_then(|at| now.map(|now| age_label(now, at)));
-
                 g.full(|ctx| {
-                    let ui = ctx.ui_mut();
-                    let summary = match (shown < live.total, newest_age.as_deref()) {
-                        (true, Some(age)) => {
-                            format!("SHOWING {shown} OF {} IMPORTS · NEWEST {age}", live.total)
-                        }
-                        (false, Some(age)) => format!(
-                            "{shown} IMPORT{} · NEWEST {age}",
-                            if shown == 1 { "" } else { "S" }
-                        ),
-                        (_, None) => format!("{shown} IMPORT{}", if shown == 1 { "" } else { "S" }),
-                    };
-                    ui.label(
-                        egui::RichText::new(summary)
-                            .monospace()
-                            .strong()
-                            .small()
-                            .color(color_muted(ui)),
-                    );
+                    if filter_row(ctx.ui_mut(), &mut self.filter) {
+                        self.page = 0;
+                    }
                 });
 
-                if live.imports.is_empty() {
+                let key = LiveKey {
+                    revision: dataset.revision,
+                    filter: normalized_filter(&self.filter),
+                    page: self.page,
+                };
+                if self.live.as_ref().map(|live| &live.key) != Some(&key) {
+                    self.live = Some(FilesLive::refresh(dataset, &key.filter, key.page));
+                }
+                let Some(live) = self.live.as_ref() else {
+                    return;
+                };
+                self.page = live.key.page;
+
+                let now = current_utc();
+                let mut turn: Option<usize> = None;
+                let mut clear = false;
+                g.full(|ctx| {
+                    let ui = ctx.ui_mut();
+                    summary_row(ui, live, now);
+                    if live.pages > 1 {
+                        pager_row(ui, live, &mut turn);
+                    }
+                });
+
+                if live.total == 0 || live.matched == 0 {
                     g.full(|ctx| {
                         let ui = ctx.ui_mut();
                         ui.add_space(16.0);
@@ -367,23 +451,46 @@ impl FilesViewer {
                                     .color(color_muted(ui)),
                             );
                             ui.add_space(4.0);
+                            let message = if live.total == 0 {
+                                "No imports yet.".to_owned()
+                            } else {
+                                format!("No imports match \u{201c}{}\u{201d}.", self.filter.trim())
+                            };
                             ui.label(
-                                egui::RichText::new("No imports yet.")
+                                egui::RichText::new(message)
                                     .monospace()
                                     .small()
                                     .strong()
                                     .color(color_muted(ui)),
                             );
+                            if live.total > 0 {
+                                ui.add_space(4.0);
+                                clear = ui
+                                    .add(GORBIE::widgets::Button::new("SHOW ALL"))
+                                    .on_hover_text("Clear the filter")
+                                    .clicked();
+                            }
                         });
                         ui.add_space(16.0);
                     });
-                    return;
                 }
 
-                for import in &live.imports {
+                for import in &live.rows {
                     g.full(|ctx| {
                         render_import_card(ctx.ui_mut(), import, now, &mut open_root);
                     });
+                }
+
+                if live.pages > 1 && !live.rows.is_empty() {
+                    g.full(|ctx| pager_row(ctx.ui_mut(), live, &mut turn));
+                }
+
+                if let Some(page) = turn {
+                    self.page = page;
+                }
+                if clear {
+                    self.filter.clear();
+                    self.page = 0;
                 }
             });
         });
@@ -530,6 +637,88 @@ fn extract_tree(
             id_hex(entity_id)
         )),
     }
+}
+
+// ── Controls ─────────────────────────────────────────────────────────
+
+/// The filter field and its × reset. True when the filter changed.
+fn filter_row(ui: &mut egui::Ui, filter: &mut String) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        // × on the right; the LCD field fills whatever is left.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(!filter.is_empty(), GORBIE::widgets::Button::new("\u{00d7}"))
+                .on_hover_text("Clear the filter and show every import")
+                .clicked()
+            {
+                filter.clear();
+                changed = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let response = ui.add(
+                    GORBIE::widgets::TextField::singleline(filter).hint("FILTER PATH, TAG OR ID"),
+                );
+                changed |= response.changed();
+            });
+        });
+    });
+    changed
+}
+
+fn summary_row(ui: &mut egui::Ui, live: &FilesLive, now: Option<DateTime<Utc>>) {
+    let plural = if live.total == 1 { "" } else { "S" };
+    let mut summary = if live.key.filter.is_empty() {
+        format!("{} IMPORT{plural}", live.total)
+    } else {
+        format!("{} OF {} IMPORT{plural} MATCH", live.matched, live.total)
+    };
+    if let (Some(now), Some(newest)) = (now, live.newest) {
+        summary += &format!(" · NEWEST {}", age_label(now, newest));
+    }
+    ui.label(
+        egui::RichText::new(summary)
+            .monospace()
+            .strong()
+            .small()
+            .color(color_muted(ui)),
+    );
+}
+
+/// Which rows of the matches are shown, with NEWER / OLDER. A click is
+/// returned in `turn` and takes effect on the next refresh.
+fn pager_row(ui: &mut egui::Ui, live: &FilesLive, turn: &mut Option<usize>) {
+    let page = live.key.page;
+    ui.horizontal(|ui| {
+        let last = live.first + live.rows.len();
+        ui.label(
+            egui::RichText::new(format!(
+                "{}\u{2013}{last} OF {}",
+                live.first + 1,
+                live.matched
+            ))
+            .monospace()
+            .small()
+            .color(color_muted(ui)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    page + 1 < live.pages,
+                    GORBIE::widgets::Button::new("OLDER \u{25b6}"),
+                )
+                .clicked()
+            {
+                *turn = Some(page + 1);
+            }
+            if ui
+                .add_enabled(page > 0, GORBIE::widgets::Button::new("\u{25c0} NEWER"))
+                .clicked()
+            {
+                *turn = Some(page - 1);
+            }
+        });
+    });
 }
 
 // ── Import card ──────────────────────────────────────────────────────
@@ -875,5 +1064,578 @@ mod export_tests {
         assert_eq!(checks, 5);
         assert!(kept.exists());
         assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use ed25519_dalek::SigningKey;
+    use egui::epaint::Shape;
+    use egui::{Pos2, Rect};
+    use triblespace::core::collection::{
+        AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
+    };
+    use triblespace::core::repo::pile::Pile;
+    use triblespace::prelude::blobencodings::SimpleArchive;
+
+    use super::*;
+    use crate::schemas::files::DEFAULT_SCOPE_ID;
+    use crate::storage::CollectionRoutes;
+    use crate::viewer::{compose_hosted, Host, HostAction, Target};
+    use crate::widgets::storage::WorkspaceObservation;
+    use crate::widgets::{SourceKey, WidgetContext};
+
+    /// 1 Jan 2027 00:00 UTC; every fixture time is an offset from it.
+    const BASE: f64 = 1_798_761_600.0;
+    const HOUR: f64 = 3_600.0;
+    const ORDINARY: usize = 62;
+    const LEDGER: &str = "/archive/ledger-2025.pdf";
+
+    fn at(seconds: f64) -> Inline<NsTAIInterval> {
+        let instant = Epoch::from_unix_seconds(seconds);
+        (instant, instant).try_to_inline().unwrap()
+    }
+
+    /// One staged file and one import of it from `path`, as `files add`
+    /// writes it: tags go on the import entity.
+    fn import(path: &str, seconds: f64, tags: &[&str], bytes: &str) -> (Fragment, Id, Id) {
+        let mut fragment =
+            crate::files::stage(bytes.as_bytes().to_vec(), "f.txt", "text/plain").unwrap();
+        let root = fragment.root().unwrap();
+        let source: PathHandle = fragment.put(path.to_owned());
+        let import = entity! {
+            metadata::tag: &KIND_IMPORT,
+            file::root: &root,
+            file::imported_at: at(seconds),
+            file::source_path: source,
+        };
+        let id = import.root().unwrap();
+        fragment += import;
+        for tag in tags {
+            fragment += entity! { ExclusiveId::force_ref(&id) @ file::tag: *tag };
+        }
+        (fragment, id, root)
+    }
+
+    struct History {
+        _file: tempfile::NamedTempFile,
+        pile: Option<Pile>,
+        signer: SigningKey,
+        a: Collection<SimpleArchive>,
+        b: Collection<SimpleArchive>,
+        /// The older of two imports of `LEDGER`, the only one tagged.
+        older: (Id, Id),
+        /// The newer, untagged import of `LEDGER`: the newest of all.
+        newer: (Id, Id),
+    }
+
+    impl History {
+        /// Workspace A: 62 ordinary imports an hour apart, two more at one
+        /// identical time (a tie), and `LEDGER` twice under different roots,
+        /// the older a month before everything else and tagged `tax-2025`.
+        /// Workspace B: two imports of its own.
+        fn new() -> Self {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let signer = SigningKey::from_bytes(&[61; 32]);
+            let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+            let open = || CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+            let a = pile.collection("files", open()).unwrap();
+            let b = pile.collection("files-b", open()).unwrap();
+            let mut change = Fragment::empty();
+            for i in 0..ORDINARY {
+                change += import(
+                    &format!("/scans/batch-{i:02}.pdf"),
+                    BASE + i as f64 * HOUR,
+                    &[],
+                    &format!("scan {i}"),
+                )
+                .0;
+            }
+            for side in ["left", "right"] {
+                change += import(&format!("/tie/{side}.txt"), BASE + 30.5 * HOUR, &[], side).0;
+            }
+            let (older, older_id, older_root) = import(
+                LEDGER,
+                BASE - 30.0 * 24.0 * HOUR,
+                &["tax-2025"],
+                "ledger draft",
+            );
+            let (newer, newer_id, newer_root) =
+                import(LEDGER, BASE + 100.0 * HOUR, &[], "ledger final");
+            change += older;
+            change += newer;
+            pile.commit(a, &signer, change).unwrap();
+            let mut other = import("/elsewhere/one.txt", BASE, &[], "b one").0;
+            other += import("/elsewhere/two.txt", BASE + HOUR, &[], "b two").0;
+            pile.commit(b, &signer, other).unwrap();
+            let mut history = Self {
+                _file: file,
+                pile: Some(pile),
+                signer,
+                a,
+                b,
+                older: (older_id, older_root),
+                newer: (newer_id, newer_root),
+            };
+            for collection in [a, b] {
+                history.upkeep(collection);
+            }
+            history
+        }
+
+        fn pile(&mut self) -> &mut Pile {
+            self.pile.as_mut().unwrap()
+        }
+
+        /// The Files writer's own upkeep after a commit publishes the views
+        /// a workspace reads.
+        fn upkeep(&mut self, collection: Collection<SimpleArchive>) {
+            let signer = self.signer.clone();
+            pollster::block_on(crate::storage::ensure_downstream(
+                self.pile(),
+                collection,
+                &signer,
+            ))
+            .unwrap();
+        }
+
+        fn observe(&mut self, collection: Collection<SimpleArchive>) -> Rc<WorkspaceObservation> {
+            let signer = self.signer.clone();
+            let routes = CollectionRoutes::from([(DEFAULT_SCOPE_ID, collection.handle())]);
+            Rc::new(
+                pollster::block_on(WorkspaceObservation::observe(self.pile(), &signer, &routes))
+                    .unwrap(),
+            )
+        }
+
+        fn add(&mut self, path: &str, seconds: f64) {
+            let (fragment, _, _) = import(path, seconds, &[], path);
+            let (a, signer) = (self.a, self.signer.clone());
+            self.pile().commit(a, &signer, fragment).unwrap();
+            self.upkeep(a);
+        }
+    }
+
+    impl Drop for History {
+        fn drop(&mut self) {
+            if let Some(pile) = self.pile.take() {
+                pile.close().unwrap();
+            }
+        }
+    }
+
+    fn files(observation: &WorkspaceObservation) -> DatasetView<'_> {
+        observation
+            .loaded_context()
+            .dataset(SourceKey::Files)
+            .unwrap()
+    }
+
+    fn page(observation: &WorkspaceObservation, filter: &str, page: usize) -> FilesLive {
+        FilesLive::refresh(files(observation), &normalized_filter(filter), page)
+    }
+
+    #[test]
+    fn pages_cover_every_import_once_newest_first_with_the_tie_kept_together() {
+        let mut history = History::new();
+        let observation = history.observe(history.a);
+        let total = ORDINARY + 4;
+        let first = page(&observation, "", 0);
+        assert_eq!((first.total, first.matched, first.pages), (total, total, 4));
+        assert_eq!(first.rows.len(), PAGE_SIZE);
+        assert_eq!(first.rows[0].root, history.newer.1);
+        assert!(first.rows[0].is_reimport);
+
+        let mut seen = Vec::new();
+        for index in 0..first.pages {
+            let live = page(&observation, "", index);
+            assert_eq!(live.first, index * PAGE_SIZE);
+            seen.extend(
+                live.rows
+                    .iter()
+                    .map(|row| (row.imported_at, row.id, row.root, row.source_path.clone())),
+            );
+        }
+        assert_eq!(seen.len(), total);
+        let unique = seen.iter().collect::<BTreeSet<_>>();
+        assert_eq!(unique.len(), total, "a row was shown twice or skipped");
+        assert!(seen.windows(2).all(|pair| pair[0].0 >= pair[1].0));
+        let tie = seen
+            .iter()
+            .position(|row| row.3.starts_with("/tie/"))
+            .unwrap();
+        assert!(seen[tie + 1].3.starts_with("/tie/"));
+        assert_eq!(seen[tie].0, seen[tie + 1].0);
+        // The tie pages identically every time.
+        let again = (0..first.pages)
+            .flat_map(|index| page(&observation, "", index).rows)
+            .map(|row| (row.imported_at, row.id, row.root, row.source_path))
+            .collect::<Vec<_>>();
+        assert_eq!(again, seen);
+
+        // The older ledger import is the last row of the history, beyond
+        // the 60 the card used to keep, and still a re-import there.
+        let last = page(&observation, "", 99);
+        assert_eq!(last.key.page, 3);
+        assert_eq!(last.rows.len(), total - 3 * PAGE_SIZE);
+        let oldest = last.rows.last().unwrap();
+        assert_eq!((oldest.id, oldest.root), history.older);
+        assert!(oldest.is_reimport);
+        assert_eq!(oldest.tags, ["tax-2025"]);
+    }
+
+    #[test]
+    fn the_filter_reads_paths_tags_and_ids_across_the_whole_history() {
+        let mut history = History::new();
+        let observation = history.observe(history.a);
+        let total = ORDINARY + 4;
+
+        // Only the older import is tagged; its repeat badge still counts
+        // the untagged one.
+        let tagged = page(&observation, "  TAX-2025 ", 0);
+        assert_eq!((tagged.matched, tagged.total, tagged.pages), (1, total, 1));
+        assert_eq!((tagged.rows[0].id, tagged.rows[0].root), history.older);
+        assert!(tagged.rows[0].is_reimport);
+
+        let by_path = page(&observation, "Ledger-2025", 0);
+        assert_eq!(
+            by_path
+                .rows
+                .iter()
+                .map(|row| (row.root, row.is_reimport))
+                .collect::<Vec<_>>(),
+            [(history.newer.1, true), (history.older.1, true)]
+        );
+
+        let root_hex = id_hex(history.older.1);
+        let by_root = page(&observation, &root_hex[8..20].to_uppercase(), 0);
+        assert_eq!(by_root.rows.len(), 1);
+        assert_eq!(by_root.rows[0].root, history.older.1);
+
+        let import_hex = id_hex(history.older.0);
+        let by_import = page(&observation, &import_hex[..10], 0);
+        assert!(by_import.rows.iter().any(|row| row.id == history.older.0));
+        assert!(by_import.matched < total);
+
+        let scans = page(&observation, "/scans/", 0);
+        assert_eq!((scans.matched, scans.pages), (ORDINARY, 4));
+        assert!(scans.rows.iter().all(|row| !row.is_reimport));
+
+        let none = page(&observation, "no such import", 5);
+        assert_eq!((none.matched, none.total, none.pages), (0, total, 1));
+        assert!(none.rows.is_empty());
+        assert_eq!(none.key.page, 0);
+        assert_eq!(
+            none.newest.unwrap(),
+            page(&observation, "", 0).rows[0].imported_at
+        );
+    }
+
+    // ── The native widget ────────────────────────────────────────────
+
+    struct Stage {
+        observation: Rc<WorkspaceObservation>,
+        generation: u64,
+        open: bool,
+        actions: Vec<HostAction>,
+    }
+
+    /// A host over one fixed observation that records what OPEN asks for
+    /// instead of opening anything.
+    #[derive(Clone)]
+    struct Recording(Rc<RefCell<Stage>>);
+
+    impl Host for Recording {
+        fn with_context(
+            &self,
+            ctx: &mut CardCtx<'_>,
+            render: impl FnOnce(
+                &mut CardCtx<'_>,
+                WidgetContext<'_>,
+                u64,
+                &mut dyn FnMut(HostAction) -> Result<(), String>,
+            ),
+        ) {
+            let (observation, generation, open) = {
+                let stage = self.0.borrow();
+                (stage.observation.clone(), stage.generation, stage.open)
+            };
+            ctx.set_default_section_open(open);
+            let stage = self.0.clone();
+            render(
+                ctx,
+                observation.loaded_context(),
+                generation,
+                &mut |action| {
+                    stage.borrow_mut().actions.push(action);
+                    Ok(())
+                },
+            );
+        }
+    }
+
+    struct Window {
+        ctx: egui::Context,
+        notebook: GORBIE::Notebook,
+        stage: Rc<RefCell<Stage>>,
+        time: f64,
+    }
+
+    impl Window {
+        fn new(observation: Rc<WorkspaceObservation>, open: bool) -> Self {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
+            let stage = Rc::new(RefCell::new(Stage {
+                observation,
+                generation: 0,
+                open,
+                actions: Vec::new(),
+            }));
+            let host = Recording(stage.clone());
+            let notebook = GORBIE::NotebookConfig::new("Files history")
+                .without_editor()
+                .embedded(&ctx, move |nb| {
+                    compose_hosted(nb, Target::Files, host.clone())
+                });
+            Self {
+                ctx,
+                notebook,
+                stage,
+                time: 0.0,
+            }
+        }
+
+        /// One frame; the text it painted, with where.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            self.time += 0.1;
+            let output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(1_200.0, 6_000.0),
+                    )),
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| self.notebook.show(ui, None),
+            );
+            let mut texts = Vec::new();
+            fn visit(shape: &Shape, texts: &mut Vec<(String, Rect)>) {
+                match shape {
+                    Shape::Text(text) => texts.push((
+                        text.galley.text().to_owned(),
+                        text.galley.rect.translate(text.pos.to_vec2()),
+                    )),
+                    Shape::Vec(shapes) => shapes.iter().for_each(|shape| visit(shape, texts)),
+                    _ => {}
+                }
+            }
+            for shape in &output.shapes {
+                visit(&shape.shape, &mut texts);
+            }
+            texts
+        }
+
+        /// Frames until some painted text contains `expected`.
+        fn until(&mut self, expected: &str) -> Vec<(String, Rect)> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let texts = self.frame(Vec::new());
+                if texts.iter().any(|(text, _)| text.contains(expected)) {
+                    return texts;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing {expected:?} from {:?}",
+                    texts.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        fn click(&mut self, label: &str) {
+            let texts = self.until(label);
+            let (_, rect) = texts.iter().find(|(text, _)| text == label).unwrap();
+            let pos = rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            self.frame(vec![egui::Event::PointerMoved(pos), button(false)]);
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.to_owned())]);
+        }
+
+        fn shows(&mut self, text: &str) -> bool {
+            self.frame(Vec::new())
+                .iter()
+                .any(|(painted, _)| painted.contains(text))
+        }
+    }
+
+    fn refreshes() -> usize {
+        REFRESHES.with(|count| count.get())
+    }
+
+    #[test]
+    fn a_collapsed_card_reads_nothing_and_an_open_one_reads_once_per_change() {
+        let mut history = History::new();
+        let observation = history.observe(history.a);
+        let mut window = Window::new(observation, false);
+        let before = refreshes();
+        window.until("Files");
+        for _ in 0..10 {
+            window.frame(Vec::new());
+        }
+        assert_eq!(refreshes(), before, "a collapsed card read the history");
+        assert!(!window.shows("IMPORTS"));
+
+        window.click("Files");
+        window.until("66 IMPORTS");
+        let opened = refreshes();
+        assert!(opened > before);
+        for _ in 0..10 {
+            window.frame(Vec::new());
+        }
+        assert_eq!(refreshes(), opened, "an unchanged card re-read the history");
+    }
+
+    #[test]
+    fn an_older_tagged_import_is_found_opened_and_the_filter_resets() {
+        let mut history = History::new();
+        let observation = history.observe(history.a);
+        let mut window = Window::new(observation, true);
+        window.until("66 IMPORTS");
+        window.until("1\u{2013}20 OF 66");
+        // Page one holds the newer ledger import, not the tagged older one.
+        assert!(window.shows(LEDGER));
+        assert!(!window.shows("tax-2025"));
+
+        // The older ledger import is far beyond the first page; the filter
+        // finds it by its tag alone.
+        window.click("FILTER PATH, TAG OR ID");
+        window.type_text("tax-2025");
+        window.until("1 OF 66 IMPORTS MATCH");
+        assert!(window.shows(LEDGER));
+        assert!(window.shows("RE-IMPORT"));
+        assert!(window.shows("tax-2025"));
+        assert!(!window.shows("OLDER \u{25b6}"), "one match needs no pager");
+        window.click("OPEN \u{2197}");
+        assert_eq!(
+            window.stage.borrow().actions,
+            [HostAction::Entity(history.older.1)]
+        );
+
+        // × brings back the whole history at its newest page.
+        window.click("\u{00d7}");
+        window.until("66 IMPORTS");
+        window.until("1\u{2013}20 OF 66");
+
+        window.click("OLDER \u{25b6}");
+        window.until("21\u{2013}40 OF 66");
+        window.click("\u{25c0} NEWER");
+        window.until("1\u{2013}20 OF 66");
+
+        // No match says so and offers the way back.
+        window.click("FILTER PATH, TAG OR ID");
+        window.type_text("nothing-like-this");
+        window.until("No imports match \u{201c}nothing-like-this\u{201d}.");
+        window.until("0 OF 66 IMPORTS MATCH");
+        window.click("SHOW ALL");
+        window.until("66 IMPORTS");
+        assert_eq!(window.stage.borrow().actions.len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_shows_a_new_import_and_another_workspace_starts_clean() {
+        let mut history = History::new();
+        let observation = history.observe(history.a);
+        let mut window = Window::new(observation, true);
+        window.until("66 IMPORTS");
+        window.click("FILTER PATH, TAG OR ID");
+        window.type_text("ledger");
+        window.until("2 OF 66 IMPORTS MATCH");
+
+        // A new commit in the same workspace: the same filter re-reads it.
+        history.add("/archive/ledger-2026.pdf", BASE + 200.0 * HOUR);
+        window.stage.borrow_mut().observation = history.observe(history.a);
+        window.until("3 OF 67 IMPORTS MATCH");
+        assert!(window.shows("/archive/ledger-2026.pdf"));
+
+        // Another workspace is a new selection generation: nothing of A's
+        // filter, page or rows carries over.
+        {
+            let mut stage = window.stage.borrow_mut();
+            stage.observation = history.observe(history.b);
+            stage.generation = 1;
+        }
+        window.until("2 IMPORTS");
+        assert!(window.shows("FILTER PATH, TAG OR ID"));
+        assert!(!window.shows("ledger"));
+        assert!(window.shows("/elsewhere/two.txt"));
+    }
+
+    /// PNGs of the card over the synthetic history to $FILES_CAPTURE_DIR.
+    /// Needs a wgpu adapter (lavapipe is enough), so it runs only when
+    /// asked: `cargo test ... capture_files_history -- --ignored`.
+    #[test]
+    #[ignore]
+    fn capture_files_history() {
+        let dir = std::path::PathBuf::from(std::env::var("FILES_CAPTURE_DIR").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut history = History::new();
+        let observation = history.observe(history.a);
+        for (name, filter, page) in [
+            ("newest", "", 0),
+            ("page-4", "", 3),
+            ("tag-tax-2025", "tax-2025", 0),
+            ("path-ledger", "ledger", 0),
+            ("no-match", "nothing-like-this", 0),
+        ] {
+            let observation = observation.clone();
+            let mut written = 0;
+            GORBIE::NotebookConfig::new(format!("files capture {name}"))
+                .capture(
+                    GORBIE::CaptureOptions {
+                        pixels_per_point: 1.0,
+                        settle_timeout: Duration::from_millis(3_000),
+                    },
+                    move |nb| {
+                        let observation = observation.clone();
+                        nb.state(
+                            "files",
+                            move || FilesViewer {
+                                filter: filter.to_owned(),
+                                page,
+                                ..FilesViewer::default()
+                            },
+                            move |ctx, panel| {
+                                panel.render_with_file_action(ctx, files(&observation), |_| Ok(()))
+                            },
+                        );
+                    },
+                    |image| {
+                        let path = dir.join(format!(
+                            "files-{name}-card{}-tile{}.png",
+                            image.card_index, image.tile_index
+                        ));
+                        std::fs::write(&path, &image.bytes)?;
+                        written += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(written > 0);
+        }
     }
 }
