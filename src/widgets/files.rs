@@ -978,21 +978,26 @@ impl FolderPage {
         let page = page.min(edges.len().saturating_sub(1) / FOLDER_PAGE);
         let more = edges.len() > (page + 1) * FOLDER_PAGE;
         let mut entries = Vec::new();
-        for (child, handle) in edges.into_iter().skip(page * FOLDER_PAGE).take(FOLDER_PAGE) {
+        let start = page * FOLDER_PAGE;
+        for (index, &(child, handle)) in edges.iter().enumerate().skip(start).take(FOLDER_PAGE) {
+            // Equal child ids are adjacent, even across a page boundary.
+            let aliases = (index > 0 && edges[index - 1].0 == child)
+                || edges.get(index + 1).is_some_and(|edge| edge.0 == child);
             let name = handle.and_then(|h| {
                 let text: anybytes::View<str> = dataset.reader.get(h).ok()?;
                 Some(text.to_string())
             });
-            entries.push((!is_directory(dataset, child), name, child, handle));
+            entries.push((!is_directory(dataset, child), name, child, handle, aliases));
         }
         entries.sort();
         let entries = entries
             .into_iter()
-            .map(|(leaf, name, child, handle)| {
+            .map(|(leaf, name, child, handle, aliases)| {
                 let kind = if !leaf {
                     EntryKind::Directory
                 } else {
-                    // Inspect handles only. OPEN cannot choose among several contents.
+                    // OPEN carries just the entity. The exporter could otherwise
+                    // pick a different name (even a different extension) or body.
                     let count = find!(
                         content: ContentHandle,
                         pattern!(dataset.facts, [{
@@ -1004,6 +1009,7 @@ impl FolderPage {
                     .count();
                     match count {
                         0 => EntryKind::Unavailable("Missing file"),
+                        1 if aliases => EntryKind::Unavailable("Multiple names"),
                         1 if name.is_some() => EntryKind::File,
                         1 => EntryKind::Unavailable("Unavailable"),
                         _ => EntryKind::Unavailable("Multiple contents"),
@@ -2027,6 +2033,27 @@ mod history_tests {
     }
 
     #[test]
+    fn a_leaf_with_two_names_shows_both_without_offering_an_ambiguous_open() {
+        let mut history = History::new();
+        let file = document("report.csv", "one");
+        let id = file.root().unwrap();
+        let mut change = saved(folder("Reports", file), BASE);
+        let alias: NameHandle = change.put("report.txt".to_owned());
+        change += entity! { ExclusiveId::force_ref(&id) @ file::name: alias };
+        let mut window = Window::new(history.publish(change), true);
+        window.click("▶ Saved folder");
+        let rows = window.until("report.csv");
+        assert!(rows.iter().any(|(s, _)| s.starts_with("report.txt")));
+        assert_eq!(
+            rows.iter().filter(|(s, _)| s == "Multiple names").count(),
+            2
+        );
+        // The dated root keeps its original OPEN. Neither leaf has one.
+        assert_eq!(rows.iter().filter(|(s, _)| s == "OPEN ↗").count(), 1);
+        assert!(window.stage.borrow().actions.is_empty());
+    }
+
+    #[test]
     fn saved_folder_distinguishes_empty_missing_and_cycle() {
         let mut history = History::new();
         let empty = folder("Empty", Fragment::empty());
@@ -2064,7 +2091,12 @@ mod history_tests {
         let change = entity! { ExclusiveId::force_ref(&month_id) @ file::children*: added };
         window.stage.borrow_mut().observation = history.publish(change);
         window.until("added.txt");
-        assert_eq!(window.position("OPEN ↗", 1), pos);
+        // The glyph can shift fractionally while layout settles. The original
+        // pointer must still be over the replacement action at release.
+        let mut buttons = window.until("OPEN ↗");
+        buttons.retain(|(text, _)| text == "OPEN ↗");
+        buttons.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        assert!(buttons[1].1.contains(pos));
         window.pointer(pos, false);
         assert!(window.stage.borrow().actions.is_empty());
         window.click_at("OPEN ↗", 1);
