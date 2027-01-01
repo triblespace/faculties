@@ -1908,6 +1908,38 @@ mod history_tests {
     }
 
     #[test]
+    fn both_dates_can_open_their_own_copy_at_the_same_nested_path() {
+        let mut history = History::new();
+        let older = document("invoice.txt", "December draft");
+        let newer = document("invoice.txt", "January revision");
+        let old_file = older.root().unwrap();
+        let new_file = newer.root().unwrap();
+        assert_ne!(old_file, new_file);
+        let old_folder = folder("Suppliers", older);
+        let new_folder = folder("Suppliers", newer);
+        let old_label = format!("▶ Suppliers · {:.8}", id_hex(old_folder.root().unwrap()));
+        let new_label = format!("▶ Suppliers · {:.8}", id_hex(new_folder.root().unwrap()));
+        let imports = saved(folder("Rechnungen", old_folder), BASE - HOUR)
+            + saved(folder("Rechnungen", new_folder), BASE);
+        let mut window = Window::new(history.publish(imports), true);
+        window.until("2 IMPORTS");
+        window.click_at("▶ Saved folder", 1);
+        window.click(&old_label);
+        window.until(&format!("invoice.txt · {:.8}", id_hex(old_file)));
+        assert!(!window.shows(&new_label));
+        window.click("▶ Saved folder");
+        window.click(&new_label);
+        window.until(&format!("invoice.txt · {:.8}", id_hex(new_file)));
+        // The root OPEN precedes its leaf on each dated card.
+        window.click_at("OPEN ↗", 3);
+        window.click_at("OPEN ↗", 1);
+        assert_eq!(
+            window.stage.borrow().actions,
+            [HostAction::Entity(old_file), HostAction::Entity(new_file)]
+        );
+    }
+
+    #[test]
     fn saved_folder_distinguishes_empty_missing_and_cycle() {
         let mut history = History::new();
         let empty = folder("Empty", Fragment::empty());
@@ -2125,7 +2157,8 @@ mod history_tests {
         );
         let month = march.root().unwrap();
         let tree = folder("Rechnungen", march + folder("April", Fragment::empty()));
-        let folders = history.publish(saved(tree.clone(), BASE) + saved(tree, BASE + HOUR));
+        let earlier = folder("Rechnungen", folder("March", document("invoice.txt", "earlier")));
+        let folders = history.publish(saved(earlier, BASE - HOUR) + saved(tree, BASE));
         let root_key = page(&folders, "", 0).rows[0].occurrence();
         let name: Blob<UTF8String> = "March".to_blob();
         let month_key = root_key.with((month, Some(name.get_handle().raw)));
