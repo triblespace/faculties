@@ -277,7 +277,8 @@ fn say_queues_literal_speech_for_the_running_owner_without_bot_credentials() -> 
         json!({"channel_id":CHANNEL,"persona":"test-speaker","text":"@-",
             "options":{"direction":"Gently","cfg_scale":2.0}}),
     )?;
-    let pending = ops.unsettled_speech(CHANNEL)?;
+    let place = discord::SayPlace::channel(CHANNEL);
+    let pending = ops.unsettled_speech(&place)?;
     assert_eq!(pending.len(), 1);
     let say = &pending[0];
     assert_eq!(say.text, "@-");
@@ -286,15 +287,15 @@ fn say_queues_literal_speech_for_the_running_owner_without_bot_credentials() -> 
     assert!(say.started_at.is_none());
     assert!(result.contains(&format!("{:X}", say.request)));
     assert!(result.contains("queued"));
-    assert!(ops.unsettled_speech("2")?.is_empty());
+    assert!(ops.unsettled_speech(&discord::SayPlace::channel("2"))?.is_empty());
     ops.record_speech(say.request, discord::SayOutcome::Played)?;
-    assert!(ops.unsettled_speech(CHANNEL)?.is_empty());
+    assert!(ops.unsettled_speech(&place)?.is_empty());
     call(
         &mcp,
         "discord_say",
         json!({"channel_id":CHANNEL,"persona":"test-speaker","text":"Hello","guild":"3"}),
     )?;
-    let next = ops.unsettled_speech(CHANNEL)?;
+    let next = ops.unsettled_speech(&place)?;
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].text, "Hello");
     assert!(next[0].options.is_default());
