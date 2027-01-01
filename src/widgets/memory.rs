@@ -339,7 +339,10 @@ impl MemoryViewer {
             Some(l) => l.cached_revision != dataset.revision,
         };
         if need_refresh {
-            self.snapshot = Some(MemorySnapshot::refresh(dataset));
+            let snapshot = MemorySnapshot::refresh(dataset);
+            self.full_text_open
+                .retain(|key| snapshot.chunks.iter().any(|row| row.telling() == *key));
+            self.snapshot = Some(snapshot);
         }
 
         ctx.section("Memory", |ctx| {
@@ -509,29 +512,31 @@ fn render_chunk_card(ui: &mut egui::Ui, chunk: &ChunkRow, full_text_open: &mut H
                     // text is one click away, collapsed by default.
                     if preview_clips(&chunk.summary) {
                         let telling = chunk.telling();
-                        let is_open = full_text_open.contains(&telling);
-                        let response = egui::CollapsingHeader::new(
-                            egui::RichText::new(full_text_label(&chunk.summary))
-                                .monospace()
-                                .small()
-                                .strong()
-                                .color(body_muted),
-                        )
-                        .id_salt(("memory-full-text", telling))
-                        .open(Some(is_open))
-                        .show(ui, |ui| {
+                        let mut open = full_text_open.contains(&telling);
+                        // The panel owns disclosure. Do not retain a second,
+                        // animated copy in the shared egui context.
+                        if ui
+                            .toggle_value(
+                                &mut open,
+                                egui::RichText::new(full_text_label(&chunk.summary))
+                                    .monospace()
+                                    .small()
+                                    .strong(),
+                            )
+                            .changed()
+                        {
+                            if open {
+                                full_text_open.insert(telling);
+                            } else {
+                                full_text_open.remove(&telling);
+                            }
+                        }
+                        if open {
                             ui.label(
                                 egui::RichText::new(chunk.summary.as_str())
                                     .size(13.0)
                                     .color(body_text),
                             );
-                        });
-                        if response.header_response.clicked() {
-                            if is_open {
-                                full_text_open.remove(&telling);
-                            } else {
-                                full_text_open.insert(telling);
-                            }
                         }
                     }
 
