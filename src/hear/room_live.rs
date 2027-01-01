@@ -17,7 +17,8 @@ pub enum RoomHearingModelSource {
 }
 #[derive(Clone, Debug)]
 pub struct RoomHearingOptions {
-    pub soma_url: String,
+    /// Where the room's microphone frames come from.
+    pub mic: RoomMicSource,
     pub from: String,
     pub to: String,
     pub header: String,
@@ -52,6 +53,39 @@ pub struct RoomHearingHealth {
 pub struct RoomHearingSession {
     pub storage: Storage,
     pub options: RoomHearingOptions,
+    /// The capture sessions an organ delivers, for [`RoomMicSource::Organ`].
+    pub organ: Option<OrganMicFeed>,
+}
+
+/// Where the room's microphone frames come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomMicSource {
+    /// Pull Soma's HTTP capture at this origin (and poll its
+    /// `/audio/direction` during speech).
+    Soma(String),
+    /// Take the capture sessions the body pushes into the owner's organ
+    /// over `organ-live/1` (a [`OrganMicFeed`] on the session), from the
+    /// sender with this endpoint id.
+    Organ { sender: String },
+}
+
+/// One capture subscription the body pushed: its records in order, each the
+/// complete Soma capture record (16-byte header and PCM), exactly as the HTTP
+/// capture serves it. The session ends when `records` disconnects.
+pub struct MicSession {
+    pub sender: String,
+    pub records: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+/// Capture sessions as they begin, one after another.
+pub type OrganMicFeed = std::sync::mpsc::Receiver<MicSession>;
+
+impl RoomHearingSession {
+    /// Attach the organ's capture sessions ([`RoomMicSource::Organ`]).
+    pub fn with_organ_feed(mut self, feed: OrganMicFeed) -> Self {
+        self.organ = Some(feed);
+        self
+    }
 }
 
 pub fn validate_soma_url(value: &str) -> Result<()> {
@@ -70,7 +104,13 @@ pub fn validate_soma_url(value: &str) -> Result<()> {
 }
 impl RoomHearingOptions {
     pub fn validate(&self) -> Result<()> {
-        validate_soma_url(&self.soma_url)?;
+        match &self.mic {
+            RoomMicSource::Soma(url) => validate_soma_url(url)?,
+            RoomMicSource::Organ { sender } => ensure!(
+                !sender.trim().is_empty(),
+                "an organ microphone needs its sender's endpoint id"
+            ),
+        }
         ensure!(
             !self.from.trim().is_empty() && !self.to.trim().is_empty(),
             "room sender and recipient are required"
@@ -110,7 +150,11 @@ pub fn prepare_validated(
         !needs_models || storage.models_collection().is_some(),
         "room hearing workspace has no models role"
     );
-    Ok(RoomHearingSession { storage, options })
+    Ok(RoomHearingSession {
+        storage,
+        options,
+        organ: None,
+    })
 }
 pub fn prepare(storage: Storage, options: RoomHearingOptions) -> Result<RoomHearingSession> {
     let session = prepare_validated(storage, options)?;
@@ -153,110 +197,180 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
         .build()?;
     let mut delay = session.options.reconnect_backoff_ms;
     while !stop.load(Ordering::Relaxed) {
-        let result: Result<()> = (|| {
-            let request = client
-                .get(format!(
-                    "{}{}",
-                    session.options.soma_url.trim_end_matches('/'),
-                    soma_client::capture_path()
-                ))
-                .send();
-            let mut response = rt
-                .block_on(cancellable(request, stop))?
-                .context("open Soma capture")?
-                .error_for_status()?;
-            ensure!(
-                response
+        let mut delay_reset = false;
+        let result: Result<()> = match &session.options.mic {
+            RoomMicSource::Soma(soma_url) => (|| {
+                let request = client
+                    .get(format!(
+                        "{}{}",
+                        soma_url.trim_end_matches('/'),
+                        soma_client::capture_path()
+                    ))
+                    .send();
+                let mut response = rt
+                    .block_on(cancellable(request, stop))?
+                    .context("open Soma capture")?
+                    .error_for_status()?;
+                ensure!(
+                    response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(soma_client::CONTENT_TYPE),
+                    "invalid Soma content type"
+                );
+                ensure!(
+                    response
+                        .headers()
+                        .get(soma_client::FRAME_SAMPLES_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(soma_client::FRAME_SAMPLES.to_string().as_str()),
+                    "invalid Soma frame size"
+                );
+                let start = response
                     .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    == Some(soma_client::CONTENT_TYPE),
-                "invalid Soma content type"
-            );
-            ensure!(
-                response
-                    .headers()
-                    .get(soma_client::FRAME_SAMPLES_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                    == Some(soma_client::FRAME_SAMPLES.to_string().as_str()),
-                "invalid Soma frame size"
-            );
-            let start = response
-                .headers()
-                .get(soma_client::FRAME_START_HEADER)
-                .context("missing Soma stream start")?
-                .to_str()?;
-            let (mut frame, mut sample) = soma_client::parse_start(start)?;
-            listener.segmenter.reset_stream().map_err(Fatal)?;
-            listener.bearing.reset();
-            listener.active_frames_in_burst = 0;
-            listener.stream_origin_ms = Some(super::now_ms()?);
-            health.state = RoomHearingState::Listening;
-            health.last_error = None;
-            on_health(&health);
-            let mut pending = Vec::new();
-            loop {
-                let chunk = rt
-                    .block_on(cancellable(response.chunk(), stop))??
-                    .context("Soma stream ended")?;
-                pending.extend_from_slice(&chunk);
-                let mut consumed = 0;
-                while pending.len() - consumed >= soma_client::RECORD_BYTES {
+                    .get(soma_client::FRAME_START_HEADER)
+                    .context("missing Soma stream start")?
+                    .to_str()?;
+                let (mut frame, mut sample) = soma_client::parse_start(start)?;
+                listener.segmenter.reset_stream().map_err(Fatal)?;
+                listener.bearing.reset();
+                listener.active_frames_in_burst = 0;
+                listener.stream_origin_ms = Some(super::now_ms()?);
+                health.state = RoomHearingState::Listening;
+                health.last_error = None;
+                on_health(&health);
+                let mut pending = Vec::new();
+                loop {
+                    let chunk = rt
+                        .block_on(cancellable(response.chunk(), stop))??
+                        .context("Soma stream ended")?;
+                    pending.extend_from_slice(&chunk);
+                    let mut consumed = 0;
+                    while pending.len() - consumed >= soma_client::RECORD_BYTES {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let end = consumed + soma_client::RECORD_BYTES;
+                        let mut decoder = soma_client::FrameDecoder::starting_at(
+                            &pending[consumed..end],
+                            frame,
+                            sample,
+                        );
+                        let decoded = decoder.next_frame()?;
+                        frame += 1;
+                        sample += soma_client::FRAME_SAMPLES as u64;
+                        consumed = end;
+                        // Model/publication errors are not recoverable transport failures.
+                        let direction = if listener.cfg.poll_direction
+                            && frame % listener.cfg.direction_poll_frames.max(1) as u64 == 0
+                        {
+                            let request = async {
+                                client
+                                    .get(format!(
+                                        "{}{}",
+                                        soma_url.trim_end_matches('/'),
+                                        soma_client::audio_direction::PATH
+                                    ))
+                                    .send()
+                                    .await?
+                                    .error_for_status()?
+                                    .json::<Option<soma_client::audio_direction::Reading>>()
+                                    .await
+                            };
+                            rt.block_on(async {
+                                tokio::time::timeout(Duration::from_millis(250), request).await
+                            })
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        delay_reset |= 0 < hear(
+                            &mut listener,
+                            &mut collector,
+                            &mut sink,
+                            &mut health,
+                            &mut on_health,
+                            &decoded.samples,
+                            direction,
+                        )?;
+                    }
+                    pending.drain(..consumed);
+                }
+            })(),
+            RoomMicSource::Organ { .. } => (|| {
+                let feed = session
+                    .organ
+                    .as_ref()
+                    .context("an organ microphone needs its capture feed")
+                    .map_err(Fatal)?;
+                let mic = loop {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    let end = consumed + soma_client::RECORD_BYTES;
-                    let mut decoder = soma_client::FrameDecoder::starting_at(
-                        &pending[consumed..end],
-                        frame,
-                        sample,
-                    );
-                    let decoded = decoder.next_frame()?;
-                    frame += 1;
-                    sample += soma_client::FRAME_SAMPLES as u64;
-                    consumed = end;
-                    // Model/publication errors are not recoverable transport failures.
-                    let direction = if listener.cfg.poll_direction
-                        && frame % listener.cfg.direction_poll_frames.max(1) as u64 == 0
-                    {
-                        let request = async {
-                            client
-                                .get(format!(
-                                    "{}{}",
-                                    session.options.soma_url.trim_end_matches('/'),
-                                    soma_client::audio_direction::PATH
-                                ))
-                                .send()
-                                .await?
-                                .error_for_status()?
-                                .json::<Option<soma_client::audio_direction::Reading>>()
-                                .await
-                        };
-                        rt.block_on(async {
-                            tokio::time::timeout(Duration::from_millis(250), request).await
-                        })
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .flatten()
-                    } else {
-                        None
-                    };
-                    let utterances = listener
-                        .push_frame(&decoded.samples, direction)
-                        .map_err(Fatal)?;
-                    for utterance in utterances {
-                        delay = session.options.reconnect_backoff_ms;
-                        health.utterances_observed += 1;
-                        if let RoomTableAction::Wake(batch) = collector.observe(utterance) {
-                            sink.on_wake(batch).map_err(Fatal)?;
-                            health.wakes_emitted += 1;
+                    match feed.recv_timeout(Duration::from_millis(25)) {
+                        Ok(mic) => break mic,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(Fatal(anyhow::anyhow!("the organ feed closed")).into());
                         }
-                        on_health(&health);
                     }
+                };
+                listener.segmenter.reset_stream().map_err(Fatal)?;
+                listener.bearing.reset();
+                listener.active_frames_in_burst = 0;
+                listener.stream_origin_ms = Some(super::now_ms()?);
+                health.state = RoomHearingState::Listening;
+                health.last_error = None;
+                on_health(&health);
+                // The first record says where the body's clock is; every
+                // later one must follow it exactly, as on the HTTP stream.
+                let mut next: Option<(u64, u64)> = None;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let record = match mic.records.recv_timeout(Duration::from_millis(25)) {
+                        Ok(record) => record,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            bail!("the capture session from {} ended", mic.sender)
+                        }
+                    };
+                    ensure!(
+                        record.len() == soma_client::RECORD_BYTES,
+                        "an organ capture record of {} bytes, not {}",
+                        record.len(),
+                        soma_client::RECORD_BYTES
+                    );
+                    let (frame, sample) = match next {
+                        Some(next) => next,
+                        None => (
+                            u64::from_le_bytes(record[..8].try_into()?),
+                            u64::from_le_bytes(record[8..16].try_into()?),
+                        ),
+                    };
+                    let decoded =
+                        soma_client::FrameDecoder::starting_at(&record[..], frame, sample)
+                            .next_frame()?;
+                    next = Some((frame + 1, sample + soma_client::FRAME_SAMPLES as u64));
+                    delay_reset |= 0 < hear(
+                        &mut listener,
+                        &mut collector,
+                        &mut sink,
+                        &mut health,
+                        &mut on_health,
+                        &decoded.samples,
+                        None,
+                    )?;
                 }
-                pending.drain(..consumed);
-            }
-        })();
+            })(),
+        };
+        if delay_reset {
+            delay = session.options.reconnect_backoff_ms;
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -290,6 +404,31 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
     health.state = RoomHearingState::Stopped;
     on_health(&health);
     Ok(())
+}
+/// One microphone frame through the room pipeline, and whatever utterances it
+/// completes through the table collector to the sink; returns how many it
+/// completed. Model and publication failures are fatal, never a transport
+/// retry.
+fn hear<B: RoomHearBackend>(
+    listener: &mut RoomListener<B>,
+    collector: &mut RoomTableCollector,
+    sink: &mut MessageRoomTableSink,
+    health: &mut RoomHearingHealth,
+    on_health: &mut impl FnMut(&RoomHearingHealth),
+    samples: &[f32],
+    direction: Option<soma_client::audio_direction::Reading>,
+) -> Result<usize> {
+    let utterances = listener.push_frame(samples, direction).map_err(Fatal)?;
+    let completed = utterances.len();
+    for utterance in utterances {
+        health.utterances_observed += 1;
+        if let RoomTableAction::Wake(batch) = collector.observe(utterance) {
+            sink.on_wake(batch).map_err(Fatal)?;
+            health.wakes_emitted += 1;
+        }
+        on_health(health);
+    }
+    Ok(completed)
 }
 #[derive(Debug)]
 struct Fatal(anyhow::Error);
@@ -401,7 +540,7 @@ mod tests {
     }
     fn options(url: String) -> RoomHearingOptions {
         RoomHearingOptions {
-            soma_url: url,
+            mic: RoomMicSource::Soma(url),
             from: "listener".into(),
             to: "table".into(),
             header: String::new(),
