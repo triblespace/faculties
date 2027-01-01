@@ -6209,3 +6209,336 @@ pub fn neg_borrowed_and_wrong_wrapper_shadowing(
         );
     }
 }
+
+#[test]
+fn code_navigate_sound_index_range_and_map_resolution() {
+    let idx_rs = r#"pub fn offset() -> usize {
+    0
+}
+"#;
+    let types_rs = r#"pub struct Item;
+impl Item {
+    pub fn len(&self) -> usize {
+        7
+    }
+}
+
+pub struct Other;
+impl Other {
+    pub fn len(&self) -> usize {
+        9
+    }
+}
+
+pub struct Width;
+impl std::ops::Add<Width> for usize {
+    type Output = std::ops::Range<usize>;
+    fn add(self, _: Width) -> Self::Output {
+        self..self + 1
+    }
+}
+
+pub struct Key;
+impl std::ops::Index<&Key> for std::collections::HashMap<usize, Item> {
+    type Output = Other;
+    fn index(&self, _: &Key) -> &Other {
+        &Other
+    }
+}
+
+pub struct Span;
+impl Span {
+    pub fn len(&self) -> std::ops::Range<usize> {
+        0..1
+    }
+}
+
+pub trait ArrLen {
+    fn len(self) -> std::ops::Range<usize>;
+}
+impl ArrLen for &[Item; 2] {
+    fn len(self) -> std::ops::Range<usize> {
+        0..1
+    }
+}
+"#;
+    let caller_rs = r#"use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::{Range, RangeFull};
+use std::slice::SliceIndex;
+use crate::idx;
+use crate::types::{ArrLen, Item, Key, Span, Width};
+
+pub fn pos_scalar_and_subslice(
+    v: &[Item],
+    vd: &VecDeque<Item>,
+    arr: [Item; 2],
+    i: usize,
+    x: u32,
+) -> usize {
+    let a = v[0].len();
+    let b = v[i].len();
+    let c = v[i + 1].len();
+    let d = v[x as usize].len();
+    let mut j = i;
+    if i > 0 {
+        j = 0;
+    }
+    let e = v[j].len();
+    let f = v[..][0].len();
+    let mut g = 0;
+    for elem in &v[0..1] {
+        g += elem.len();
+    }
+    let r_then_scalar = {
+        let k = 0..1;
+        let _slice_len = v[k].len();
+        let k = 0usize;
+        v[k].len()
+    };
+    let h = vd[0].len();
+    let k = arr[1].len();
+    let m = v[idx::offset()].len();
+    a + b + c + d + e + f + g + r_then_scalar + h + k + m
+}
+
+pub fn pos_map_std_keys_and_iter(
+    m_usize: &HashMap<usize, Item>,
+    m_range: &HashMap<Range<usize>, Item>,
+    m_full: &HashMap<RangeFull, Item>,
+    m_str: &BTreeMap<String, Item>,
+) -> usize {
+    let a = m_usize[&0].len();
+    let b = m_range[&(0..1)].len();
+    let c = m_full[&(..)].len();
+    let d = m_str["k"].len();
+    let mut e = 0;
+    for (_k, item) in m_usize {
+        e += item.len();
+    }
+    a + b + c + d + e
+}
+
+pub fn neg_ranges_custom_add_and_shadowing<I: SliceIndex<[Item], Output = [Item]>>(
+    v: &[Item],
+    arr: &[Item; 2],
+    i: usize,
+    r: Range<usize>,
+    gen_idx: I,
+    s: Span,
+    m_usize: &HashMap<usize, Item>,
+) -> usize {
+    let a = v[0..1].len();
+    let b = v[..].len();
+    let c = v[r].len();
+    let bound_r = 0..1;
+    let d = v[bound_r].len();
+    let e = v[Range { start: 0, end: 1 }].len();
+    let f = v[i + Width].len();
+    let g = v[s.len()].len();
+    let h = v[gen_idx].len();
+    let k = v[arr.len()].len();
+    let m = m_usize[&Key].len();
+    let n = {
+        let late: usize = 0..1;
+        let out = v[late].len();
+        #[allow(non_camel_case_types)]
+        type usize = Range<std::primitive::usize>;
+        out
+    };
+    a + b + c + d + e + f + g + h + k + m + n
+}
+
+pub mod shadow_usize_use {
+    use super::Item;
+    use std::ops::Range as usize;
+    pub fn hidden(
+        v: &[Item],
+        r: usize<core::primitive::usize>,
+    ) -> core::primitive::usize {
+        v[r].len()
+    }
+}
+
+pub mod shadow_rangefull_use {
+    use super::Item;
+    pub use std::ops::RangeFull as usize;
+    pub fn hidden_full(v: &[Item], r: usize) -> core::primitive::usize {
+        v[r].len()
+    }
+}
+
+pub mod shadow_rangefull_glob {
+    use super::Item;
+    use super::shadow_rangefull_use::*;
+    pub fn hidden_glob(v: &[Item], r: usize) -> core::primitive::usize {
+        v[r].len()
+    }
+}
+"#;
+    let fixture = Fixture::new(vec![
+        ("Cargo.toml", MANIFEST.to_owned()),
+        (
+            "src/lib.rs",
+            "pub mod idx;\npub mod types;\npub mod caller;\n".to_owned(),
+        ),
+        ("src/idx.rs", idx_rs.to_owned()),
+        ("src/types.rs", types_rs.to_owned()),
+        ("src/caller.rs", caller_rs.to_owned()),
+    ]);
+
+    // Verify the entire fixture compiles cleanly under rustc --edition=2024 -D warnings!
+    let rustc_out = std::process::Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=idx_soundness_check",
+            "-D",
+            "warnings",
+            "--emit=metadata",
+            "-o",
+        ])
+        .arg(fixture.repo.join("idx_soundness_check.rmeta"))
+        .arg(fixture.repo.join("src/lib.rs"))
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        rustc_out.status.success(),
+        "index soundness fixture must compile cleanly under rustc -D warnings:\n{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+    let _ = fs::remove_file(fixture.repo.join("idx_soundness_check.rmeta"));
+
+    fixture.ingest();
+    let code = fixture.code();
+    let rev = fixture.at_head();
+
+    let item_len = bound(&code.definition(&select("src/types.rs:3:12"), &rev).unwrap());
+
+    let call_sel = |fn_name: &str, needle: &str, occ: usize| -> Selection {
+        let fn_pat = format!("fn {fn_name}");
+        let fn_off = caller_rs
+            .find(&fn_pat)
+            .unwrap_or_else(|| panic!("missing {fn_pat}"));
+        let sub = &caller_rs[fn_off..];
+        let mut search_from = 0usize;
+        let mut found_rel = None;
+        for _ in 0..=occ {
+            let p = sub[search_from..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} (#{occ}) in {fn_name}"));
+            found_rel = Some(search_from + p);
+            search_from = search_from + p + needle.len();
+        }
+        let rel = found_rel.unwrap();
+        let m_rel = needle
+            .rfind(".len(")
+            .map(|p| p + 1)
+            .unwrap_or_else(|| panic!("missing .len( in {needle}"));
+        let byte_idx = fn_off + rel + m_rel;
+        let line_no = caller_rs[..byte_idx]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        let line_start = caller_rs[..byte_idx].rfind('\n').map_or(0, |i| i + 1);
+        let col = byte_idx - line_start + 1;
+        select(&format!("src/caller.rs:{line_no}:{col}"))
+    };
+
+    for (fn_name, needle, occ) in [
+        ("pos_scalar_and_subslice", "v[0].len()", 0),
+        ("pos_scalar_and_subslice", "v[i].len()", 0),
+        ("pos_scalar_and_subslice", "v[i + 1].len()", 0),
+        ("pos_scalar_and_subslice", "v[x as usize].len()", 0),
+        ("pos_scalar_and_subslice", "v[j].len()", 0),
+        ("pos_scalar_and_subslice", "v[..][0].len()", 0),
+        ("pos_scalar_and_subslice", "elem.len()", 0),
+        ("pos_scalar_and_subslice", "v[k].len()", 1),
+        ("pos_scalar_and_subslice", "vd[0].len()", 0),
+        ("pos_scalar_and_subslice", "arr[1].len()", 0),
+        ("pos_scalar_and_subslice", "v[idx::offset()].len()", 0),
+        ("pos_map_std_keys_and_iter", "m_usize[&0].len()", 0),
+        ("pos_map_std_keys_and_iter", "m_range[&(0..1)].len()", 0),
+        ("pos_map_std_keys_and_iter", "m_full[&(..)].len()", 0),
+        ("pos_map_std_keys_and_iter", "m_str[\"k\"].len()", 0),
+        ("pos_map_std_keys_and_iter", "item.len()", 0),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, occ), &rev)
+            .unwrap();
+        assert_eq!(
+            bound(&def),
+            item_len,
+            "{fn_name} ({needle}) must resolve to Item::len, got {:?}",
+            def.answers
+        );
+    }
+
+    for (fn_name, needle, occ) in [
+        ("pos_scalar_and_subslice", "v[k].len()", 0),
+        ("neg_ranges_custom_add_and_shadowing", "v[0..1].len()", 0),
+        ("neg_ranges_custom_add_and_shadowing", "v[..].len()", 0),
+        ("neg_ranges_custom_add_and_shadowing", "v[r].len()", 0),
+        ("neg_ranges_custom_add_and_shadowing", "v[bound_r].len()", 0),
+        (
+            "neg_ranges_custom_add_and_shadowing",
+            "v[Range { start: 0, end: 1 }].len()",
+            0,
+        ),
+        (
+            "neg_ranges_custom_add_and_shadowing",
+            "v[i + Width].len()",
+            0,
+        ),
+        ("neg_ranges_custom_add_and_shadowing", "v[s.len()].len()", 0),
+        ("neg_ranges_custom_add_and_shadowing", "v[gen_idx].len()", 0),
+        (
+            "neg_ranges_custom_add_and_shadowing",
+            "v[arr.len()].len()",
+            0,
+        ),
+        (
+            "neg_ranges_custom_add_and_shadowing",
+            "m_usize[&Key].len()",
+            0,
+        ),
+        ("neg_ranges_custom_add_and_shadowing", "v[late].len()", 0),
+        ("hidden", "v[r].len()", 0),
+        ("hidden_full", "v[r].len()", 0),
+        ("hidden_glob", "v[r].len()", 0),
+    ] {
+        let def = code
+            .definition(&call_sel(fn_name, needle, occ), &rev)
+            .unwrap();
+        assert!(
+            matches!(
+                def.answers.as_slice(),
+                [a] if matches!(&a.bound, Bound::Unresolved(r) if r == "method")
+            ),
+            "{fn_name} ({needle}) must stay unresolved (never Item::len), got {:?}",
+            def.answers
+        );
+    }
+
+    // Cross-file incremental provenance check: change `idx::offset()` from `usize` to `Range<usize>`!
+    let updated_idx = "pub fn offset() -> std::ops::Range<usize> {\n    0..1\n}\n";
+    fs::write(fixture.repo.join("src/idx.rs"), updated_idx).unwrap();
+    commit_tree(
+        &fixture.repo,
+        "change idx::offset() from usize to Range<usize>",
+    );
+    fixture.ingest();
+    let rev2 = fixture.at_head();
+    let def2 = code
+        .definition(
+            &call_sel("pos_scalar_and_subslice", "v[idx::offset()].len()", 0),
+            &rev2,
+        )
+        .unwrap();
+    assert_eq!(
+        unresolved(&def2),
+        "method",
+        "after changing idx::offset() to Range<usize>, v[idx::offset()].len() must invalidate and abstain, got {:?}",
+        def2.answers
+    );
+}

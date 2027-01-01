@@ -717,6 +717,54 @@ impl<'s> Resolver<'s> {
     }
 
     /// Like [`Self::resolve_path_target_scoped`], over explicit path segments.
+    /// Like [`Self::resolve_path_target_scoped`], returning both cross-file
+    /// dependencies (for incremental provenance storage) and all observed
+    /// dependencies including same-file `Dep::Name` outcomes (for local
+    /// `use`-alias shadowing checks on primitives and std paths).
+    pub(crate) fn resolve_path_target_with_all_deps(
+        &mut self,
+        file: &str,
+        module: &[String],
+        syn_path: &syn::Path,
+        role: Role,
+    ) -> (Option<Target>, BTreeSet<Dep>, BTreeSet<Dep>) {
+        let segments: Vec<String> = syn_path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        if segments.is_empty() {
+            return (None, BTreeSet::new(), BTreeSet::new());
+        }
+        let occ = Occurrence {
+            role,
+            segments,
+            leading_colon: syn_path.leading_colon.is_some(),
+            site: Site {
+                path: file.to_owned(),
+                start: Pos { line: 1, column: 1 },
+                end: Pos { line: 1, column: 1 },
+            },
+            local: None,
+            module: module.to_vec(),
+            qualified_self: false,
+            binds: None,
+        };
+        self.deps.clear();
+        let binding = self.resolve(&occ);
+        let all_deps = std::mem::take(&mut self.deps);
+        let cross_deps = all_deps
+            .iter()
+            .filter(|dep| dep.path() != file)
+            .cloned()
+            .collect();
+        let target = match binding {
+            Binding::Item { target, .. } => Some(target),
+            _ => None,
+        };
+        (target, cross_deps, all_deps)
+    }
+
     pub(crate) fn resolve_segments_target_scoped(
         &mut self,
         file: &str,
