@@ -3824,19 +3824,26 @@ mod tests {
         let mut first = records(0, 40, &[(10, 22)]);
         first.push(records(41, 1, &[])[0].clone());
         let second = records(500, 80, &[(10, 22), (38, 50)]);
-        for session in [first, second] {
+        let session = |order: u64, frames: Vec<Vec<u8>>| {
             let (tx, records) = std::sync::mpsc::channel();
-            for record in session {
-                tx.send(record).unwrap();
+            for record in frames {
+                tx.send(live::MicRecord::Capture(record)).unwrap();
             }
-            drop(tx);
+            live::MicSession {
+                sender: "robot".into(),
+                order,
+                records,
+            }
+        };
+        // A reconnect: the second session arrives after the first is over
+        // (a newer session queued beside an older one replaces it).
+        feed_tx.send(session(0, first)).unwrap();
+        let second = session(1, second);
+        let _feeder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            feed_tx.send(second).unwrap();
             feed_tx
-                .send(live::MicSession {
-                    sender: "robot".into(),
-                    records,
-                })
-                .unwrap();
-        }
+        });
 
         let mut addressing = RoomAddressingConfig::default();
         addressing.wake_names = vec!["Klara".to_owned()];
@@ -3870,11 +3877,13 @@ mod tests {
         )?;
         let stop = AtomicBool::new(false);
         let mut summary = live::RoomHearingHealth::default();
-        live::run_until_with_listener(session, room, &stop, |health| {
-            summary = health.clone();
-            if health.utterances_observed >= 3 {
-                stop.store(true, Ordering::Relaxed);
-            }
+        within_deadline(&stop, || {
+            live::run_until_with_listener(session, room, &stop, |health| {
+                summary = health.clone();
+                if health.utterances_observed >= 3 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
         })?;
 
         assert_eq!(summary.utterances_observed, 3);
@@ -3904,6 +3913,280 @@ mod tests {
         assert!(texts
             .iter()
             .any(|t| t.contains("[room wake: follow-up") && t.contains("Look near the door.")));
+        Ok(())
+    }
+
+    /// Run `f` with `stop` set after 30 s if it has not returned, so a test
+    /// whose expectation is never met fails instead of waiting forever.
+    fn within_deadline<R>(stop: &AtomicBool, f: impl FnOnce() -> R) -> R {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                while !done.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            let result = f();
+            done.store(true, Ordering::Relaxed);
+            result
+        })
+    }
+
+    /// Shared by the organ echo-gate tests: synthetic capture records with
+    /// speech bursts, a storage with the two room personas, and the organ
+    /// options.
+    fn organ_records(start_frame: u64, count: usize, bursts: &[(usize, usize)]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut sample_index = start_frame * soma_client::FRAME_SAMPLES as u64;
+        for frame_idx in 0..count {
+            let active = bursts.iter().any(|&(a, b)| (a..=b).contains(&frame_idx));
+            let amp: f32 = if active { 0.14 } else { 0.0001 };
+            let mut pcm = Vec::with_capacity(soma_client::FRAME_SAMPLES);
+            for k in 0..soma_client::FRAME_SAMPLES {
+                let t = (sample_index + k as u64) as f32 / CAPTURE_RATE as f32;
+                let s = (2.0 * std::f32::consts::PI * 330.0 * t).sin() * amp;
+                pcm.push((s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16);
+            }
+            out.push(soma_client::encode_record(
+                start_frame + frame_idx as u64,
+                sample_index,
+                &pcm,
+            ));
+            sample_index += soma_client::FRAME_SAMPLES as u64;
+        }
+        out
+    }
+
+    fn organ_room(
+        name: &str,
+        follow_up_window_s: f64,
+    ) -> Result<(
+        tempfile::TempDir,
+        crate::storage::Storage,
+        live::RoomHearingOptions,
+    )> {
+        use crate::relations::{ProfileInput, Relations};
+        use crate::storage::{initialize_signer, Storage};
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join(format!("{name}.pile"));
+        let key = dir.path().join(format!("{name}.key"));
+        std::fs::File::create(&pile)?;
+        initialize_signer(&pile, Some(&key))?;
+        let storage = Storage::new(pile, Some(key));
+        let relations = Relations::with_storage(storage.clone());
+        for label in ["room-ear", "table-listener"] {
+            relations.add(
+                ProfileInput {
+                    label: label.to_owned(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )?;
+        }
+        let mut addressing = RoomAddressingConfig::default();
+        addressing.wake_names = vec!["Klara".to_owned()];
+        addressing.follow_up_window_s = follow_up_window_s;
+        let options = live::RoomHearingOptions {
+            mic: live::RoomMicSource::Organ {
+                sender: "robot".into(),
+            },
+            from: "room-ear".into(),
+            to: "table-listener".into(),
+            header: "living-room table".into(),
+            flush_notes_on_end: false,
+            addressing,
+            transcribe: false,
+            silero_vad: live::RoomHearingModelSource::PilePath("/synthetic/vad.pile".into()),
+            campplus: live::RoomHearingModelSource::PilePath("/synthetic/camp.pile".into()),
+            overlap: None,
+            min_guest_enroll_dur_s: 0.0,
+            reconnect_backoff_ms: 10,
+        };
+        Ok((dir, storage, options))
+    }
+
+    struct Counting(Arc<std::sync::Mutex<Vec<String>>>);
+    impl RoomHearBackend for Counting {
+        fn process_utterance(
+            &mut self,
+            _pcm_16k: &[f32],
+            _bearing: Option<AudioBearing>,
+        ) -> Result<RoomUtteranceAnalysis> {
+            let mut seen = self.0.lock().unwrap();
+            let text = [
+                "Pass the map.",
+                "Sure, over here.",
+                "Third line.",
+                "Fourth.",
+            ][seen.len().min(3)];
+            seen.push(text.to_owned());
+            Ok(RoomUtteranceAnalysis {
+                text: text.to_owned(),
+                speaker: RoomSpeakerLabel::Guest {
+                    guest_id: 1,
+                    score: 0.9,
+                    is_new_guest: seen.len() == 1,
+                },
+                sub_turns: Vec::new(),
+            })
+        }
+    }
+
+    /// The body's own voice never reaches the room pipeline. Frames inside a
+    /// played speaker span, and for the echo tail after it, are heard as
+    /// silence, decided by their capture coordinates: here the stop arrives
+    /// before the last frames of the span, as a delayed reader would see it,
+    /// and those frames are still held. The played stop opens the floor, so
+    /// the reply after it wakes as a follow-up.
+    #[test]
+    fn room_listener_organ_holds_the_bodys_own_voice_and_opens_the_floor() -> Result<()> {
+        use soma_client::speaker::SpeakerChange;
+        let f = soma_client::FRAME_SAMPLES as u64;
+        let (_dir, storage, options) = organ_room("room-echo", 15.0)?;
+        // Chatter 10..=22, our own voice 38..=50, a reply 70..=82.
+        let records = organ_records(0, 110, &[(10, 22), (38, 50), (70, 82)]);
+        let (tx, session_records) = std::sync::mpsc::channel();
+        for (k, record) in records.into_iter().enumerate() {
+            if k == 38 {
+                tx.send(live::MicRecord::Speaker(SpeakerChange {
+                    active: true,
+                    at_sample: 38 * f,
+                    played: false,
+                    initial: false,
+                }))
+                .unwrap();
+            }
+            if k == 45 {
+                tx.send(live::MicRecord::Speaker(SpeakerChange {
+                    active: false,
+                    at_sample: 51 * f,
+                    played: true,
+                    initial: false,
+                }))
+                .unwrap();
+            }
+            tx.send(live::MicRecord::Capture(record)).unwrap();
+        }
+        drop(tx);
+        let (feed_tx, feed) = std::sync::mpsc::channel();
+        feed_tx
+            .send(live::MicSession {
+                sender: "robot".into(),
+                order: 0,
+                records: session_records,
+            })
+            .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let room = RoomListener::new(
+            RoomHearConfig {
+                poll_direction: false,
+                ..RoomHearConfig::default()
+            },
+            Counting(seen.clone()),
+        )?;
+        let session = live::prepare_validated(storage.clone(), options)?.with_organ_feed(feed);
+        let stop = AtomicBool::new(false);
+        let mut summary = live::RoomHearingHealth::default();
+        within_deadline(&stop, || {
+            live::run_until_with_listener(session, room, &stop, |health| {
+                summary = health.clone();
+                if health.reconnects >= 1 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
+        })?;
+        assert_eq!(seen.lock().unwrap().len(), 2, "{:?}", seen.lock().unwrap());
+        assert_eq!(summary.utterances_observed, 2);
+        assert_eq!(summary.wakes_emitted, 1, "the reply after our voice wakes");
+        let inbox =
+            crate::message::Message::with_storage(storage).list(&crate::message::ListOptions {
+                reader: "table-listener",
+                unread: true,
+                limit: 10,
+            })?;
+        let text = format!("{:?}", inbox.entries);
+        assert!(
+            text.contains("follow-up") && text.contains("Sure, over here."),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// A stalled session cannot hold a newer one behind it: A stays open with
+    /// nothing in it, B arrives with more records than its bounded channel
+    /// holds, and room hearing takes B, hears all of it, and releases A.
+    #[test]
+    fn room_listener_organ_prefers_the_newest_session_over_a_stalled_one() -> Result<()> {
+        let (_dir, storage, options) = organ_room("room-newest", 0.0)?;
+        let (feed_tx, feed) = std::sync::mpsc::channel();
+        let (stalled_tx, stalled) = std::sync::mpsc::sync_channel::<live::MicRecord>(128);
+        feed_tx
+            .send(live::MicSession {
+                sender: "robot".into(),
+                order: 1,
+                records: stalled,
+            })
+            .unwrap();
+        let (b_tx, b_records) = std::sync::mpsc::sync_channel(128);
+        // A session accepted earlier than A, arriving late: dropped unheard.
+        let (old_tx, old_records) = std::sync::mpsc::channel();
+        old_tx
+            .send(live::MicRecord::Capture(
+                organ_records(0, 1, &[])[0].clone(),
+            ))
+            .unwrap();
+        let feeder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            feed_tx
+                .send(live::MicSession {
+                    sender: "robot".into(),
+                    order: 2,
+                    records: b_records,
+                })
+                .unwrap();
+            feed_tx
+                .send(live::MicSession {
+                    sender: "robot".into(),
+                    order: 0,
+                    records: old_records,
+                })
+                .unwrap();
+            // 129 records through a channel of 128: only a reader keeps it moving.
+            for record in organ_records(1000, 129, &[(10, 22)]) {
+                b_tx.send(live::MicRecord::Capture(record)).unwrap();
+            }
+            drop(b_tx);
+            feed_tx
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let room = RoomListener::new(
+            RoomHearConfig {
+                poll_direction: false,
+                ..RoomHearConfig::default()
+            },
+            Counting(seen.clone()),
+        )?;
+        let session = live::prepare_validated(storage, options)?.with_organ_feed(feed);
+        let stop = AtomicBool::new(false);
+        let mut summary = live::RoomHearingHealth::default();
+        within_deadline(&stop, || {
+            live::run_until_with_listener(session, room, &stop, |health| {
+                summary = health.clone();
+                if health.utterances_observed >= 1 && health.reconnects >= 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            })
+        })?;
+        let _feed_tx = feeder.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "B's one burst was heard");
+        // A's receiver was dropped when B replaced it.
+        assert!(stalled_tx
+            .send(live::MicRecord::Capture(Vec::new()))
+            .is_err());
+        assert!(summary.reconnects >= 2);
         Ok(())
     }
 

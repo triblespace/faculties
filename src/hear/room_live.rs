@@ -69,12 +69,65 @@ pub enum RoomMicSource {
     Organ { sender: String },
 }
 
-/// One capture subscription the body pushed: its records in order, each the
-/// complete Soma capture record (16-byte header and PCM), exactly as the HTTP
-/// capture serves it. The session ends when `records` disconnects.
+/// One capture subscription the body pushed: its records in order. The
+/// session ends when `records` disconnects.
 pub struct MicSession {
     pub sender: String,
-    pub records: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// The order the owner accepted this session's stream in, across
+    /// reconnects: a later session replaces an earlier one, whichever reaches
+    /// room hearing first.
+    pub order: u64,
+    pub records: std::sync::mpsc::Receiver<MicRecord>,
+}
+
+/// One record of a capture session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MicRecord {
+    /// The complete Soma capture record (16-byte header and PCM), exactly as
+    /// the HTTP capture serves it.
+    Capture(Vec<u8>),
+    /// The body's own speaker started or stopped, on the capture clock
+    /// ([`soma_client::speaker`]).
+    Speaker(soma_client::speaker::SpeakerChange),
+}
+
+/// How long after the body's speaker stops its voice may still be in the
+/// room: the output path's latency and the room's echo. 0.3 s at 24 kHz.
+pub const ECHO_TAIL_SAMPLES: u64 = 7_200;
+
+/// The body's own voice on the capture clock, from its speaker changes: which
+/// capture frames may hold it, decided by the frames' own coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EchoGate {
+    /// The speaker has been active since this sample.
+    speaking: Option<u64>,
+    /// Frames starting before this sample may still hold the echo.
+    quiet_from: u64,
+}
+
+impl EchoGate {
+    /// Apply a change. True when it is the body having just spoken: a stop
+    /// that played and is not merely the state a stream opened on.
+    pub fn observe(&mut self, change: soma_client::speaker::SpeakerChange) -> bool {
+        if change.active {
+            self.speaking = Some(change.at_sample);
+            return false;
+        }
+        self.speaking = None;
+        // Only a voice that sounded leaves an echo; after an opening state
+        // only what remains of it counts (nothing, long after the stop).
+        if change.played {
+            self.quiet_from = self
+                .quiet_from
+                .max(change.at_sample.saturating_add(ECHO_TAIL_SAMPLES));
+        }
+        change.played && !change.initial
+    }
+
+    /// Whether the capture frame `[start, end)` may hold the body's voice.
+    pub fn holds(&self, start: u64, end: u64) -> bool {
+        self.speaking.is_some_and(|since| end > since) || start < self.quiet_from
+    }
 }
 
 /// Capture sessions as they begin, one after another.
@@ -196,6 +249,10 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
         .no_proxy()
         .build()?;
     let mut delay = session.options.reconnect_backoff_ms;
+    // Organ sessions: a newer one waiting to be heard, and the lowest order
+    // still accepted.
+    let mut newer: Option<MicSession> = None;
+    let mut floor = 0u64;
     while !stop.load(Ordering::Relaxed) {
         let mut delay_reset = false;
         let result: Result<()> = match &session.options.mic {
@@ -310,8 +367,12 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
+                    if let Some(mic) = newer.take() {
+                        break mic;
+                    }
                     match feed.recv_timeout(Duration::from_millis(25)) {
-                        Ok(mic) => break mic,
+                        Ok(mic) if mic.order >= floor => break mic,
+                        Ok(_) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                             return Err(Fatal(anyhow::anyhow!("the organ feed closed")).into());
@@ -325,15 +386,44 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
                 health.state = RoomHearingState::Listening;
                 health.last_error = None;
                 on_health(&health);
+                floor = mic.order + 1;
                 // The first record says where the body's clock is; every
                 // later one must follow it exactly, as on the HTTP stream.
                 let mut next: Option<(u64, u64)> = None;
+                // The body's own voice, on the capture clock: held frames are
+                // heard as silence, so the segmenter's clock runs on and words
+                // said before the voice began still close as their own
+                // utterance.
+                let mut gate = EchoGate::default();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
+                    // The newest accepted session wins, even if it reached
+                    // room hearing first; an older one that arrives late is
+                    // dropped, which ends its stream.
+                    while let Ok(candidate) = feed.try_recv() {
+                        if candidate.order >= floor {
+                            floor = candidate.order + 1;
+                            newer = Some(candidate);
+                        }
+                    }
+                    if let Some(candidate) = &newer {
+                        bail!(
+                            "capture session {} from {} replaces session {}",
+                            candidate.order,
+                            candidate.sender,
+                            mic.order
+                        );
+                    }
                     let record = match mic.records.recv_timeout(Duration::from_millis(25)) {
-                        Ok(record) => record,
+                        Ok(MicRecord::Speaker(change)) => {
+                            if gate.observe(change) {
+                                collector.note_self_spoke(super::now_ms()?);
+                            }
+                            continue;
+                        }
+                        Ok(MicRecord::Capture(record)) => record,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                             bail!("the capture session from {} ended", mic.sender)
@@ -355,14 +445,23 @@ pub fn run_until_with_listener<B: RoomHearBackend>(
                     let decoded =
                         soma_client::FrameDecoder::starting_at(&record[..], frame, sample)
                             .next_frame()?;
-                    next = Some((frame + 1, sample + soma_client::FRAME_SAMPLES as u64));
+                    let end = sample + soma_client::FRAME_SAMPLES as u64;
+                    next = Some((frame + 1, end));
+                    let held = gate.holds(sample, end);
+                    let silence;
+                    let samples: &[f32] = if held {
+                        silence = vec![0.0f32; decoded.samples.len()];
+                        &silence
+                    } else {
+                        &decoded.samples
+                    };
                     delay_reset |= 0 < hear(
                         &mut listener,
                         &mut collector,
                         &mut sink,
                         &mut health,
                         &mut on_health,
-                        &decoded.samples,
+                        samples,
                         None,
                     )?;
                 }
@@ -554,6 +653,72 @@ mod tests {
             reconnect_backoff_ms: 10,
         }
     }
+    /// Astra's opening cases, at the gate itself: a cold stream's "never
+    /// played" opening silences nothing; an opening long after a played stop
+    /// neither silences nor counts as having just spoken; a live played stop
+    /// holds exactly its tail and opens the floor; an open span holds every
+    /// frame reaching past its start.
+    #[test]
+    fn the_echo_gate_holds_by_capture_coordinates_and_openings_are_not_speech() {
+        use soma_client::speaker::SpeakerChange;
+        let f = soma_client::FRAME_SAMPLES as u64;
+        let change = |active, at_sample, played, initial| SpeakerChange {
+            active,
+            at_sample,
+            played,
+            initial,
+        };
+
+        let mut cold = EchoGate::default();
+        assert!(!cold.observe(change(false, 0, false, true)));
+        assert!(!cold.holds(0, f), "a cold start is not an echo");
+
+        let mut late = EchoGate::default();
+        assert!(!late.observe(change(false, 100 * f, true, true)));
+        assert!(
+            !late.holds(850 * f, 851 * f),
+            "a stop long ago leaves nothing"
+        );
+        assert!(
+            late.holds(100 * f, 101 * f),
+            "what remains of a tail is held"
+        );
+
+        let mut live = EchoGate::default();
+        assert!(!live.observe(change(true, 38 * f, false, false)));
+        assert!(
+            !live.holds(37 * f, 38 * f),
+            "the frame before the start is heard"
+        );
+        assert!(live.holds(38 * f, 39 * f));
+        assert!(
+            live.holds(500 * f, 501 * f),
+            "an open span holds what follows"
+        );
+        assert!(
+            live.observe(change(false, 51 * f, true, false)),
+            "a played stop opens the floor"
+        );
+        assert!(
+            live.holds(45 * f, 46 * f),
+            "a late frame inside the span is held"
+        );
+        let tail_end = 51 * f + ECHO_TAIL_SAMPLES;
+        assert!(live.holds(tail_end - 1, tail_end - 1 + f));
+        assert!(
+            !live.holds(tail_end, tail_end + f),
+            "the tail ends where it says"
+        );
+
+        let mut cut = EchoGate::default();
+        cut.observe(change(true, 10 * f, false, false));
+        assert!(
+            !cut.observe(change(false, 11 * f, false, false)),
+            "a cut prebuffer said nothing"
+        );
+        assert!(!cut.holds(11 * f, 12 * f));
+    }
+
     #[test]
     fn offline_soma_reconnects_and_cancels() -> Result<()> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?;
