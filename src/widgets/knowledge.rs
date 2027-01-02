@@ -197,10 +197,6 @@ impl KnowledgeLive {
         heads
     }
 
-    fn all_selectors<P: TriblePattern>(facts: &P) -> BTreeSet<Id> {
-        crate::knowledge::revision_ids(facts)
-    }
-
     /// Resolve one full selector. A selector is a revision id or nothing.
     fn resolve_selector<P: TriblePattern>(facts: &P, selector: Id) -> Vec<Id> {
         if !crate::knowledge::revision_records(facts, selector).is_empty() {
@@ -232,27 +228,6 @@ impl KnowledgeLive {
             .latest_index(metadata::supersedes.id())
             .map(|order| Self::resolve_entry_selector_with_order(knowledge.facts, order, selector))
             .unwrap_or_default()
-    }
-
-    /// Resolve a hex prefix to the set-valued result of its unique selector.
-    /// No timestamp, fact order, or lowest-id winner resolves ambiguity.
-    fn resolve_prefix<P: TriblePattern>(facts: &P, prefix: &str) -> Option<Vec<Id>> {
-        let needle = prefix.trim().to_lowercase();
-        if needle.is_empty()
-            || needle.len() > 32
-            || !needle.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        let mut matches = Self::all_selectors(facts)
-            .into_iter()
-            .filter(|id| format!("{id:x}").starts_with(&needle));
-        let selector = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        let resolved = Self::resolve_selector(facts, selector);
-        (!resolved.is_empty()).then_some(resolved)
     }
 
     /// Resolve links parsed from immutable revision content.
@@ -483,6 +458,8 @@ struct GraphNode {
     entry_key: Id,
     archived: bool,
     label: String,
+    /// Exclude graph annotations (and the empty-title ID fallback) from title searches.
+    title_len: usize,
 }
 
 impl KnowledgeGraph {
@@ -537,6 +514,7 @@ impl KnowledgeGraph {
         for (i, head) in heads.iter().enumerate() {
             let title = KnowledgeLive::title(knowledge.facts, knowledge.reader, head.revision_id);
             revision_to_idx.insert(head.revision_id, i);
+            let title_len = title.len();
             let mut label = if title.is_empty() {
                 fmt_id(head.revision_id)
             } else {
@@ -549,6 +527,7 @@ impl KnowledgeGraph {
                 label.push_str(" [archived]");
             }
             nodes.push(GraphNode {
+                title_len,
                 revision_id: head.revision_id,
                 entry_key: head.entry_key,
                 archived: head.archived,
@@ -598,15 +577,13 @@ impl KnowledgeGraph {
         self.layout.layout().positions()
     }
 
-    /// Paint the force-directed graph. Returns both the clicked node
-    /// (if any) and the viewport rect so callers can overlay
-    /// additional widgets (search bar, etc.) inside it.
+    /// Paint the force-directed graph and return the clicked revision, if any.
     fn show(
         &self,
         ui: &mut egui::Ui,
         search: &mut GORBIE::search::SearchSession,
         semantic: Option<&SemanticColouring>,
-    ) -> (Option<Id>, egui::Rect) {
+    ) -> Option<Id> {
         // Bounded viewport height. Inside the notebook's auto_shrink
         // ScrollArea `ui.available_height()` is f32::INFINITY, and
         // allocating a vec2(x, INF) rect here doesn't just swallow
@@ -852,7 +829,7 @@ impl KnowledgeGraph {
             }
         }
 
-        (clicked, rect)
+        clicked
     }
 }
 
@@ -936,6 +913,70 @@ pub(crate) fn render_knowledge_content(ctx: &mut CardCtx<'_>, content: &str) -> 
 
 // ── browser state (absorbed into KnowledgeViewer) ─────────────────────────
 
+/// Only the visible slice survives between frames. Search runs on submit and
+/// page changes, never during the graph's animation.
+#[derive(Default)]
+struct Matches {
+    start: usize,
+    total: usize,
+    rows: Vec<(Id, String)>,
+}
+
+const PAGE_SIZE: usize = 6;
+
+impl Matches {
+    fn search(view: DatasetView<'_>, graph: &KnowledgeGraph, query: &str, start: usize) -> Self {
+        let needle = query.trim().to_lowercase();
+        let mut page = Self {
+            start,
+            ..Self::default()
+        };
+        if needle.is_empty() {
+            return page;
+        }
+        // A complete revision ID is an exact citation, even for an old revision.
+        if let Some(id) = Id::from_hex(&needle) {
+            if KnowledgeLive::revision(view.facts, id).is_some() {
+                page.rows.push((id, String::new()));
+                page.total = 1;
+                return page;
+            }
+        }
+
+        // A short hex string can be both a word and an ID prefix. Keep every
+        // distinct revision. Graph order gives current titles first, followed
+        // by any non-visible prefix hits (including historical revisions).
+        let mut prefixes = BTreeSet::new();
+        if needle.len() < 32 && needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            prefixes = crate::knowledge::revision_ids(view.facts);
+            prefixes.retain(|id| fmt_id(*id).starts_with(&needle));
+        }
+        let mut seen = HashSet::new();
+        for node in &graph.nodes {
+            let id = node.revision_id;
+            if (prefixes.remove(&id)
+                || node.label[..node.title_len]
+                    .to_lowercase()
+                    .contains(&needle))
+                && seen.insert(id)
+            {
+                page.push(id, || node.label.clone());
+            }
+        }
+        for id in prefixes {
+            page.push(id, || KnowledgeLive::title(view.facts, view.reader, id));
+        }
+        page
+    }
+
+    fn push(&mut self, id: Id, label: impl FnOnce() -> String) {
+        if self.total >= self.start && self.rows.len() < PAGE_SIZE {
+            self.rows.push((id, label()));
+        }
+        self.total += 1;
+    }
+}
+
 /// An open canonical Knowledge revision.
 struct OpenPage {
     revision_id: Id,
@@ -975,9 +1016,7 @@ fn render_diagnostic(ui: &mut egui::Ui, message: &str) {
 pub struct KnowledgeViewer {
     file_error: Option<String>,
     search_query: String,
-    /// Last search miss (for the "no match" chip). Cleared whenever
-    /// the query text is edited.
-    search_miss: Option<String>,
+    matches: Option<Matches>,
     /// Rebuilt when Knowledge or files dataset revision changes.
     live: Option<KnowledgeLive>,
     /// Missing maintained indexes are rendered instead of panicking.
@@ -991,6 +1030,92 @@ pub struct KnowledgeViewer {
 }
 
 impl KnowledgeViewer {
+    fn open_revision(&mut self, revision_id: Id) {
+        self.open_pages
+            .retain(|page| page.revision_id != revision_id);
+        self.open_pages.push(OpenPage { revision_id });
+    }
+
+    fn search_bar(&mut self, ui: &mut egui::Ui, view: DatasetView<'_>) {
+        use GORBIE::widgets::{Button, TextField};
+
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                submit = ui
+                    .add_enabled(!self.search_query.trim().is_empty(), Button::new("GO"))
+                    .on_hover_text("Find a title or revision ID prefix (Enter)")
+                    .clicked();
+                semantic_button(ui, &mut self.semantic, self.search_query.trim());
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let field = ui.add(
+                        TextField::singleline(&mut self.search_query).hint("Title or revision ID"),
+                    );
+                    if field.changed() {
+                        self.matches = None;
+                    }
+                    submit |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+            });
+        });
+
+        let Some(graph) = &self.graph else { return };
+        if submit && !self.search_query.trim().is_empty() {
+            self.matches = Some(Matches::search(view, graph, &self.search_query, 0));
+        }
+
+        let Some(page) = &mut self.matches else {
+            return;
+        };
+        let mut selected = None;
+        match page.total {
+            0 => {
+                ui.label("No matching title or revision ID");
+            }
+            1 => selected = Some(page.rows[0].0),
+            _ => {
+                let mut start = page.start;
+                ui.horizontal_wrapped(|ui| {
+                    let end = start + page.rows.len();
+                    let range = format!("{}–{end} of {} matches", start + 1, page.total);
+                    ui.label(egui::RichText::new(range).monospace().small());
+                    if ui.add_enabled(start > 0, Button::new("PREV")).clicked() {
+                        start -= PAGE_SIZE;
+                    }
+                    if ui
+                        .add_enabled(end < page.total, Button::new("NEXT"))
+                        .clicked()
+                    {
+                        start = end;
+                    }
+                });
+                if start != page.start {
+                    *page = Matches::search(view, graph, &self.search_query, start);
+                    ui.ctx().request_repaint();
+                }
+                for (id, title) in &page.rows {
+                    ui.push_id(*id, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new("OPEN")).clicked() {
+                                selected = Some(*id);
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(title).truncate())
+                                    .on_hover_text(title);
+                                ui.label(egui::RichText::new(fmt_id(*id)).monospace().small());
+                            });
+                        });
+                    });
+                }
+            }
+        }
+        if let Some(id) = selected {
+            self.open_revision(id);
+            self.search_query.clear();
+            self.matches = None;
+        }
+    }
+
     /// Build a viewer with no cached state. State will be populated on
     /// the first `render` call.
     pub fn new() -> Self {
@@ -1105,6 +1230,7 @@ impl KnowledgeViewer {
             }
         };
         if need_refresh {
+            self.matches = None;
             match KnowledgeLive::refresh(knowledge_view, files_view) {
                 Ok(live) => {
                     self.live = Some(live);
@@ -1131,16 +1257,16 @@ impl KnowledgeViewer {
             return;
         }
 
-        // Search-bar UI is overlaid inside the graph viewport —
-        // rendered after graph.show below using the viewport rect.
-        let mut submit_query: Option<String> = None;
-
         // ── force-directed graph ─────────────────────────────────────
         match self.graph.as_mut() {
             None => self.graph = Some(KnowledgeGraph::from_knowledge(knowledge_view)),
             Some(graph) if need_refresh => graph.refresh(knowledge_view),
             Some(_) => {}
         }
+        // Keep choices next to the field, above the tall graph. An all-archived
+        // collection can still be searched by revision ID.
+        self.search_bar(ctx.ui_mut(), knowledge_view);
+
         // Empty state when the Knowledge collection has no live entries —
         // otherwise the graph is a blank canvas.
         let graph_is_empty = self
@@ -1173,10 +1299,7 @@ impl KnowledgeViewer {
             });
             ui.add_space(16.0);
         }
-        if let Some(graph) = self.graph.as_mut() {
-            if graph.node_count() == 0 {
-                return;
-            }
+        if let Some(graph) = self.graph.as_mut().filter(|g| g.node_count() > 0) {
             // Advance the force layout every frame. The meta info is
             // overlaid inside the viewport itself — see KnowledgeGraph::show.
             let stats = graph.step();
@@ -1189,8 +1312,7 @@ impl KnowledgeViewer {
                 Semantic::Shown(colouring) => Some(colouring),
                 _ => None,
             };
-            let (clicked_node, graph_rect) =
-                graph.show(ctx.ui_mut(), &mut search, colouring);
+            let clicked_node = graph.show(ctx.ui_mut(), &mut search, colouring);
             // The host answers from its own worker; look again until it has.
             if matches!(self.semantic, Semantic::Requested(_) | Semantic::Pending(_)) {
                 ctx.ctx()
@@ -1212,137 +1334,6 @@ impl KnowledgeViewer {
             if !stats.quiet {
                 ctx.ctx().request_repaint();
             }
-
-            // ── Search-bar overlay in the top-left of the graph.
-            // No FIND label — the empty field's hint_text and the
-            // sibling GO button make intent clear enough. Uses
-            // scope_builder with an explicit max_rect so interactive
-            // widgets land on top of the painted graph (later-added
-            // widgets win egui's hit-test). Top offset uses GORBIE's
-            // GRID_ROW_MODULE so the bar aligns with the rest of the
-            // notebook's vertical rhythm.
-            {
-                let module = GORBIE::card_ctx::GRID_ROW_MODULE;
-                let bar_top = graph_rect.top() + module;
-                let bar_left = graph_rect.left() + module;
-                let bar_width = (graph_rect.width() * 0.5).clamp(240.0, 420.0);
-                let bar_height = 3.0 * module;
-                let bar_rect = egui::Rect::from_min_size(
-                    egui::pos2(bar_left, bar_top),
-                    egui::vec2(bar_width, bar_height),
-                );
-                let ui = ctx.ui_mut();
-                ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(bar_rect),
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let go_enabled =
-                                !self.search_query.trim().is_empty();
-                            // Place GO on the right; field fills
-                            // whatever's left.
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            go_enabled,
-                                            GORBIE::widgets::Button::new("GO"),
-                                        )
-                                        .on_hover_text(
-                                            "Open revision/legacy selector by hex prefix or title (Enter)",
-                                        )
-                                        .clicked()
-                                    {
-                                        submit_query = Some(
-                                            self.search_query.trim().to_string(),
-                                        );
-                                    }
-                                    semantic_button(
-                                        ui,
-                                        &mut self.semantic,
-                                        self.search_query.trim(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(
-                                            egui::Align::Center,
-                                        ),
-                                        |ui| {
-                                            // GORBIE LCD-style field;
-                                            // auto-sizes to the
-                                            // available width. No
-                                            // hint_text (GORBIE's
-                                            // field doesn't support
-                                            // one) — the GO button
-                                            // next to it signals
-                                            // intent.
-                                            let resp = ui.add(
-                                                GORBIE::widgets::TextField::singleline(
-                                                    &mut self.search_query,
-                                                ),
-                                            );
-                                            if resp.changed() {
-                                                self.search_miss = None;
-                                            }
-                                            if resp.lost_focus()
-                                                && ui.input(|i| {
-                                                    i.key_pressed(egui::Key::Enter)
-                                                })
-                                                && !self
-                                                    .search_query
-                                                    .trim()
-                                                    .is_empty()
-                                            {
-                                                submit_query = Some(
-                                                    self.search_query
-                                                        .trim()
-                                                        .to_string(),
-                                                );
-                                            }
-                                        },
-                                    );
-                                },
-                            );
-                        });
-                    },
-                );
-            }
-        }
-
-        // Search-submit handling (the overlay above populates
-        // `submit_query` on GO click or Enter). Resolves hex prefixes
-        // against canonical selectors or falls back to title-substring
-        // search; opens every matching fork/legacy-selector target, shows a
-        // "No match" banner under the viewport on miss.
-        if let Some(q) = submit_query {
-            let is_hex = !q.is_empty() && q.chars().all(|c| c.is_ascii_hexdigit());
-            let mut found = if is_hex {
-                KnowledgeLive::resolve_prefix(knowledge_view.facts, &q).unwrap_or_default()
-            } else {
-                let q_lower = q.to_lowercase();
-                KnowledgeLive::visible_heads(knowledge_view)
-                    .into_iter()
-                    .filter(|head| {
-                        KnowledgeLive::title(knowledge_view.facts, knowledge_reader, head.revision_id)
-                            .to_lowercase()
-                            .contains(&q_lower)
-                    })
-                    .map(|head| head.revision_id)
-                    .collect()
-            };
-            found.sort_unstable();
-            found.dedup();
-            if !found.is_empty() {
-                for revision_id in found {
-                    self.open_pages
-                        .retain(|page| page.revision_id != revision_id);
-                    self.open_pages.push(OpenPage { revision_id });
-                }
-                self.search_query.clear();
-                self.search_miss = None;
-            } else {
-                self.search_miss = Some(q);
-            }
         }
 
         match &self.semantic {
@@ -1361,33 +1352,6 @@ impl KnowledgeViewer {
                 );
             }
             _ => {}
-        }
-
-        // Search miss banner — muted warn style, auto-dismisses on
-        // the user's next edit or successful search.
-        if let Some(miss) = self.search_miss.clone() {
-            let ui = ctx.ui_mut();
-            let warn_fg = egui::Color32::from_rgb(0xf7, 0xba, 0x0b);
-            egui::Frame::NONE
-                .stroke(egui::Stroke::new(1.0, warn_fg))
-                .corner_radius(egui::CornerRadius::same(3))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new("\u{26a0}").small().color(warn_fg),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "No match for \"{miss}\""
-                            ))
-                            .monospace()
-                            .small()
-                            .color(warn_fg),
-                        );
-                    });
-                });
         }
 
         // ── floating knowledge page cards ─────────────────────────────────
@@ -1554,11 +1518,7 @@ impl KnowledgeViewer {
                 revisions.push(selector);
             }
             for revision_id in revisions {
-                // Move to top if already open, otherwise open new. A
-                // set-valued legacy fragment therefore opens every head.
-                self.open_pages
-                    .retain(|page| page.revision_id != revision_id);
-                self.open_pages.push(OpenPage { revision_id });
+                self.open_revision(revision_id);
             }
         }
         for hex in to_open_file {
@@ -1696,6 +1656,216 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(launched.unwrap()).unwrap(), b"retained");
+    }
+
+    fn observe(change: Fragment) -> crate::widgets::storage::WorkspaceObservation {
+        use crate::schemas::wiki::DEFAULT_SCOPE_ID;
+        use crate::storage::CollectionRoutes;
+        use crate::widgets::storage::WorkspaceObservation;
+        use triblespace::core::repo::pile::Pile;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let signer = SigningKey::from_bytes(&[61; 32]);
+        let mut pile = Pile::open_as(file.path(), signer.verifying_key()).unwrap();
+        knowledge::commit_collection(&mut pile, &signer, change).unwrap();
+        knowledge::carry_for_tests(&mut pile, &signer);
+        let source =
+            crate::collection_names::open(&mut pile, DEFAULT_SCOPE_ID, signer.verifying_key())
+                .unwrap();
+        let routes = CollectionRoutes::from([(DEFAULT_SCOPE_ID, source.handle())]);
+        let observation =
+            pollster::block_on(WorkspaceObservation::observe(&mut pile, &signer, &routes)).unwrap();
+        pile.close().unwrap();
+        observation
+    }
+
+    #[test]
+    fn hex_words_and_ambiguous_prefixes_keep_every_revision_once() {
+        let mut fragment = Fragment::empty();
+        let first = semantic_id(0xfa);
+        let second = semantic_id(0xfb);
+        let third = semantic_id(0x10);
+        let old = semantic_id(0xf0);
+        for (id, name) in [
+            (first, "Face"),
+            (second, "Face"),
+            (third, "Cafe"),
+            (old, "Old"),
+        ] {
+            let title = fragment.put::<UTF8String, _>(name.to_owned());
+            let content = fragment.put::<UTF8String, _>(fmt_id(id));
+            fragment += entity! { ExclusiveId::force_ref(&id) @
+                metadata::tag: &KIND_VERSION_ID,
+                attrs::title: title,
+                attrs::content: content,
+                metadata::created_at: at(1.0),
+                metadata::supersedes?: (id == first).then_some(old),
+            };
+        }
+        let observation = observe(fragment);
+        let view = observation
+            .loaded_context()
+            .dataset(crate::widgets::SourceKey::Knowledge)
+            .unwrap();
+        let graph = KnowledgeGraph::from_knowledge(view);
+        let ids = |q: &str| {
+            Matches::search(view, &graph, q, 0)
+                .rows
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("FaCe"), [first, second]);
+        assert_eq!(ids("CAFE"), [third]);
+        assert_eq!(ids("F"), [third, first, second, old]);
+        assert_eq!(ids("f0"), [old]);
+        assert_eq!(ids(&fmt_id(old)), [old]);
+        assert!(ids("old").is_empty());
+        assert!(ids("deed").is_empty());
+    }
+
+    /// Exercise the dashboard's render path with actual pointer and keyboard
+    /// events. Inspect both what was painted and every page the widget opened.
+    #[test]
+    fn choose_one_later_match_and_discard_results_on_refresh() {
+        use egui::{epaint::Shape, Event, Key, Pos2, Rect};
+        use std::{cell::RefCell, rc::Rc};
+
+        let signer = SigningKey::from_bytes(&[7; 32]);
+        let (mut fragment, author) = knowledge::author_record(&signer.verifying_key());
+        for i in 0..PAGE_SIZE {
+            revision(&mut fragment, author, &format!("Guide {i}"), &[], &[], 1.0);
+        }
+        // Two separate entries with the same title on the last page.
+        let prior = revision(&mut fragment, author, "Draft", &[], &[], 1.0);
+        let same = revision(&mut fragment, author, "Guide Z", &[], &[prior], 2.0);
+        let last = revision(&mut fragment, author, "Guide Z", &[], &[], 2.0);
+        let source = Rc::new(RefCell::new(observe(fragment)));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ctx = egui::Context::default();
+        let data = source.clone();
+        let pages = opened.clone();
+        let mut notebook = GORBIE::NotebookConfig::new("Knowledge search")
+            .without_editor()
+            .embedded(&ctx, move |nb| {
+                let (data, pages) = (data.clone(), pages.clone());
+                nb.state(
+                    "knowledge",
+                    KnowledgeViewer::default,
+                    move |card, viewer| {
+                        let observation = data.borrow();
+                        let view = observation
+                            .loaded_context()
+                            .dataset(crate::widgets::SourceKey::Knowledge)
+                            .unwrap();
+                        viewer.render_with_file_action(card, view, None, |_| {
+                            panic!("unexpected file")
+                        });
+                        *pages.borrow_mut() =
+                            viewer.open_pages.iter().map(|p| p.revision_id).collect();
+                    },
+                );
+            });
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.1;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 1600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| notebook.show(ui, None),
+            );
+            fn visit(shape: &Shape, painted: &mut Vec<(String, Pos2)>) {
+                match shape {
+                    Shape::Text(t) => painted.push((
+                        t.galley.text().to_owned(),
+                        t.pos + t.galley.rect.center().to_vec2(),
+                    )),
+                    Shape::Vec(group) => group.iter().for_each(|s| visit(s, painted)),
+                    _ => {}
+                }
+            }
+            let mut painted = Vec::new();
+            for shape in output.shapes {
+                visit(&shape.shape, &mut painted);
+            }
+            painted
+        };
+        let click = |frame: &mut dyn FnMut(Vec<Event>) -> Vec<(String, Pos2)>, label: &str| {
+            let painted = frame(vec![]);
+            let pos = painted
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("missing {label} in {painted:?}"))
+                .1;
+            for pressed in [true, false] {
+                frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        };
+        let enter = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+
+        frame(vec![]);
+        click(&mut frame, "Title or revision ID");
+        frame(vec![Event::Text("guide".into()), enter()]);
+        let first = frame(vec![]);
+        assert!(
+            first.iter().any(|(t, _)| t == "1–6 of 8 matches"),
+            "{first:?}"
+        );
+        assert_eq!(first.iter().filter(|(t, _)| t == "OPEN").count(), PAGE_SIZE);
+        assert!(opened.borrow().is_empty());
+        click(&mut frame, "NEXT");
+        let later = frame(vec![]);
+        assert!(
+            later.iter().any(|(t, _)| t == "7–8 of 8 matches"),
+            "{later:?}"
+        );
+        let ids: Vec<_> = later.iter().filter_map(|(t, _)| Id::from_hex(t)).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&same) && ids.contains(&last));
+        eprintln!("Knowledge chooser at 800 pt, second page: {later:?}");
+        click(&mut frame, "PREV");
+        click(&mut frame, "NEXT");
+        assert!(opened.borrow().is_empty());
+        click(&mut frame, "OPEN");
+        frame(vec![]);
+        assert_eq!(*opened.borrow(), [ids[0]]);
+        eprintln!(
+            "Only open revision after first OPEN on page two: {:?}",
+            opened.borrow()
+        );
+
+        click(&mut frame, "Title or revision ID");
+        frame(vec![Event::Text("guide".into())]);
+        click(&mut frame, "GO");
+        assert!(frame(vec![]).iter().any(|(t, _)| t == "NEXT"));
+        let (mut fresh, author) = knowledge::author_record(&signer.verifying_key());
+        let only = revision(&mut fresh, author, "Only guide", &[], &[], 3.0);
+        *source.borrow_mut() = observe(fresh);
+        assert!(!frame(vec![])
+            .iter()
+            .any(|(t, _)| t == "NEXT" || t == "OPEN"));
+        click(&mut frame, "guide");
+        frame(vec![enter()]);
+        assert_eq!(*opened.borrow(), [ids[0], only]);
     }
 
     #[test]
