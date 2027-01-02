@@ -1789,6 +1789,10 @@ mod history_tests {
 
     impl Window {
         fn new(observation: Rc<WorkspaceObservation>, open: bool) -> Self {
+            Self::for_target(observation, open, Target::Files)
+        }
+
+        fn for_target(observation: Rc<WorkspaceObservation>, open: bool, target: Target) -> Self {
             let ctx = egui::Context::default();
             ctx.global_style_mut(|style| style.animation_time = 0.0);
             let stage = Rc::new(RefCell::new(Stage {
@@ -1801,7 +1805,7 @@ mod history_tests {
             let notebook = GORBIE::NotebookConfig::new("Files history")
                 .without_editor()
                 .embedded(&ctx, move |nb| {
-                    compose_hosted(nb, Target::Files, host.clone())
+                    compose_hosted(nb, target, host.clone())
                 });
             Self {
                 ctx,
@@ -1892,6 +1896,16 @@ mod history_tests {
 
         fn type_text(&mut self, text: &str) {
             self.frame(vec![egui::Event::Text(text.to_owned())]);
+        }
+
+        fn undo(&mut self) {
+            self.frame(vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]);
         }
 
         fn shows(&mut self, text: &str) -> bool {
@@ -2261,6 +2275,75 @@ mod history_tests {
         assert!(window.shows("FILTER PATH, TAG OR ID"));
         assert!(!window.shows("ledger"));
         assert!(window.shows("/elsewhere/two.txt"));
+    }
+
+    #[test]
+    fn returning_to_the_same_files_between_frames_cancels_a_held_open() {
+        let mut history = History::new();
+        let mut window = Window::new(history.observe(history.a), true);
+        window.until("66 IMPORTS");
+        let pos = window.position("OPEN ↗", 0);
+        window.pointer(pos, true);
+        // A → B → A between paints. Even the dataset revision and row match.
+        window.stage.borrow_mut().generation += 2;
+        window.pointer(pos, false);
+        assert!(window.stage.borrow().actions.is_empty());
+        window.click("OPEN ↗");
+        assert_eq!(window.stage.borrow().actions, [HostAction::Entity(history.newer.1)]);
+    }
+
+    #[test]
+    fn files_filter_focus_survives_refresh_but_not_reselection() {
+        let mut history = History::new();
+        let mut window = Window::new(history.observe(history.a), true);
+        window.click("FILTER PATH, TAG OR ID");
+        window.type_text("l");
+        window.stage.borrow_mut().observation = history.observe(history.a);
+        window.type_text("edger");
+        window.until("2 OF 66 IMPORTS MATCH");
+        window.stage.borrow_mut().generation += 1;
+        window.type_text("stray-input");
+        assert!(window.shows("FILTER PATH, TAG OR ID"));
+        assert!(!window.shows("stray-input"));
+    }
+
+    #[test]
+    fn code_filter_undo_stays_with_its_selection() {
+        // Files uses a cursor-only TextField. Exercise egui's undo stack
+        // through a real Code card in the same embedded notebook harness.
+        let mut history = History::new();
+        let signer = history.signer.clone();
+        let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+        let code = history.pile().collection("code", policy).unwrap();
+        let mut facts = Fragment::empty();
+        let repo = facts.put("example".to_owned());
+        let commit = facts.put("0123456789abcdef".to_owned());
+        let scan = crate::code::scan_core(repo, commit);
+        facts += crate::code::scan_annotation(scan.root().unwrap(), at(BASE), "test");
+        facts += scan;
+        history.pile().commit(code, &signer, facts).unwrap();
+        history.upkeep(code);
+        let routes = CollectionRoutes::from([(crate::schemas::code::DEFAULT_SCOPE_ID, code.handle())]);
+        let view = pollster::block_on(WorkspaceObservation::observe(history.pile(), &signer, &routes))
+            .unwrap();
+        let mut window = Window::for_target(Rc::new(view), true, Target::Code);
+        window.until("filter path...");
+        window.click("filter path...");
+        window.type_text("private");
+        window.time += 1.2; // Let egui save a stable undo point.
+        assert!(window.shows("private"));
+        window.type_text("-suffix");
+        assert!(window.shows("private-suffix"));
+        window.undo();
+        assert!(window.shows("private"));
+        assert!(!window.shows("private-suffix"));
+
+        window.stage.borrow_mut().generation += 1;
+        window.until("filter path...");
+        window.click("filter path...");
+        window.undo();
+        assert!(!window.shows("private"));
+        assert!(window.shows("filter path..."));
     }
 
     /// PNGs of the card over the synthetic history to $FILES_CAPTURE_DIR.

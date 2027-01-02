@@ -160,8 +160,12 @@ fn card<H, T, I, F>(
         },
         move |ctx, state| {
             host.with_context(ctx, |ctx, sources, generation, open| {
-                partial_inputs(ctx, sources, inputs);
-                render(ctx, state.for_generation(generation, init), sources, open);
+                // egui keeps presses, focus and edit history outside the panel.
+                // Give them the same lifetime, including a return between paints.
+                ctx.push_id(generation, |ctx| {
+                    partial_inputs(ctx, sources, inputs);
+                    render(ctx, state.for_generation(generation, init), sources, open);
+                });
             });
         },
     );
