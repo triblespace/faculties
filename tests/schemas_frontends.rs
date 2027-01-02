@@ -1,15 +1,9 @@
-//! Direct library operations plus explicit CLI/MCP projections of the same
-//! additive Schemas collection. Fixtures are local; no process environment is
-//! mutated and no frontend is needed to retrieve an SchemasEntry.
+//! The typed Schemas reader remains available without the guest MCP tools.
 
 use std::fs::File;
 use std::path::PathBuf;
 
-use anybytes::Bytes;
-use anyhow::Result;
-use faculties::mcp::{Faculty, InvalidArguments};
-use faculties::out::{Out, Part};
-use faculties::schema_catalog::{mcp::Schemas, SchemasEntry, Store};
+use faculties::schema_catalog::{SchemasEntry, Store};
 use faculties::schemas::atlas::DEFAULT_SCOPE_ID;
 use faculties::storage::{initialize_signer, publish_fragment};
 use triblespace::core::metadata;
@@ -50,18 +44,6 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, SchemasEntry) {
     (directory, pile, key, expected)
 }
 
-fn collect_text(operation: impl FnOnce(&mut Out<'_>) -> Result<()>) -> Result<String> {
-    let mut text = String::new();
-    operation(&mut Out::new(&mut |part| {
-        match part {
-            Part::Text { text: emitted } => text.push_str(&emitted),
-            other => panic!("Schemas emitted non-text content: {other:?}"),
-        }
-        Ok(())
-    }))?;
-    Ok(text)
-}
-
 #[test]
 fn direct_store_reads_owned_variants_and_refreshes_between_operations() {
     let (_directory, pile, key, expected) = fixture();
@@ -99,78 +81,4 @@ fn direct_store_reads_owned_variants_and_refreshes_between_operations() {
         "the earlier returned observation did not change"
     );
     store.close().unwrap();
-}
-
-#[test]
-fn explicit_mcp_renders_lossless_metadata() {
-    let (_directory, pile, key, entry) = fixture();
-    let schemas = Schemas::new(pile.clone(), Some(key.clone()));
-    let id = format!("{:x}", entry.id);
-    let expected_list = format!(
-        "{id} Alpha / Beta [2 name variants] @crate::alpha / crate::beta \
-         [tags: {:x}] [groups: {:x}] - First description / Second description\n",
-        entry.tags[0], entry.members[0],
-    );
-    let expected_show = format!(
-        "id: {id}\nname: Alpha\nname: Beta\ndescription: First description\n\
-         description: Second description\nsource_module: crate::alpha\n\
-         source_module: crate::beta\ntags: {:x}\ngrouped_by: {:x}\n",
-        entry.tags[0], entry.members[0],
-    );
-    for (verb, expected) in [("list", expected_list), ("show", expected_show)] {
-        let arguments = if verb == "show" {
-            serde_json::json!({ "id": id })
-        } else {
-            serde_json::json!({})
-        };
-        let arguments = Bytes::from(serde_json::to_vec(&arguments).unwrap());
-        let mcp_text =
-            collect_text(|out| schemas.call(&format!("schemas_{verb}"), arguments, out)).unwrap();
-        assert_eq!(mcp_text, expected);
-    }
-}
-
-#[test]
-fn mcp_arguments_are_typed_and_cannot_replace_configured_storage() {
-    let directory = tempfile::tempdir().unwrap();
-    let pile = directory.path().join("does-not-exist.pile");
-    let key = directory.path().join("does-not-exist.key");
-    let schemas = Schemas::new(pile.clone(), Some(key.clone()));
-    assert_eq!(
-        schemas
-            .tools()
-            .iter()
-            .map(|tool| tool.name)
-            .collect::<Vec<_>>(),
-        ["schemas_list", "schemas_show"]
-    );
-    for tool in schemas.tools() {
-        let schema: serde_json::Value = serde_json::from_str(tool.input_schema).unwrap();
-        assert_eq!(schema["additionalProperties"], false);
-        let properties = schema["properties"].as_object().unwrap();
-        assert!(properties.keys().all(|key| key == "id"));
-    }
-    for (tool, arguments) in [
-        ("schemas_list", r#"{"pile":"caller.pile"}"#),
-        ("schemas_list", r#"{"key":"caller.key"}"#),
-        ("schemas_list", "null"),
-        ("schemas_show", "{}"),
-        ("schemas_show", r#"{"id":42}"#),
-        ("schemas_show", r#"{"id":"abc","key":"caller.key"}"#),
-        ("schemas_show", r#"{"id":"first","id":"second"}"#),
-    ] {
-        let error = schemas
-            .call(
-                tool,
-                Bytes::from(arguments.as_bytes().to_vec()),
-                &mut Out::new(&mut |_| panic!("invalid arguments emitted output")),
-            )
-            .unwrap_err();
-        assert!(
-            error.downcast_ref::<InvalidArguments>().is_some(),
-            "{error:#}"
-        );
-    }
-    assert!(!pile.exists());
-    assert!(!key.exists());
 }

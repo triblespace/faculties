@@ -448,7 +448,6 @@ fn aggregate_native_primary_and_auxiliary_openers_fail_closed_without_routes() {
     // before publication. No hardware, networks, daemons or callbacks.
     let mut cases = vec![
         ("archive_list", "{}"),
-        ("schemas_list", "{}"),
         ("body_list", "{}"),
         ("bootstrap_import", "{}"),
         ("code_find", r#"{"name":"fixture"}"#),
@@ -616,7 +615,6 @@ fn typed_calendar_and_decisions_stay_on_the_selected_roots() -> Result<()> {
     })?;
     storage.close()
 }
-
 
 #[test]
 fn host_models_collection_survives_workspace_pin_without_breaking_validation() -> Result<()> {

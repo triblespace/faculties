@@ -262,8 +262,6 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
     for response in &responses {
         canonical_json(Bytes::from(response.as_bytes().to_vec())).unwrap();
     }
-    assert!(responses[1].contains(r#""name":"schemas_list""#));
-    assert!(responses[1].contains(r#""name":"schemas_show""#));
     assert!(responses[1].contains(r#""name":"files_get""#));
     assert!(responses[1].contains(r#""name":"files_view""#));
     assert!(!responses[1].contains(r#""name":"files_read""#));
@@ -278,6 +276,8 @@ fn executable_stdio_exposes_native_faculties_without_opening_the_pile_or_drive()
         tools.len(),
         "one unambiguous aggregate registry"
     );
+    assert!(!names.contains("schemas_list"));
+    assert!(!names.contains("schemas_show"));
     for name in [
         "alarm_raise",
         "alarm_ack",

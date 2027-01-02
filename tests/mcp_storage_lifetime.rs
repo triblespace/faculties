@@ -148,10 +148,6 @@ fn catalog_retains_one_open_pile_across_tools_adapters_and_protocol_sessions() {
             "a local-only adapter reopened the pathname"
         );
 
-        // Schemas retains its native reader in the adapter; listing it must
-        // neither reopen nor close the application-owned backend.
-        call(&mut second, "schemas_list", json!({}));
-
         // Continue through Peer consumers after the local guards are released.
         call(
             &mut second,

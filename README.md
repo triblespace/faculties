@@ -187,14 +187,11 @@ all adapters together, including `viewer_capture` and `search`. See the
 
 Shared operations own domain logic, resident inputs, observations and write
 receipts; a Rust caller does not construct argv, an MCP request, or parse stdout
-to use them. Each frontend owns its UX. Schemas and Files use the optional CLI
-declaration helper; the other ordinary CLIs retain tailored parsers and use
-`cli::with_output` where appropriate. MCP schemas are independent of those
+to use them. Each frontend owns its UX. MCP schemas are independent of CLI
 parsers. Cargo shares compilation within a build configuration, while binaries
 still link separately.
 
 ```sh
-schemas --pile ./self.pile list
 files --pile ./self.pile view <file-id> --accept image/png --max-dimension 1024
 search --pile ./self.pile --workspace <exact-revision> query "notification owner"
 faculties mcp --pile ./self.pile
@@ -766,7 +763,7 @@ image/audio parts. With `DRIVE_ENDPOINT`, perception goes to Drive's existing
 fallback on delivery failure:
 
 ```sh
-DRIVE_ENDPOINT='<endpoint-id>@127.0.0.1:port' schemas --pile ./self.pile list
+DRIVE_ENDPOINT='<endpoint-id>@127.0.0.1:port' files --pile ./self.pile view <file-id> --accept image/png
 ```
 
 For Drive, `files view` defaults to text, PNG/JPEG, and WAV MIME aliases
@@ -937,14 +934,15 @@ telling the tool what to show you next, and the history falls out naturally.
 
 ## The faculties
 
-All ordinary faculty rows below have native CLI and MCP entrypoints. The
-aggregate `faculties mcp` serves them together; command-specific help and tool
-schemas describe exact arguments and effects.
+The aggregate `faculties mcp` serves the built-in adapters. Erlkönig workspaces
+provide `schemas_list` and `schemas_show` only through the selected
+`schema_catalog` guest. The typed `schema_catalog::Store` and Schemas viewer
+remain available without it.
 
 | Faculty | Purpose |
 | --- | --- |
 | `archive` | Resident conversation imports, provenance, search and replay |
-| `schemas` | Cross-collection catalog inspection |
+| `schema_catalog` | Inspect named Atlas metadata through the Rust library, viewer or Erlkönig guest |
 | `body` | Deliberate sensory captures and intent; separate host robot/device API |
 | `bootstrap` | Idempotent recipient-authored onboarding import |
 | `code` | Source catalogue: definitions, unresolved usage, duplication and capability search |
