@@ -179,23 +179,18 @@ launcher environment from adding another collection to the selected report.
 
 ### Library-first faculties, explicit frontends
 
-Ordinary faculties have callable Rust operations, separate CLI and MCP
-adapters, and thin individual binaries. Viewer and the 11 capture binaries share
-one notebook-composition/capture API. The single `faculties` binary registers
-all adapters together, including `viewer_capture` and `search`. See the
-[complete inventory](#the-faculties) below.
-
-Shared operations own domain logic, resident inputs, observations and write
-receipts; a Rust caller does not construct argv, an MCP request, or parse stdout
-to use them. Each frontend owns its UX. MCP schemas are independent of CLI
-parsers. Cargo shares compilation within a build configuration, while binaries
-still link separately.
+Rust callers can use typed operations directly. The `faculties mcp` server
+registers built-in adapters. Erlkönig also loads guest tools selected by each
+workspace. For example, a workspace with the Schemas guest can inspect Atlas
+metadata through the running node. Use an ID from the list for the second call.
 
 ```sh
-files --pile ./self.pile view <file-id> --accept image/png --max-dimension 1024
-search --pile ./self.pile --workspace <exact-revision> query "notification owner"
-faculties mcp --pile ./self.pile
+erlkonig call schemas_list --url "$NODE_URL" --workspace "$WORKSPACE"
+erlkonig call schemas_show --url "$NODE_URL" --workspace "$WORKSPACE" --json "{\"id\":\"$ENTITY_ID\"}"
 ```
+
+The viewer and capture binaries share one notebook composition API. See the
+[faculty inventory](#the-faculties) below.
 
 #### MCP server and launcher configuration
 
@@ -760,11 +755,7 @@ filesystem-writing operation.
 The shared CLI runner normally writes text to stdout and textual markers for
 image/audio parts. With `DRIVE_ENDPOINT`, perception goes to Drive's existing
 `organ/1` receiver via `framed-stream`, without a second stdout copy or a
-fallback on delivery failure:
-
-```sh
-DRIVE_ENDPOINT='<endpoint-id>@127.0.0.1:port' files --pile ./self.pile view <file-id> --accept image/png
-```
+fallback on delivery failure.
 
 For Drive, `files view` defaults to text, PNG/JPEG, and WAV MIME aliases
 (`audio/wav`, `audio/x-wav`, `audio/vnd.wave`). The CLI sensory sink
